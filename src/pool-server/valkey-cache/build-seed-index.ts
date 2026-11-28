@@ -143,16 +143,28 @@ const SAFE_FETCH_CACHE_KEY = /^[A-Za-z0-9_-]{1,128}$/;
  * loses that race and dies with "uncached or runtime data during prerendering", so the
  * page serves stale forever (both rdc consistency tests, traced live 2026-08-04).
  */
-function fetchCacheSeed(appRoot: string, distDir: string, cacheKey: string): SeedEntry | null {
+async function fetchCacheSeed(
+  appRoot: string,
+  distDir: string,
+  cacheKey: string,
+): Promise<SeedEntry | null> {
   if (!SAFE_FETCH_CACHE_KEY.test(cacheKey)) return null;
-  const fs = builtin<typeof import("node:fs")>("node:fs");
+  const fsp = builtin<typeof import("node:fs")>("node:fs").promises;
   const path = builtin<typeof import("node:path")>("node:path");
-  const abs = path.resolve(appRoot, distDir, "cache", "fetch-cache", cacheKey);
-  if (!fs.existsSync(abs)) return null;
-  const stat = fs.statSync(abs);
+  const fetchCacheDir = path.resolve(appRoot, distDir, "cache", "fetch-cache");
+  const abs = path.resolve(fetchCacheDir, cacheKey);
+  if (!abs.startsWith(`${fetchCacheDir}${path.sep}`)) return null;
+  let stat;
+  let raw: string;
+  try {
+    [stat, raw] = await Promise.all([fsp.stat(abs), fsp.readFile(abs, "utf8")]);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(fs.readFileSync(abs, "utf8"));
+    parsed = JSON.parse(raw);
   } catch {
     return null; // corrupt artifact → miss, exactly like a corrupt stored entry (L5)
   }
@@ -173,21 +185,46 @@ function fetchCacheSeed(appRoot: string, distDir: string, cacheKey: string): See
  * status / segmentPaths), rscData only when there is NO postponed state, segment files from
  * `<key>.segments/`. Returns null (miss) when the html is absent or the entry would be
  * half-usable.
+ *
+ * Uses lazily acquired `fs.promises` (Edge-compile-safe — no static `node:fs/promises`
+ * import) and enforces strict containment inside `<distDir>/server/app` (and `<key>.segments`)
+ * so traversal segments (including double-decoded `%252e%252e` → `..`) can never escape.
  */
-function fsMirrorSeed(
+async function fsMirrorSeed(
   appRoot: string,
   distDir: string,
   cacheKey: string,
   _ctx?: SeedLookupCtx,
-): SeedEntry | null {
-  const fs = builtin<typeof import("node:fs")>("node:fs");
+): Promise<SeedEntry | null> {
+  if (
+    !cacheKey ||
+    !cacheKey.startsWith("/") ||
+    cacheKey.includes("\0") ||
+    cacheKey.includes("\\")
+  ) {
+    return null;
+  }
+  const rawSegments = cacheKey.split("/").filter(Boolean);
+  if (rawSegments.some((segment) => segment === "." || segment === "..")) return null;
+
+  const fsp = builtin<typeof import("node:fs")>("node:fs").promises;
   const path = builtin<typeof import("node:path")>("node:path");
   const appServerDir = path.resolve(appRoot, distDir, "server", "app");
-  const base = path.join(appServerDir, ...cacheKey.split("/").filter(Boolean));
-  const htmlAbs = cacheKey === "/" ? path.join(appServerDir, "index.html") : `${base}.html`;
-  if (!fs.existsSync(htmlAbs)) return null;
-  const stat = fs.statSync(htmlAbs);
-  const html = fs.readFileSync(htmlAbs, "utf8");
+  const htmlAbs =
+    rawSegments.length === 0
+      ? path.join(appServerDir, "index.html")
+      : `${path.resolve(appServerDir, ...rawSegments)}.html`;
+  if (!htmlAbs.startsWith(`${appServerDir}${path.sep}`)) return null;
+
+  let stat;
+  let html: string;
+  try {
+    [stat, html] = await Promise.all([fsp.stat(htmlAbs), fsp.readFile(htmlAbs, "utf8")]);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return null;
+
   let meta:
     | {
         status?: number;
@@ -197,7 +234,7 @@ function fsMirrorSeed(
       }
     | undefined;
   try {
-    meta = JSON.parse(fs.readFileSync(htmlAbs.replace(/\.html$/, ".meta"), "utf8"));
+    meta = JSON.parse(await fsp.readFile(htmlAbs.replace(/\.html$/, ".meta"), "utf8"));
   } catch {
     // fs-cache tolerates a missing meta the same way.
   }
@@ -212,21 +249,35 @@ function fsMirrorSeed(
   // behavior for the partialFallback contract this adapter does not implement.
   if (meta?.postponed == null) {
     const rscAbs = htmlAbs.replace(/\.html$/, ".rsc");
-    if (!fs.existsSync(rscAbs)) return null; // half-usable without flight data — decline
-    rscData = fs.readFileSync(rscAbs);
+    try {
+      rscData = await fsp.readFile(rscAbs);
+    } catch {
+      return null; // half-usable without flight data — decline
+    }
   }
   let segmentData: Map<string, unknown> | undefined;
-  if (meta?.segmentPaths) {
+  if (Array.isArray(meta?.segmentPaths)) {
     segmentData = new Map();
     const segmentsDir = htmlAbs.replace(/\.html$/, ".segments");
     for (const segmentPath of meta.segmentPaths) {
+      if (
+        typeof segmentPath !== "string" ||
+        segmentPath.length === 0 ||
+        segmentPath.includes("\0") ||
+        segmentPath.includes("\\")
+      ) {
+        continue;
+      }
+      const segParts = segmentPath.split("/").filter(Boolean);
+      if (segParts.length === 0 || segParts.some((part) => part === "." || part === "..")) {
+        continue;
+      }
+      const segAbs = `${path.resolve(segmentsDir, ...segParts)}.segment.rsc`;
+      if (!segAbs.startsWith(`${segmentsDir}${path.sep}`)) continue;
       try {
         // `<key>.segments` + segmentPath + RSC_SEGMENT_SUFFIX (".segment.rsc"), exactly as
         // FileSystemCache.get concatenates them — segmentPath always starts with "/".
-        segmentData.set(
-          segmentPath,
-          fs.readFileSync(path.join(segmentsDir, `${segmentPath}.segment.rsc`)),
-        );
+        segmentData.set(segmentPath, await fsp.readFile(segAbs));
       } catch {
         // Same as fs-cache: a missing segment file is treated as dynamic (no prefetch).
       }
@@ -277,7 +328,7 @@ export function createBuildSeedLookup(options?: {
     // the page fs-mirror — they are answered from the staged build fetch-cache or not at all.
     if (ctx?.kind === "FETCH") {
       try {
-        return fetchCacheSeed(
+        return await fetchCacheSeed(
           options?.appRoot ?? cwd(),
           options?.distDir ?? process.env.ADAPTER_K8S_DIST_DIR ?? ".next",
           cacheKey,
@@ -295,7 +346,7 @@ export function createBuildSeedLookup(options?: {
       if (ctx?.kind !== undefined && ctx.kind !== "APP_PAGE") return null;
       try {
         const appRoot = options?.appRoot ?? cwd();
-        return fsMirrorSeed(
+        return await fsMirrorSeed(
           appRoot,
           options?.distDir ?? process.env.ADAPTER_K8S_DIST_DIR ?? ".next",
           cacheKey,
@@ -305,16 +356,25 @@ export function createBuildSeedLookup(options?: {
         return null;
       }
     }
-    const fs = builtin<typeof import("node:fs")>("node:fs");
-    const path = builtin<typeof import("node:path")>("node:path");
-    const appRoot = options?.appRoot ?? cwd();
-    const htmlAbs = path.resolve(appRoot, source.htmlPath);
-    const stat = fs.statSync(htmlAbs);
-    const html = fs.readFileSync(htmlAbs, "utf8");
     // rscData is REQUIRED on APP_PAGE entries for RSC requests; a seed without one only
     // serves documents, so decline entirely rather than emit a half-usable entry.
     if (!source.rscPath) return null;
-    const rscData = fs.readFileSync(path.resolve(appRoot, source.rscPath));
+    const fsp = builtin<typeof import("node:fs")>("node:fs").promises;
+    const path = builtin<typeof import("node:path")>("node:path");
+    const appRoot = path.resolve(options?.appRoot ?? cwd());
+    const htmlAbs = path.resolve(appRoot, source.htmlPath);
+    const rscAbs = path.resolve(appRoot, source.rscPath);
+    if (
+      !htmlAbs.startsWith(`${appRoot}${path.sep}`) ||
+      !rscAbs.startsWith(`${appRoot}${path.sep}`)
+    ) {
+      return null;
+    }
+    const [stat, html, rscData] = await Promise.all([
+      fsp.stat(htmlAbs),
+      fsp.readFile(htmlAbs, "utf8"),
+      fsp.readFile(rscAbs),
+    ]);
     return {
       // The artifact's mtime — identical across replicas (it is an image layer), survives pod
       // restarts, and anchors Next's own age-vs-revalidate staleness math the same way the
