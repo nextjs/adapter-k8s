@@ -2194,3 +2194,91 @@ describe("N40b: pool header-budget guard", () => {
     expect(await statusForBlock(upstreamBlock(client, response))).toBe(200);
   });
 });
+
+describe("PR 0b: CDN alternate headers, empty middleware request headers, and // open redirects", () => {
+  it("neutralizes Expires and CDN-Cache-Control on middleware immediate responses", async () => {
+    const mwResponse = new Response("secret", {
+      status: 200,
+      headers: {
+        Expires: "Wed, 21 Oct 2035 07:28:00 GMT",
+        "CDN-Cache-Control": "public, max-age=600",
+      },
+    });
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({ response: mwResponse, waitUntil: Promise.resolve() }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ response: mwResponse } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule);
+    const res = await handler(makeHeaders("/secret"));
+    const headers = res.immediateResponse!.headers!.setHeaders!;
+    const byKey = (k: string) =>
+      headers.find((h) => h.header.key.toLowerCase() === k)?.header.value;
+    expect(byKey("expires")).toBeUndefined();
+    expect(byKey("cdn-cache-control")).toBeUndefined();
+    expect(byKey("cache-control")).toBe("no-cache");
+  });
+
+  it("emits x-mw-request-headers: '{}' when middleware clears all request headers", async () => {
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(null, {
+          status: 200,
+          headers: {
+            "x-middleware-next": "1",
+            "x-middleware-override-headers": "",
+          },
+        }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockImplementation((_resp, reqHeaders) => {
+      for (const key of Array.from(reqHeaders.keys())) reqHeaders.delete(key);
+      return {} as any;
+    });
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule);
+    const res = await handler(makeHeaders("/about"));
+    const setHeaders = res.requestHeaders!.response!.headerMutation!.setHeaders!;
+    const mwReq = setHeaders.find((h) => h.header.key === "x-mw-request-headers")?.header.value;
+    expect(mwReq).toBe("{}");
+  });
+
+  it("does not relativize same-origin redirect whose pathname starts with // (open redirect guard)", async () => {
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      redirect: { url: new URL("https://example.com//evil.com"), status: 307 },
+    } as any);
+
+    const handler = createRequestHandler(makeManifest(), null);
+    const res = await handler([
+      { key: ":method", value: "GET" },
+      { key: ":path", value: "/go" },
+      { key: ":authority", value: "example.com" },
+      { key: ":scheme", value: "https" },
+    ]);
+    const headers = res.immediateResponse!.headers!.setHeaders!;
+    const location = headers.find((h) => h.header.key.toLowerCase() === "location")?.header.value;
+    expect(location).toBe("https://example.com//evil.com");
+  });
+});

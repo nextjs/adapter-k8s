@@ -675,4 +675,24 @@ describe("pool-server response cache-control precedence", () => {
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("cache-tag")).toBeNull();
   });
+
+  it("strips Expires, CDN-Cache-Control, and Surrogate-Control when forced cache policy is active", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/mw-covered`, {
+      headers: {
+        "x-output-id": "/mw-covered",
+        "x-mw-evaluated": "ran",
+        "x-resolved-headers": JSON.stringify({
+          "cache-control": "public, max-age=0",
+          expires: "Wed, 21 Oct 2035 07:28:00 GMT",
+          "cdn-cache-control": "public, max-age=600",
+          "surrogate-control": "max-age=600",
+        }),
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=0");
+    expect(res.headers.get("expires")).toBeNull();
+    expect(res.headers.get("cdn-cache-control")).toBeNull();
+    expect(res.headers.get("surrogate-control")).toBeNull();
+  });
 });

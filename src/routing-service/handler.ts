@@ -13,9 +13,9 @@ import {
   applyRewriteSignalHeaders,
   computeRewriteInvocation,
   computeRewriteSignalHeaders,
+  enforceSharedCachePolicyHeaders,
   fitsPoolHeaderBudget,
   getRscConfig,
-  grantsSharedCacheFreshness,
   headerBlockBytes,
   isRscRequest,
   lookupPool,
@@ -121,21 +121,18 @@ function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undef
 // next.config `headers()` verdict. Those headers can carry a shared-cacheable Cache-Control, so
 // an unvalidated RSC request could still mint a storable entry. Downgrade it here.
 //
-// Narrow on purpose: only a Cache-Control that actually grants a shared cache an unrevalidated
-// window is replaced. We do NOT stamp `no-store` onto responses that had no Cache-Control —
-// Cloud CDN runs USE_ORIGIN_HEADERS (it stores nothing without an explicit directive), so adding
-// a header there would change observable behavior for zero security gain. Never 307s: same
-// fail-safe reasoning as routing-common.ts `rscCacheBustingUnvalidated`.
+// Narrow on purpose: only headers that grant a shared cache an unrevalidated window
+// (`Cache-Control` with positive freshness, `Expires`, or freshness-granting
+// `CDN-Cache-Control`/`Surrogate-Control`) are neutralized. Cloud CDN runs USE_ORIGIN_HEADERS
+// and honors `Expires` even without `Cache-Control`, so stripping `Expires` and stamping
+// `no-store` closes that bypass while leaving plain headerless responses untouched.
+// Never 307s: same fail-safe reasoning as routing-common.ts `rscCacheBustingUnvalidated`.
 function withRscCacheBustingGuard(
   headers: Record<string, string>,
   unvalidatedRscRequest: boolean,
 ): Record<string, string> {
   if (!unvalidatedRscRequest) return headers;
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() !== "cache-control") continue;
-    if (grantsSharedCacheFreshness(headers[key]!)) headers[key] = "no-store";
-  }
-  return headers;
+  return enforceSharedCachePolicyHeaders(headers, "no-store");
 }
 
 /**
@@ -145,27 +142,21 @@ function withRscCacheBustingGuard(
  * A middleware-authored body or a middleware/rule redirect is by definition a
  * middleware-covered response, and the extension is POST-cache on the GXLB
  * (docs/superpowers/plans/gcp-edge-compute-cdn-findings.md). So any positive shared-cache
- * freshness on it hands Cloud CDN a window in which it serves that response to OTHER users
- * without the callout running at all: a cookie-dependent middleware response with
- * `public, s-maxage=600` and no Set-Cookie became a 600-second cross-user leak. The pool
- * refuses exactly this via explicitCacheControlWins → grantsSharedCacheFreshness; the two
- * tiers must not disagree about the same invariant.
+ * freshness (`Cache-Control`, `Expires`, `CDN-Cache-Control`, or `Surrogate-Control`) hands
+ * Cloud CDN a window in which it serves that response to OTHER users without the callout
+ * running at all: a cookie-dependent middleware response with `public, s-maxage=600` and no
+ * Set-Cookie became a 600-second cross-user leak. The pool enforces the same policy via
+ * explicitCacheControlWins → grantsSharedCacheFreshness and forceWriteHead; both tiers agree.
  *
  * `no-cache` (not `no-store`), matching the pool's forced default for a middleware-covered
  * route: it keeps the response storable-but-revalidated, so every use still reaches the
  * extension, while staying as close as possible to what the app asked for. Values that
  * already force revalidation or uncacheability (`no-store`, `no-cache`, `private`,
  * `max-age=0`) do not grant freshness and are kept verbatim — including the `no-store` the
- * RSC guard above may have just stamped. A response with NO Cache-Control is left alone:
- * Cloud CDN runs USE_ORIGIN_HEADERS and stores nothing without an explicit directive, so
- * adding a header there would change observable behavior for zero security gain.
+ * RSC guard above may have just stamped.
  */
 function withMiddlewareCachePolicy(headers: Record<string, string>): Record<string, string> {
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() !== "cache-control") continue;
-    if (grantsSharedCacheFreshness(headers[key]!)) headers[key] = "no-cache";
-  }
-  return headers;
+  return enforceSharedCachePolicyHeaders(headers, "no-cache");
 }
 
 export function createRequestHandler(
@@ -576,7 +567,11 @@ export function createRequestHandler(
       // which then fell back to a document load. Same-origin Locations are relativized so both
       // tiers match (the pool already relativizes via middlewareRedirectLocation) and so the
       // shape matches `next start`, which reports a RELATIVE path for same-origin targets.
-      const sameOrigin = redirect.url.origin === url.origin;
+      // Guard against protocol-relative open redirects (`Location: //evil.com`): when a
+      // same-origin redirect's pathname begins with `//`, relativizing turns it into a
+      // scheme-relative URL pointing at another host. Keep the absolute URL in that case.
+      const sameOrigin =
+        redirect.url.origin === url.origin && !redirect.url.pathname.startsWith("//");
       const location = sameOrigin
         ? redirect.url.pathname + redirect.url.search + redirect.url.hash
         : redirect.url.toString();
@@ -736,10 +731,10 @@ export function createRequestHandler(
     // its own middleware without a trusted `x-mw-evaluated`, and why an unstamped
     // header-sanitizing middleware was a live bypass.
     if (middlewareRequestHeaders) {
-      const serializedRequestHeaders = serializeHeaderMap(middlewareRequestHeaders);
-      if (serializedRequestHeaders) {
-        setDispatch("x-mw-request-headers", serializedRequestHeaders);
-      }
+      // Emit "{}" when middleware intentionally cleared every request header: omitting
+      // `x-mw-request-headers` while stamping `x-mw-evaluated: ran` would cause the pool to
+      // skip middleware and retain all original client request headers.
+      setDispatch("x-mw-request-headers", serializeHeaderMap(middlewareRequestHeaders) ?? "{}");
     }
 
     const i18nLocales = (manifest.i18n as any)?.locales as string[] | undefined;

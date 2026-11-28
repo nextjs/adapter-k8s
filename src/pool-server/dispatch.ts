@@ -381,7 +381,9 @@ function middlewareRedirectLocation(req: IncomingMessage, target: URL): string {
   const protocol = requestProtocol(req);
   try {
     const requestOrigin = new URL(`${protocol}://${host}`).origin;
-    return target.origin === requestOrigin
+    // Guard against protocol-relative open redirects (`Location: //evil.com`): keep the
+    // absolute same-origin URL when pathname starts with `//` (matches handler.ts).
+    return target.origin === requestOrigin && !target.pathname.startsWith("//")
       ? `${target.pathname}${target.search}${target.hash}`
       : target.toString();
   } catch {

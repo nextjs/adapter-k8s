@@ -30,6 +30,7 @@ import {
   parseRequestUrl,
   rscCacheBustingUnvalidated,
   rscParentCandidates,
+  SHARED_CACHE_ALTERNATE_HEADERS,
   stripBasePath,
   templateOutputCandidates,
   trailingSlashVariants,
@@ -2105,15 +2106,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // The decision to actually RUN middleware is not made here — it belongs to resolve(), which
     // evaluates the conditions per request as `next start` does. See routing-common.ts
     // (matchesMiddleware vs middlewareMayCoverPath).
-    const middlewareMayCover =
-      !!(middlewareModule || edgeMiddlewareRunner) &&
-      middlewareMayCoverPath(middlewareMatchers, url);
-
     // A path-based assetPrefix (e.g. "/assets") prefixes `_next/static` URLs; strip it so those
     // requests are served/404'd like un-prefixed ones. (URL assetPrefixes point at a separate host,
     // so those requests never reach the pool.) Computed here rather than at the serve site because
-    // the PPR verdict below has to know whether this request is a filesystem serve at all.
+    // both middlewareMayCoverPath (i18n) and the PPR verdict below need basePath.
     const basePath = routingManifest.basePath ?? "";
+    const middlewareMayCover =
+      !!(middlewareModule || edgeMiddlewareRunner) &&
+      middlewareMayCoverPath(middlewareMatchers, url, {
+        i18n: routingManifest.i18n,
+        basePath,
+        trailingSlash: routingManifest.trailingSlash,
+      });
     const staticPathname =
       assetPrefix && url.pathname.startsWith(assetPrefix + "/_next/static/")
         ? url.pathname.slice(assetPrefix.length)
@@ -2270,33 +2274,44 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           for (let i = 1; i < args.length; i++) {
             const arg = args[i];
             if (arg && typeof arg === "object") {
-              args[i] = filterWriteHeadHeadersArg(
-                arg,
-                (name) => name.toLowerCase() === "cache-tag",
-              );
+              args[i] = filterWriteHeadHeadersArg(arg, (name) => {
+                const lower = name.toLowerCase();
+                return (
+                  lower === "cache-tag" ||
+                  (SHARED_CACHE_ALTERNATE_HEADERS as readonly string[]).includes(lower)
+                );
+              });
             }
           }
           res.removeHeader("cache-tag");
+          for (const alt of SHARED_CACHE_ALTERNATE_HEADERS) res.removeHeader(alt);
           res.setHeader("cache-control", appCacheControl!);
           const reconciledTag = cdnCacheTag(appCacheControl!, buildId)["cache-tag"];
           if (reconciledTag) res.setHeader("cache-tag", reconciledTag);
           return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
         }
         // forcedCacheControl is always no-cache/no-store (uncacheable), so a serve site's
-        // preliminary cache-control AND its CDN cache-tag are both moot — strip both, so a
-        // tag never lands on a response the CDN won't cache (the final-Cache-Control rule).
+        // preliminary cache-control, alternate CDN cache headers (Expires, CDN-Cache-Control,
+        // Surrogate-Control), AND its CDN cache-tag are all moot — strip them so no CDN
+        // caches the response or receives a stale tag.
         // The headers argument may be an object, a tuple array, or a FLAT array
         // ([name1, value1, …]) — filterWriteHeadHeadersArg handles every shape Node
         // accepts (a tuple-only filter let the flat form sail past).
         for (let i = 1; i < args.length; i++) {
           const arg = args[i];
           if (arg && typeof arg === "object") {
-            args[i] = filterWriteHeadHeadersArg(arg, (name) =>
-              ["cache-control", "cache-tag"].includes(name.toLowerCase()),
-            );
+            args[i] = filterWriteHeadHeadersArg(arg, (name) => {
+              const lower = name.toLowerCase();
+              return (
+                lower === "cache-control" ||
+                lower === "cache-tag" ||
+                (SHARED_CACHE_ALTERNATE_HEADERS as readonly string[]).includes(lower)
+              );
+            });
           }
         }
         res.removeHeader("cache-tag");
+        for (const alt of SHARED_CACHE_ALTERNATE_HEADERS) res.removeHeader(alt);
         res.setHeader("cache-control", forcedCacheControl);
         return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
       } as typeof res.writeHead;
@@ -2681,7 +2696,11 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       const sourceCoveredByMiddleware =
         publicSourcePath !== null &&
         !!(middlewareModule || edgeMiddlewareRunner) &&
-        middlewareMayCoverPath(middlewareMatchers, new URL(`${url.origin}${publicSourcePath}`));
+        middlewareMayCoverPath(middlewareMatchers, new URL(`${url.origin}${publicSourcePath}`), {
+          i18n: routingManifest.i18n,
+          basePath,
+          trailingSlash: routingManifest.trailingSlash,
+        });
       // A CDN hit must not skip source middleware either. This verdict is applied
       // by the inner writeHead wrapper, after routing headers have been merged.
       if (sourceCoveredByMiddleware) forcedCacheControl = "no-store";

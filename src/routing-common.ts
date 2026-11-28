@@ -1211,19 +1211,57 @@ export function matchesMiddleware(
 export function middlewareMayCoverPath(
   matchers: MiddlewareMatcher[] | undefined,
   url: URL,
+  options?: {
+    i18n?:
+      | {
+          locales: readonly string[];
+          defaultLocale?: string;
+        }
+      | null
+      | undefined;
+    basePath?: string | undefined;
+    trailingSlash?: boolean | undefined;
+  },
 ): boolean {
   if (!matchers || matchers.length === 0) return true;
-  const paths = [url.pathname];
+  const basePaths = [url.pathname];
   try {
     const decoded = decodeURIComponent(url.pathname);
-    if (decoded !== url.pathname) paths.push(decoded);
+    if (decoded !== url.pathname) basePaths.push(decoded);
   } catch {
     // malformed escape — raw only
+  }
+  const paths = new Set<string>(basePaths);
+  // Next.js's getMiddlewareMatchers() (next/dist/build/analysis/get-page-static-info.js:346)
+  // prepends a mandatory /:nextInternalLocale(...) segment to every compiled matcher regexp
+  // when i18n.locales is configured (unless matcher.locale === false). Runtime matchesMiddleware()
+  // runs after prefixRequestLocale() prefixes the default locale, so unprefixed public URLs
+  // like `/admin` only match the compiled regex in locale-prefixed form (`/en/admin`). Test
+  // all configured locales here so CDN cache policy and static/image fast paths never treat an
+  // unprefixed default-locale path as uncovered.
+  const locales = options?.i18n?.locales;
+  if (locales && locales.length > 0) {
+    const localeList = [...locales];
+    const basePath = options?.basePath ?? "";
+    const trailingSlash = options?.trailingSlash;
+    for (const candidate of basePaths) {
+      const stripped = stripBasePath(candidate, basePath);
+      if (stripped.startsWith("/_next/") || stripped.startsWith("/api/")) continue;
+      if (normalizeLocalePath(stripped, localeList).detectedLocale) continue;
+      for (const locale of localeList) {
+        if (stripped === "/") {
+          paths.add(`${basePath}/${locale}`);
+          if (trailingSlash) paths.add(`${basePath}/${locale}/`);
+        } else {
+          paths.add(`${basePath}/${locale}${stripped}`);
+        }
+      }
+    }
   }
   for (const m of matchers) {
     const re = compileMatcherRegex(m);
     // Same fail-safe as matchesMiddleware: an uncompilable matcher counts as a match.
-    if (!re || paths.some((p) => re.test(p))) return true;
+    if (!re || [...paths].some((p) => re.test(p))) return true;
   }
   return false;
 }
@@ -2649,7 +2687,9 @@ export function grantsSharedCacheFreshness(cacheControl: string): boolean {
 }
 
 export {
+  enforceSharedCachePolicyHeaders,
   hasUnqualifiedCacheControlDirective,
   parseCacheControlDirectives,
+  SHARED_CACHE_ALTERNATE_HEADERS,
   type CacheControlDirective,
 } from "./cache-control.js";

@@ -3634,6 +3634,29 @@ describe("createDispatcher", () => {
         }),
       );
     });
+
+    it("does not relativize same-origin redirect whose pathname starts with // (open redirect guard)", async () => {
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn(),
+          has: vi.fn().mockReturnValue(false),
+          get: vi.fn(),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+      });
+      const req = mockReq("/go");
+      req.headers.host = "example.com";
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "redirect",
+        status: 307,
+        url: new URL("http://example.com//evil.com"),
+      });
+      expect(res._status).toBe(307);
+      expect(res._headers.location).toBe("http://example.com//evil.com");
+    });
   });
 });
 
