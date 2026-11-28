@@ -657,4 +657,33 @@ describe("networkPolicy CIDR config surface", () => {
       /must be an array of CIDR strings/,
     );
   });
+
+  it("rejects routing-tier security control env vars in user env (ROUTING_FAIL_OPEN, BAKED_CONFIG_DIR, etc.)", () => {
+    for (const reserved of [
+      "ROUTING_FAIL_OPEN",
+      "BAKED_CONFIG_DIR",
+      "ROUTING_TRANSPORT",
+      "ROUTING_REQUEST_TIMEOUT_MS",
+      "TLS_CERT_FILE",
+      "TLS_KEY_FILE",
+      "HEALTH_PORT",
+      "NAMESPACE",
+    ]) {
+      expect(() =>
+        validateConfig({
+          pools: { ssr: { routes: ["appPages"] } },
+          env: { [reserved]: "override" },
+          provider: {
+            gke: {
+              gateway: {
+                type: "gateway-api",
+                className: "gke",
+                hosts: [{ hostname: "test.com", tls: { enabled: true } }],
+              },
+            },
+          },
+        }),
+      ).toThrow(/reserved/i);
+    }
+  });
 });

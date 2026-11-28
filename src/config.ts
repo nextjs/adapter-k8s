@@ -11,6 +11,8 @@ import {
   assertSafeReplicaCount,
   assertSafeSecretName,
   assertSafeTargetCPU,
+  ENV_NAME_RE,
+  RESERVED_ENV_NAMES,
 } from "./emit/templates/utils.js";
 
 // N60 (SECURITY). Resource quantities and scaling numbers from `next.config` reach the
@@ -60,32 +62,8 @@ function validateScaling(
 // cutover cannot tolerate (see the collision guard in adapter.ts).
 const MIN_SURVIVING_BUILD_ID_CHARS = 8;
 
-// Names the pod template already emits, or that the runtime derives identity from. Letting
-// user config shadow one is never what the author meant: NEXT_BUILD_ID in particular is what
-// the pool reports as its build and what namespaces its Valkey entries (`k8s:<buildId>:`), so
-// overriding it would silently cross-wire two builds' caches.
-const RESERVED_ENV_NAMES = new Set([
-  "ROUTING_DRAIN_DELAY_MS",
-  "NODE_ENV",
-  "NEXT_BUILD_ID",
-  "POOL_NAME",
-  "RELEASE_NAME",
-  "ADAPTER_K8S_PROVIDER_NAME",
-  "ADAPTER_K8S_LISTEN_HOST",
-  "ADAPTER_K8S_MIDDLE_CACHE",
-  "ADAPTER_K8S_RETENTION_FILE",
-  "INTERNAL_HEADER_SECRET",
-  "VALKEY_URL",
-  "VALKEY_AUTH",
-  "VALKEY_CA_CERT",
-  "PORT",
-  "CONFIG_DIR",
-]);
-
-// POSIX-ish, and the subset Kubernetes accepts for an env var name. Deliberately excludes
-// lowercase: a lowercase name is almost always a typo for the uppercase one, and admitting
-// both invites a pair that differs only by case.
-const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
+// RESERVED_ENV_NAMES and ENV_NAME_RE are imported from emit/templates/utils.ts so config
+// validation and renderUserEnvBlocks enforce the exact same reserved-name contract.
 
 /**
  * Validate one `env` map. `where` names the location for the error message — an error that

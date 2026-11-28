@@ -156,7 +156,9 @@ export function renderRoutingServiceDeployment({
   const internalSecretEnv = renderInternalSecretEnv(releaseName, buildId, "            ");
   // Same env blocks as the pool template (see renderUserEnvBlocks): NODE-runtime middleware
   // executes in THIS container and reads process.env at request time.
-  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom);
+  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom, {
+    hasDeploymentId: Boolean(deploymentId),
+  });
   const deploymentIdEnv = deploymentId
     ? `\n            - name: NEXT_DEPLOYMENT_ID\n              value: ${escapeHelmActions(JSON.stringify(deploymentId))}`
     : "";
@@ -279,6 +281,10 @@ ${pullSecretsBlock}      nodeSelector:
               value: "${requestTimeoutMs ?? 4000}"
             - name: CONFIG_DIR
               value: /config
+            # Pin BAKED_CONFIG_DIR explicitly in pod env (not only Dockerfile ENV) so user
+            # envFrom ConfigMaps/Secrets cannot override it and weaken S1 manifest verification.
+            - name: BAKED_CONFIG_DIR
+              value: /app/config
             # The per-replica TLS cert generated at container start needs the release
             # name + namespace to build its CN/SAN (cert lands in /tmp/tls).
             - name: RELEASE_NAME

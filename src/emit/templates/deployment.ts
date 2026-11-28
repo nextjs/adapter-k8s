@@ -228,16 +228,17 @@ export function renderDeployment({
     ? `\n            - name: ADAPTER_K8S_PROVIDER_NAME\n              value: ${JSON.stringify(providerName)}`
     : "";
 
-  // User-supplied runtime environment. Rendered AFTER the adapter's own entries: Kubernetes
-  // takes the last occurrence of a duplicated name, so this ordering makes "user config can
-  // never shadow a built-in" a property of the output rather than of validation alone
-  // (validateConfig rejects the collision too — belt and braces, cheap).
+  // User-supplied runtime environment. Both `validateConfig` and `renderUserEnvBlocks` reject
+  // any reserved adapter built-in (including `NEXT_DEPLOYMENT_ID` when configured) so user env
+  // can never shadow a built-in (Kubernetes evaluates duplicate `env:` entries last-wins).
   //
   // Every interpolated string is JSON.stringify'd (env values must be YAML strings, and a
   // bare `1.20` or `yes` would parse as a float/bool and be rejected at apply time) and then
   // escapeHelmActions'd, because chart templates are Go-template-evaluated before the YAML is
   // parsed — see the S5 note in utils.ts.
-  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom);
+  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom, {
+    hasDeploymentId: Boolean(deploymentId),
+  });
 
   // N60. Literal quantities are validated here too: a `.Values`-sourced quantity is
   // already checked in values-yaml.ts, but a direct literal reaches the pod spec here.

@@ -228,6 +228,47 @@ never take a value.
   `);
 }
 
+export function validateEmitCliFlags(
+  command: string,
+  flags: Record<string, string | boolean>,
+): {
+  secrets: "external" | "inline" | "sops" | undefined;
+  sopsConfig: string | undefined;
+  cutover: "none" | "job" | undefined;
+  cutoverImage: string | undefined;
+} {
+  if (flags["dry-run"] === true) {
+    throw new Error(
+      `Flag --dry-run is not supported with ${command === "emit" ? "emit" : "deploy --render-only"}. ` +
+        `Use --skip-build and/or --skip-push to skip build or push steps.`,
+    );
+  }
+  const secrets = flags["secrets"] as string | undefined;
+  if (
+    secrets !== undefined &&
+    secrets !== "external" &&
+    secrets !== "inline" &&
+    secrets !== "sops"
+  ) {
+    throw new Error(
+      `Flag --secrets must be "external", "sops" or "inline" (got ${JSON.stringify(secrets)})`,
+    );
+  }
+  const sopsConfig = flags["sops-config"] as string | undefined;
+  if (sopsConfig !== undefined && secrets !== "sops") {
+    throw new Error(`Flag --sops-config only applies with --secrets sops`);
+  }
+  const cutover = flags["cutover"] as string | undefined;
+  if (cutover !== undefined && cutover !== "none" && cutover !== "job") {
+    throw new Error(`Flag --cutover must be "none" or "job" (got ${JSON.stringify(cutover)})`);
+  }
+  const cutoverImage = flags["cutover-image"] as string | undefined;
+  if (cutoverImage !== undefined && cutover !== "job") {
+    throw new Error(`Flag --cutover-image only applies with --cutover job`);
+  }
+  return { secrets, sopsConfig, cutover, cutoverImage };
+}
+
 async function main(): Promise<void> {
   const { command, flags } = parseArgs(process.argv);
   if (command === "help" || command === "--help" || command === "-h") {
@@ -350,31 +391,7 @@ async function main(): Promise<void> {
       // `deploy --render-only` is the documented alias for `emit` (GitOps PR1, §4.2):
       // both run the pipeline-safe steps and write the bundle, never touching a cluster.
       if (command === "emit" || flags["render-only"] === true) {
-        const secrets = flags["secrets"] as string | undefined;
-        if (
-          secrets !== undefined &&
-          secrets !== "external" &&
-          secrets !== "inline" &&
-          secrets !== "sops"
-        ) {
-          throw new Error(
-            `Flag --secrets must be "external", "sops" or "inline" (got ${JSON.stringify(secrets)})`,
-          );
-        }
-        const sopsConfig = flags["sops-config"] as string | undefined;
-        if (sopsConfig !== undefined && secrets !== "sops") {
-          throw new Error(`Flag --sops-config only applies with --secrets sops`);
-        }
-        const cutover = flags["cutover"] as string | undefined;
-        if (cutover !== undefined && cutover !== "none" && cutover !== "job") {
-          throw new Error(
-            `Flag --cutover must be "none" or "job" (got ${JSON.stringify(cutover)})`,
-          );
-        }
-        const cutoverImage = flags["cutover-image"] as string | undefined;
-        if (cutoverImage !== undefined && cutover !== "job") {
-          throw new Error(`Flag --cutover-image only applies with --cutover job`);
-        }
+        const { secrets, sopsConfig, cutover, cutoverImage } = validateEmitCliFlags(command, flags);
         await runEmit({
           projectDir,
           releaseName,

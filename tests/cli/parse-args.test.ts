@@ -1,6 +1,6 @@
 // tests/cli/parse-args.test.ts
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { parseArgs, resolveCliReleaseName } from "../../src/cli/index.js";
+import { parseArgs, resolveCliReleaseName, validateEmitCliFlags } from "../../src/cli/index.js";
 
 const argv = (...args: string[]) => ["node", "adapter-k8s", ...args];
 
@@ -117,6 +117,17 @@ describe("parseArgs", () => {
       `ghcr.io/next-community/adapter-k8s-cutover@sha256:${"c".repeat(64)}`,
     );
     expect(() => parseArgs(argv("emit", "--cutover-image"))).toThrow(/requires a value/);
+  });
+
+  it("rejects --dry-run on emit and deploy --render-only rather than silently running build/push", () => {
+    const emitParsed = parseArgs(argv("emit", "--dry-run"));
+    expect(() => validateEmitCliFlags(emitParsed.command, emitParsed.flags)).toThrow(
+      /--dry-run is not supported with emit/,
+    );
+    const renderOnlyParsed = parseArgs(argv("deploy", "--render-only", "--dry-run"));
+    expect(() => validateEmitCliFlags(renderOnlyParsed.command, renderOnlyParsed.flags)).toThrow(
+      /--dry-run is not supported with deploy --render-only/,
+    );
   });
 
   it("boolean flags reject an inline value with a warning but stay enabled", () => {

@@ -278,6 +278,36 @@ describe("renderRoutingServiceDeployment — review findings", () => {
       /Invalid Secret name/,
     );
   });
+
+  it("pins BAKED_CONFIG_DIR explicitly in pod env and rejects reserved or malformed user env names at consumption", () => {
+    const yaml = renderRoutingServiceDeployment(base);
+    expect(yaml).toMatch(/- name: BAKED_CONFIG_DIR\n\s+value: \/app\/config/);
+
+    expect(() =>
+      renderRoutingServiceDeployment({ ...base, env: { ROUTING_FAIL_OPEN: "true" } }),
+    ).toThrow(/reserved/);
+    expect(() =>
+      renderRoutingServiceDeployment({ ...base, env: { BAKED_CONFIG_DIR: "/config" } }),
+    ).toThrow(/reserved/);
+    expect(() =>
+      renderRoutingServiceDeployment({
+        ...base,
+        env: { "BAD\n            - name: X": "1" },
+      }),
+    ).toThrow(/Invalid environment variable name/);
+
+    // NEXT_DEPLOYMENT_ID is allowed when deploymentId is unset, rejected when configured.
+    expect(() =>
+      renderRoutingServiceDeployment({ ...base, env: { NEXT_DEPLOYMENT_ID: "custom" } }),
+    ).not.toThrow();
+    expect(() =>
+      renderRoutingServiceDeployment({
+        ...base,
+        deploymentId: "dpl_1",
+        env: { NEXT_DEPLOYMENT_ID: "custom" },
+      }),
+    ).toThrow(/reserved/);
+  });
 });
 
 describe("renderRoutingServiceService — provider annotations", () => {

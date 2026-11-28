@@ -865,10 +865,53 @@ export function assertSafeTelemetryProviderName(providerName: string): void {
 import type { EnvValue, EnvFromSource } from "../../types.js";
 
 /**
+ * POSIX-ish env var name grammar enforced at both config validation and template render time.
+ * Deliberately excludes lowercase: a lowercase name is almost always a typo for an uppercase
+ * built-in and could otherwise sneak past reserved-name checks or inject YAML.
+ */
+export const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
+
+/**
+ * Single source of truth for adapter-owned container environment variables (pool + routing tier).
+ * Shared by `validateConfig` and `renderUserEnvBlocks` so user config can never shadow a built-in
+ * control such as `ROUTING_FAIL_OPEN` (fail-closed middleware), `BAKED_CONFIG_DIR` (S1 manifest
+ * integrity), or `NEXT_BUILD_ID` (Valkey key namespace).
+ *
+ * `NEXT_DEPLOYMENT_ID` is NOT unconditionally reserved here because it is emitted only when
+ * `next.config` sets `deploymentId`; `renderUserEnvBlocks` rejects it conditionally when present.
+ */
+export const RESERVED_ENV_NAMES = new Set([
+  "ROUTING_DRAIN_DELAY_MS",
+  "ROUTING_FAIL_OPEN",
+  "ROUTING_TRANSPORT",
+  "ROUTING_REQUEST_TIMEOUT_MS",
+  "TLS_CERT_FILE",
+  "TLS_KEY_FILE",
+  "HEALTH_PORT",
+  "NAMESPACE",
+  "BAKED_CONFIG_DIR",
+  "NODE_ENV",
+  "NEXT_BUILD_ID",
+  "POOL_NAME",
+  "RELEASE_NAME",
+  "ADAPTER_K8S_PROVIDER_NAME",
+  "ADAPTER_K8S_LISTEN_HOST",
+  "ADAPTER_K8S_MIDDLE_CACHE",
+  "ADAPTER_K8S_RETENTION_FILE",
+  "INTERNAL_HEADER_SECRET",
+  "VALKEY_URL",
+  "VALKEY_AUTH",
+  "VALKEY_CA_CERT",
+  "PORT",
+  "CONFIG_DIR",
+]);
+
+/**
  * User-supplied runtime environment, rendered for a container spec whose fields sit at
- * 10-space indent (both the pool and routing-service Deployments). Rendered AFTER the
- * adapter's own entries — Kubernetes takes the last occurrence of a duplicated name, so the
- * ordering makes "user config can never shadow a built-in" a property of the output.
+ * 10-space indent (both the pool and routing-service Deployments). Every env var name is
+ * validated at consumption against `ENV_NAME_RE` and `RESERVED_ENV_NAMES` (plus conditional
+ * `NEXT_DEPLOYMENT_ID`) so neither direct template callers nor config files can inject YAML
+ * or shadow adapter-owned built-ins (Kubernetes resolves duplicate `env:` entries last-wins).
  *
  * Every interpolated string is JSON.stringify'd (env values must be YAML strings; a bare
  * `1.20` or `yes` would parse as a float/bool and be rejected at apply time) and then
@@ -880,9 +923,23 @@ import type { EnvValue, EnvFromSource } from "../../types.js";
 export function renderUserEnvBlocks(
   env: Record<string, EnvValue> | undefined,
   envFrom: EnvFromSource[] | undefined,
+  options?: { hasDeploymentId?: boolean },
 ): { userEnv: string; userEnvFrom: string } {
   const yamlStr = (value: string): string => escapeHelmActions(JSON.stringify(value));
   const envEntries = Object.entries(env ?? {}).map(([name, value]) => {
+    if (!ENV_NAME_RE.test(name)) {
+      throw new Error(
+        `Invalid environment variable name ${JSON.stringify(name)}: must match ${ENV_NAME_RE}.`,
+      );
+    }
+    if (
+      RESERVED_ENV_NAMES.has(name) ||
+      (options?.hasDeploymentId && name === "NEXT_DEPLOYMENT_ID")
+    ) {
+      throw new Error(
+        `Environment variable "${name}" is reserved by adapter-k8s and cannot be overridden in user env.`,
+      );
+    }
     if (typeof value === "string") {
       return `            - name: ${name}\n              value: ${yamlStr(value)}`;
     }
