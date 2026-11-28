@@ -291,8 +291,29 @@ export function createLocalResolver(
             requestBody,
             rewriteDepth + 1,
             true,
+            middlewareRequestHeaders ?? undefined,
           );
-          if (rewritten.kind !== "route") return rewritten;
+          if (rewritten.kind !== "route") {
+            const mergedResolvedHeaders = mergeHeaders(
+              resolution.resolvedHeaders ?? undefined,
+              "resolvedHeaders" in rewritten ? rewritten.resolvedHeaders : undefined,
+            );
+            if (rewritten.kind === "external-rewrite" || rewritten.kind === "not-found") {
+              return {
+                ...rewritten,
+                resolvedHeaders: mergedResolvedHeaders,
+                middlewareRequestHeaders:
+                  rewritten.middlewareRequestHeaders ?? middlewareRequestHeaders ?? undefined,
+              };
+            }
+            if (rewritten.kind === "redirect") {
+              return {
+                ...rewritten,
+                resolvedHeaders: mergedResolvedHeaders,
+              };
+            }
+            return rewritten;
+          }
 
           const rewriteQuery = queryFromUrl(resolution.externalRewrite);
           const resolvedHeaders =
@@ -487,7 +508,15 @@ function mergeHeaders(
 ): Headers | undefined {
   if (!first && !second) return undefined;
   const merged = new Headers(first);
-  for (const [key, value] of second ?? []) merged.set(key, value);
+  if (second) {
+    for (const [key, value] of second) {
+      if (key.toLowerCase() === "set-cookie") continue;
+      merged.set(key, value);
+    }
+    for (const cookie of second.getSetCookie()) {
+      merged.append("set-cookie", cookie);
+    }
+  }
   return merged;
 }
 

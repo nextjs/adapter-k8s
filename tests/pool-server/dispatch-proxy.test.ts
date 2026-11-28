@@ -4,6 +4,7 @@
 // hop-by-hop stripping, and the x-resolved-headers protocol.
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createDispatcher } from "../../src/pool-server/dispatch.js";
+import { parseDispatchRouteMatches } from "../../src/pool-server/dispatch-metadata.js";
 import { verifyDispatchProof } from "../../src/routing-common.js";
 import type { DispatcherOptions } from "../../src/pool-server/dispatch.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -954,12 +955,16 @@ describe("cross-pool proxy hardening", () => {
           pool: "api",
           matchedPathname: "/api/thing",
           routeMatches: null,
-          // Middleware's final request-header set, with the dispatch vocabulary re-added.
+          // Middleware's final request-header set, with the dispatch vocabulary re-added
+          // (including optional fields like x-route-matches / x-invoke-path that this hop
+          // deliberately omits for a static route).
           middlewareRequestHeaders: new Headers({
             "x-resolved-headers": '{"set-cookie":"admin=1"}',
             "x-upstream-pool": "someone-else",
             "x-nextjs-ppr": "1",
             "x-mw-request-headers": '{"cookie":"stolen"}',
+            "x-route-matches": '{"injected":"1"}',
+            "x-invoke-path": "/injected",
           }),
         },
         { releaseName: "rel", internalSecret: "shared-secret" },
@@ -972,6 +977,14 @@ describe("cross-pool proxy hardening", () => {
     expect(seen["x-upstream-pool"]).toBeUndefined();
     expect(seen["x-nextjs-ppr"]).toBeUndefined();
     expect(seen["x-mw-request-headers"]).toBeUndefined();
+    expect(seen["x-invoke-path"]).toBeUndefined();
+    // Non-dynamic route omits x-route-matches (rather than stamping "" or leaking a
+    // middleware-injected value) so the receiving pool's parseDispatchRouteMatches succeeds.
+    expect(seen["x-route-matches"]).toBeUndefined();
+    expect(parseDispatchRouteMatches(seen["x-route-matches"])).toEqual({
+      ok: true,
+      value: undefined,
+    });
     // …while what this hop genuinely asserts still goes — authenticated by a per-request
     // PROOF, never the raw secret (which must not be on the wire at all anymore).
     expect(seen["x-output-id"]).toBe("/api/thing");

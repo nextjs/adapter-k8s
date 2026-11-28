@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { handleWebSocketUpgrade } from "../../src/pool-server/websocket-upgrade.js";
+import { parseDispatchRouteMatches } from "../../src/pool-server/dispatch-metadata.js";
 import { applyIncomingRequestTrustBoundary } from "../../src/pool-server/server.js";
 import { INTERNAL_DISPATCH_PROOF_HEADER, verifyDispatchProof } from "../../src/routing-common.js";
 
@@ -759,6 +760,57 @@ describe("handleWebSocketUpgrade", () => {
       expect(Buffer.concat(fromClient)).toEqual(
         Buffer.concat([earlyFrame, Buffer.from("client-frame")]),
       );
+    } finally {
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => sibling.close(() => resolve()));
+    }
+  });
+
+  it("omits x-route-matches on non-dynamic cross-pool WebSocket hops so the owning pool trusts dispatch without re-running middleware", async () => {
+    let siblingHeaders: Record<string, string | string[] | undefined> | undefined;
+    let siblingTrusted = false;
+    let siblingSocket: Duplex | undefined;
+    const sibling = createServer();
+    sibling.on("upgrade", (req, sock) => {
+      siblingSocket = sock;
+      siblingTrusted = applyIncomingRequestTrustBoundary(req, {
+        internalSecret: "internal-secret",
+      });
+      siblingHeaders = req.headers;
+      sock.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n\r\n",
+      );
+    });
+    await new Promise<void>((resolve) => sibling.listen(0, "127.0.0.1", () => resolve()));
+    const address = sibling.address();
+    if (!address || typeof address === "string") throw new Error("expected tcp port");
+
+    const { deps } = dependencies({
+      resolution: {
+        pool: "chat",
+        matchedPathname: "/ws",
+        routeMatches: null,
+      },
+    });
+    deps.internalSecret = "internal-secret";
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port: address.port });
+    const socket = new NetworkLikeSocket();
+
+    try {
+      await expect(
+        handleWebSocketUpgrade(deps, request("/ws"), socket, Buffer.alloc(0)),
+      ).resolves.toBe("accepted-tunnel");
+      expect(siblingTrusted).toBe(true);
+      expect(siblingHeaders?.["x-output-id"]).toBe("/ws");
+      expect(siblingHeaders?.["x-mw-evaluated"]).toBe("ran");
+      expect(siblingHeaders?.["x-route-matches"]).toBeUndefined();
+      expect(parseDispatchRouteMatches(siblingHeaders?.["x-route-matches"])).toEqual({
+        ok: true,
+        value: undefined,
+      });
     } finally {
       socket.destroy();
       siblingSocket?.destroy();

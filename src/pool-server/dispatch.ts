@@ -4296,23 +4296,6 @@ export function createDispatcher(options: DispatcherOptions) {
   };
 }
 
-/**
- * S15: the dispatch headers `proxyToPool` sets ITSELF. Everything else in the vocabulary is
- * removed from the forwarded request, because this hop attaches the internal secret and would
- * otherwise promote leftovers to trusted input at the sibling pool.
- */
-const ASSERTED_BY_THIS_HOP: Record<string, true> = {
-  "x-output-id": true,
-  "x-matched-pathname": true,
-  "x-route-matches": true,
-  "x-mw-evaluated": true,
-  "x-invoke-path": true,
-  "x-mw-response-status": true,
-  "x-invoke-query": true,
-  [INTERNAL_EXECUTION_DEADLINE_HEADER]: true,
-  [INTERNAL_DISPATCH_PROOF_HEADER]: true,
-};
-
 function proxyToPool(
   req: IncomingMessage,
   res: ServerResponse,
@@ -4334,45 +4317,49 @@ function proxyToPool(
     // sets its own connection semantics on the outbound request.
     const forwardHeaders: Record<string, string | string[] | undefined> = {
       ...stripRequestHopByHopHeaders(req.headers),
-      "x-output-id": resolution.matchedPathname,
-      "x-matched-pathname": resolution.matchedPathname,
-      "x-route-matches": resolution.routeMatches ? JSON.stringify(resolution.routeMatches) : "",
-      // Rewrite invocation target (path+query with repeated destination keys restored). The
-      // public req.url is forwarded as-is above — and stays the entrypoint's req.url — so
-      // without these the target pool's dispatch has no rewrite target at all: the handler
-      // would run with the ORIGINAL route's params and the rewrite-added query would be
-      // silently dropped (same wire vocabulary the ext_proc routing service stamps).
-      ...(resolution.responseStatus !== undefined
-        ? { "x-mw-response-status": String(resolution.responseStatus) }
-        : {}),
-      ...(resolution.invokePath ? { "x-invoke-path": resolution.invokePath } : {}),
-      ...(resolution.invocationQuery
-        ? { "x-invoke-query": JSON.stringify(resolution.invocationQuery) }
-        : {}),
-      ...(executionDeadlineAt !== undefined
-        ? { [INTERNAL_EXECUTION_DEADLINE_HEADER]: String(executionDeadlineAt) }
-        : {}),
-      // This pool already ran the middleware stage in its Phase-1 resolve before deciding
-      // to proxy; assert it so the target pool trusts the skip instead of re-running
-      // middleware (which would double-apply cookies/redirects). Without this, the target's
-      // x-mw-evaluated gate would fall through to a second evaluation.
-      "x-mw-evaluated": "ran",
     };
-    // S15 (SECURITY). Drop any dispatch header this hop did not itself assert. `req.headers`
-    // was replaced wholesale a few lines up with the middleware's FINAL request-header set,
-    // and the request below carries the dispatch proof — so whatever survives the spread
-    // arrives at the sibling pool as TRUSTED input. The explicit assignments above cover only
-    // six of the ten names: `x-resolved-headers` (which the receiving pool merges into the
-    // RESPONSE), `x-upstream-pool`, `x-nextjs-ppr` and `x-mw-request-headers` used to ride
-    // through unguarded. Deleted AFTER the assignments so this is an allowlist of exactly what
-    // this hop asserts, not a filter that a new header can slip past.
+    // S15 (SECURITY). Strip the entire internal dispatch vocabulary and credentials from
+    // `req.headers` BEFORE stamping what this hop actually asserts. `req.headers` was
+    // replaced wholesale with the middleware's final request-header set, and the request
+    // below carries a fresh dispatch proof — so anything left behind would arrive at the
+    // sibling pool as TRUSTED input (including optional fields like `x-route-matches` or
+    // `x-invoke-path` when this hop deliberately omits them).
     for (const h of [
       ...INTERNAL_DISPATCH_HEADERS,
       INTERNAL_SECRET_HEADER,
       INTERNAL_DISPATCH_PROOF_HEADER,
     ]) {
-      if (!(h in ASSERTED_BY_THIS_HOP)) delete forwardHeaders[h];
+      delete forwardHeaders[h];
     }
+    forwardHeaders["x-output-id"] = resolution.matchedPathname;
+    forwardHeaders["x-matched-pathname"] = resolution.matchedPathname;
+    // Omit `x-route-matches` on non-dynamic routes (`routeMatches === null`), matching
+    // ext_proc (`handler.ts:777`). Stamping `""` caused `parseDispatchRouteMatches("")`
+    // on the receiving pool to fail `JSON.parse("")` and discard the entire trusted
+    // dispatch verdict, re-running middleware a second time on every static cross-pool hop.
+    if (resolution.routeMatches) {
+      forwardHeaders["x-route-matches"] = JSON.stringify(resolution.routeMatches);
+    }
+    // Rewrite invocation target (path+query with repeated destination keys restored). The
+    // public req.url is forwarded as-is above — and stays the entrypoint's req.url — so
+    // without these the target pool's dispatch has no rewrite target at all: the handler
+    // would run with the ORIGINAL route's params and the rewrite-added query would be
+    // silently dropped (same wire vocabulary the ext_proc routing service stamps).
+    if (resolution.responseStatus !== undefined) {
+      forwardHeaders["x-mw-response-status"] = String(resolution.responseStatus);
+    }
+    if (resolution.invokePath) forwardHeaders["x-invoke-path"] = resolution.invokePath;
+    if (resolution.invocationQuery) {
+      forwardHeaders["x-invoke-query"] = JSON.stringify(resolution.invocationQuery);
+    }
+    if (executionDeadlineAt !== undefined) {
+      forwardHeaders[INTERNAL_EXECUTION_DEADLINE_HEADER] = String(executionDeadlineAt);
+    }
+    // This pool already ran the middleware stage in its Phase-1 resolve before deciding
+    // to proxy; assert it so the target pool trusts the skip instead of re-running
+    // middleware (which would double-apply cookies/redirects). Without this, the target's
+    // x-mw-evaluated gate would fall through to a second evaluation.
+    forwardHeaders["x-mw-evaluated"] = "ran";
 
     // The trust credential is a per-request PROOF, never the raw secret (routing-common.ts
     // INTERNAL_DISPATCH_PROOF_HEADER): computed over the exact dispatch set this hop asserts plus

@@ -706,9 +706,12 @@ function forwardedUpgradeHeaders(
   headers.upgrade = "websocket";
   headers["x-output-id"] = resolution.matchedPathname;
   headers["x-matched-pathname"] = resolution.matchedPathname;
-  headers["x-route-matches"] = resolution.routeMatches
-    ? JSON.stringify(resolution.routeMatches)
-    : "";
+  // Omit `x-route-matches` on non-dynamic routes (`routeMatches === null`), matching
+  // ext_proc (`handler.ts:777`). Stamping `""` fails `parseDispatchRouteMatches("")` on
+  // the owning pool and causes `trustedResolutionFromHeaders` to re-run middleware.
+  if (resolution.routeMatches) {
+    headers["x-route-matches"] = JSON.stringify(resolution.routeMatches);
+  }
   headers["x-mw-evaluated"] = "ran";
   const middlewareRequestHeaders = responseHeadersRecord(resolution.middlewareRequestHeaders);
   if (middlewareRequestHeaders) {
