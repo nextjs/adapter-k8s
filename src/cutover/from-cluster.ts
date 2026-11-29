@@ -175,21 +175,30 @@ export function readJobEmitMetadata(metadataPath: string): JobEmitMetadata {
  * selectors alone without the state commit mean the promotion is NOT durable and must
  * re-run. Selector read failures return false — the gate battery is the authority.
  */
-export async function isAlreadyPromoted(opts: {
+export type SelectorPromotionState = "all" | "partial" | "none" | "unreadable";
+
+/**
+ * Inspect whether the release's live active Service selectors already point at `buildId`.
+ * Used both for the cheap-idempotent short-circuit (`isAlreadyPromoted`) and to detect a
+ * retried Job whose first attempt already flipped traffic before failing on state commit
+ * (so the retry never reverts the edge or poison-pills the live serving build).
+ */
+export async function inspectSelectorPromotionState(opts: {
   releaseName: string;
   namespace: string;
   buildId: string;
   pools: string[];
   hasPortableOrigin?: boolean;
-  state: AdapterState | null;
-}): Promise<boolean> {
-  const { releaseName, namespace, buildId, pools, hasPortableOrigin, state } = opts;
-  if (!state || state.buildId !== buildId) return false;
+}): Promise<SelectorPromotionState> {
+  const { releaseName, namespace, buildId, pools, hasPortableOrigin } = opts;
   const safeBuildId = sanitizeK8sName(buildId);
   const services = [
     ...pools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}`)),
     ...(hasPortableOrigin ? [sanitizeK8sName(`${releaseName}-origin`)] : []),
   ];
+  if (services.length === 0) return "none";
+  let matched = 0;
+  let unreadable = false;
   for (const svcName of services) {
     const read = await execCapture(
       "kubectl",
@@ -205,10 +214,35 @@ export async function isAlreadyPromoted(opts: {
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
-    if (read.exitCode !== 0) return false;
-    if (read.stdout.trim() !== safeBuildId) return false;
+    if (read.exitCode !== 0) {
+      unreadable = true;
+      continue;
+    }
+    if (read.stdout.trim() === safeBuildId) matched++;
   }
-  return true;
+  if (matched === services.length) return "all";
+  if (matched > 0) return "partial";
+  return unreadable ? "unreadable" : "none";
+}
+
+export async function isAlreadyPromoted(opts: {
+  releaseName: string;
+  namespace: string;
+  buildId: string;
+  pools: string[];
+  hasPortableOrigin?: boolean;
+  state: AdapterState | null;
+}): Promise<boolean> {
+  const { releaseName, namespace, buildId, pools, hasPortableOrigin, state } = opts;
+  if (!state || state.buildId !== buildId) return false;
+  const selectorState = await inspectSelectorPromotionState({
+    releaseName,
+    namespace,
+    buildId,
+    pools,
+    ...(hasPortableOrigin !== undefined ? { hasPortableOrigin } : {}),
+  });
+  return selectorState === "all";
 }
 
 /**

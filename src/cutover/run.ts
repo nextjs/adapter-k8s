@@ -101,133 +101,143 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     deps,
   };
 
-  // Fence any old expiry job before this build's readiness checks can pass.
-  try {
-    await protectRetentionBuild(releaseName, namespace, buildId, pools);
-  } catch (error) {
-    await deps.restoreEdgeToPreviousBuild();
-    throw error;
-  }
-  // D1. Wait for the new build's pool Deployments to be ready (7a).
-  await waitPoolRollouts(ctx, pools);
-
-  // D2. Verify the routing service (ext_proc edge) actually rolls out (7a-bis).
-  if (inputs.hasRoutingTier) await waitRoutingRollout(ctx);
-
-  // D3. The traffic extension is part of the middleware security boundary. Reconcile and
-  // verify it while the active Services still select the previous build; never cut traffic
-  // and call the deploy successful with a missing/incomplete ext_proc backend.
-  if (inputs.hasRouteExtJob) {
-    await waitRouteExtJob(ctx, routeExtJobName(releaseName, buildId));
-  }
-
-  // D4-D5. The SAME boundary, for providers that register ext_proc in-cluster.
-  if (inputs.hasEnvoyExtensionPolicy) {
-    await waitPolicyAccepted(ctx);
-  }
-
-  if (compositionSnapshot) {
-    console.log("  → Verifying composition-plan readiness...");
-    try {
-      await waitForCompositionPlanReadiness(compositionSnapshot.plan);
-    } catch (error) {
-      const edge = await deps.restoreEdgeToPreviousBuild();
-      throw new Error(
-        [
-          `Composition-plan readiness failed; refusing traffic cutover: ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-          ...deps.edgeStatusLines(edge),
-        ].join("\n"),
-      );
-    }
-    console.log("  → Composition-plan resources are ready ✓");
-  }
-
-  // D6 (7a-ter). N64/N67/S18: match the outgoing build's capacity under temporarily lifted
-  // HPA bounds; restoreWarmedHpas puts the chart's bounds back on EVERY exit path.
-  const { capacityTargets, restoreWarmedHpas } = await warmUpHpas(
-    ctx,
-    pools,
-    previousReplicasByPool,
-  );
-
-  // D7 (7b). Per-pool /readyz capacity gate with failure diagnostics.
-  await waitReadyCapacity(ctx, capacityTargets, restoreWarmedHpas);
-
-  // The readiness gates can take minutes. A second deploy may have committed during that window,
-  // making this function's `previousBuildId` and state generation stale even when deploy re-read
-  // them immediately before Helm. Check again at the last read-only point before selector
-  // mutation; otherwise the later CAS failure reports an error only after traffic has already
-  // moved to an unrecorded build.
-  try {
-    const latestState = await readState(projectDir, releaseName, {
-      namespace,
-      clusterOnly: stateStore === "cluster-only",
-    });
-    const changed = state
-      ? !latestState ||
-        latestState.buildId !== state.buildId ||
-        (latestState.generation ?? 0) !== (state.generation ?? 0)
-      : latestState !== null;
-    if (changed) {
-      throw new Error(
-        `deploy state changed while build ${buildId} was becoming ready ` +
-          `(expected ${state?.buildId ?? "no committed build"} generation ${state?.generation ?? 0}, ` +
-          `found ${latestState?.buildId ?? "no committed build"} generation ` +
-          `${latestState?.generation ?? 0})`,
-      );
-    }
-  } catch (error) {
-    if (!state && previousBuildId && error instanceof StateUnavailableError) {
-      // Deploy recovered `previousBuildId` from the live Service selectors because committed
-      // state was unavailable. Requiring that same unavailable store here would make repair
-      // impossible. E1 reads every selector again and now verifies it still names this recovered
-      // build before applying any patch, which is the authoritative concurrency check on this
-      // recovery path.
-      console.warn(
-        `  ! Deploy state remains unavailable immediately before cutover; verifying the ` +
-          `recovered build against every live Service selector instead.`,
-      );
-    } else {
-      const edge = await deps.restoreEdgeToPreviousBuild();
-      await restoreWarmedHpas();
-      throw new Error(
-        [
-          `Committed deploy state could not be revalidated immediately before traffic cutover; ` +
-            `refusing to patch Service selectors: ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-          ...deps.edgeStatusLines(edge),
-        ].join("\n"),
-      );
-    }
-  }
-
+  let restoreWarmedHpas: () => Promise<void> = async () => {};
   let retainPrevious: Awaited<ReturnType<typeof prepareRetention>> = null;
-  try {
-    retainPrevious = await prepareRetention(releaseName, namespace, buildId, previousBuildId);
-  } catch (error) {
-    await deps.restoreEdgeToPreviousBuild();
-    await restoreWarmedHpas();
-    throw error;
-  }
 
-  // E1 (7c). Cut traffic over: patch each active Service selector to the new build.
-  await switchTrafficToNewBuild({
-    projectId: inputs.projectId,
-    releaseName,
-    namespace,
-    safeBuildId,
-    expectedCurrentBuildId: previousBuildId,
-    pools,
-    hasPortableOrigin,
-    defaultPool,
-    deps,
-    restoreWarmedHpas,
-  });
-  // Active Service selectors now route production traffic to the new build. Notify the
-  // caller immediately so no post-cutover failure (state commit, HPA restoration, retention
-  // finalization, CDN invalidation, or GC) can poison-pill a live serving build.
-  deps.onTrafficSwitched?.();
+  if (inputs.selectorsAlreadySwitched) {
+    // A retried cutover Job discovered that every active Service selector already points at
+    // `buildId` (a prior attempt switched traffic and exited before committing state). Skip
+    // pre-switch gates and selector patching so we never revert the edge or fail the
+    // concurrent-selector check while completing durability (E2) and cleanup (E4–E6).
+    console.log(
+      `  → Active Service selectors already point at build "${buildId}"; resuming post-cutover state commit and cleanup...`,
+    );
+    deps.onTrafficSwitched?.();
+  } else {
+    // Fence any old expiry job before this build's readiness checks can pass.
+    try {
+      await protectRetentionBuild(releaseName, namespace, buildId, pools);
+    } catch (error) {
+      await deps.restoreEdgeToPreviousBuild();
+      throw error;
+    }
+    // D1. Wait for the new build's pool Deployments to be ready (7a).
+    await waitPoolRollouts(ctx, pools);
+
+    // D2. Verify the routing service (ext_proc edge) actually rolls out (7a-bis).
+    if (inputs.hasRoutingTier) await waitRoutingRollout(ctx);
+
+    // D3. The traffic extension is part of the middleware security boundary. Reconcile and
+    // verify it while the active Services still select the previous build; never cut traffic
+    // and call the deploy successful with a missing/incomplete ext_proc backend.
+    if (inputs.hasRouteExtJob) {
+      await waitRouteExtJob(ctx, routeExtJobName(releaseName, buildId));
+    }
+
+    // D4-D5. The SAME boundary, for providers that register ext_proc in-cluster.
+    if (inputs.hasEnvoyExtensionPolicy) {
+      await waitPolicyAccepted(ctx);
+    }
+
+    if (compositionSnapshot) {
+      console.log("  → Verifying composition-plan readiness...");
+      try {
+        await waitForCompositionPlanReadiness(compositionSnapshot.plan);
+      } catch (error) {
+        const edge = await deps.restoreEdgeToPreviousBuild();
+        throw new Error(
+          [
+            `Composition-plan readiness failed; refusing traffic cutover: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+            ...deps.edgeStatusLines(edge),
+          ].join("\n"),
+        );
+      }
+      console.log("  → Composition-plan resources are ready ✓");
+    }
+
+    // D6 (7a-ter). N64/N67/S18: match the outgoing build's capacity under temporarily lifted
+    // HPA bounds; restoreWarmedHpas puts the chart's bounds back on EVERY exit path.
+    const warmup = await warmUpHpas(ctx, pools, previousReplicasByPool);
+    restoreWarmedHpas = warmup.restoreWarmedHpas;
+
+    // D7 (7b). Per-pool /readyz capacity gate with failure diagnostics.
+    await waitReadyCapacity(ctx, warmup.capacityTargets, restoreWarmedHpas);
+
+    // The readiness gates can take minutes. A second deploy may have committed during that window,
+    // making this function's `previousBuildId` and state generation stale even when deploy re-read
+    // them immediately before Helm. Check again at the last read-only point before selector
+    // mutation; otherwise the later CAS failure reports an error only after traffic has already
+    // moved to an unrecorded build.
+    try {
+      const latestState = await readState(projectDir, releaseName, {
+        namespace,
+        clusterOnly: stateStore === "cluster-only",
+      });
+      const changed = state
+        ? !latestState ||
+          latestState.buildId !== state.buildId ||
+          (latestState.generation ?? 0) !== (state.generation ?? 0)
+        : latestState !== null;
+      if (changed) {
+        throw new Error(
+          `deploy state changed while build ${buildId} was becoming ready ` +
+            `(expected ${state?.buildId ?? "no committed build"} generation ${state?.generation ?? 0}, ` +
+            `found ${latestState?.buildId ?? "no committed build"} generation ` +
+            `${latestState?.generation ?? 0})`,
+        );
+      }
+    } catch (error) {
+      if (!state && previousBuildId && error instanceof StateUnavailableError) {
+        // Deploy recovered `previousBuildId` from the live Service selectors because committed
+        // state was unavailable. Requiring that same unavailable store here would make repair
+        // impossible. E1 reads every selector again and now verifies it still names this recovered
+        // build before applying any patch, which is the authoritative concurrency check on this
+        // recovery path.
+        console.warn(
+          `  ! Deploy state remains unavailable immediately before cutover; verifying the ` +
+            `recovered build against every live Service selector instead.`,
+        );
+      } else {
+        const edge = await deps.restoreEdgeToPreviousBuild();
+        await restoreWarmedHpas();
+        throw new Error(
+          [
+            `Committed deploy state could not be revalidated immediately before traffic cutover; ` +
+              `refusing to patch Service selectors: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+            ...deps.edgeStatusLines(edge),
+          ].join("\n"),
+        );
+      }
+    }
+
+    try {
+      retainPrevious = await prepareRetention(releaseName, namespace, buildId, previousBuildId);
+    } catch (error) {
+      await deps.restoreEdgeToPreviousBuild();
+      await restoreWarmedHpas();
+      throw error;
+    }
+
+    // E1 (7c). Cut traffic over: patch each active Service selector to the new build.
+    await switchTrafficToNewBuild({
+      projectId: inputs.projectId,
+      releaseName,
+      namespace,
+      safeBuildId,
+      expectedCurrentBuildId: previousBuildId,
+      pools,
+      hasPortableOrigin,
+      defaultPool,
+      deps,
+      restoreWarmedHpas,
+    });
+    // Active Service selectors now route production traffic to the new build. Notify the
+    // caller immediately so no post-cutover failure (state commit, HPA restoration, retention
+    // finalization, CDN invalidation, or GC) can poison-pill a live serving build.
+    deps.onTrafficSwitched?.();
+  }
 
   // E2 (7d). Commit deploy state IMMEDIATELY after the confirmed cutover — before anything
   // else post-switch. Every extra step between the selector patch and this write is a

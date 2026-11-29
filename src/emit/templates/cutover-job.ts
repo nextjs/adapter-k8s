@@ -180,8 +180,14 @@ export function cutoverJobName(releaseName: string, buildId: string): string {
   // inside Kubernetes' 63-char DNS-1123 name cap: a 40-char releaseName + `-cutover-` + 12 hex
   // is 61 chars, which would become an invalid 67-char Job name when `-force` is appended.
   const maxPrefixLen = 63 - CUTOVER_JOB_FORCE_SUFFIX_LEN - suffix.length; // 36 chars
-  const prefix = releaseName.slice(0, maxPrefixLen).replace(/-+$/, "");
-  return `${prefix}${suffix}`;
+  if (releaseName.length <= maxPrefixLen) {
+    return `${releaseName}${suffix}`;
+  }
+  // When releaseName exceeds 36 chars, embed a 6-hex digest of the full releaseName so two
+  // releases in the same namespace sharing a 36-char prefix never collide on one Job name.
+  const releaseDigest = createHash("sha256").update(releaseName).digest("hex").slice(0, 6);
+  const prefix = releaseName.slice(0, maxPrefixLen - 7).replace(/-+$/, "");
+  return `${prefix}-${releaseDigest}${suffix}`;
 }
 
 /** Stable ServiceAccount/Role/RoleBinding names — replaced in place by every sync. */

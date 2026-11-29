@@ -810,28 +810,14 @@ export async function discoverPodCidrsFromCluster(): Promise<string | null> {
     timeoutMs: EXEC_TIMEOUTS.kubectl,
   }).catch(() => null);
   if (!result || result.exitCode !== 0) return null;
-  let object: {
-    items?: Array<{
-      spec?: { podCIDR?: unknown; podCIDRs?: unknown };
-      status?: { addresses?: Array<{ type?: unknown; address?: unknown }> };
-    }>;
-  };
+  let object: { items?: Array<{ spec?: { podCIDR?: unknown; podCIDRs?: unknown } }> };
   try {
     object = JSON.parse(result.stdout);
   } catch {
     return null;
   }
   const cidrs: string[] = [];
-  let hasIpv6Node = false;
   for (const node of object.items ?? []) {
-    if (
-      Array.isArray(node.status?.addresses) &&
-      node.status.addresses.some(
-        (a) => a?.type === "InternalIP" && typeof a.address === "string" && isIP(a.address) === 6,
-      )
-    ) {
-      hasIpv6Node = true;
-    }
     const candidates = Array.isArray(node.spec?.podCIDRs)
       ? node.spec.podCIDRs
       : node.spec?.podCIDR !== undefined
@@ -855,8 +841,6 @@ export async function discoverPodCidrsFromCluster(): Promise<string | null> {
       if (!cidrs.includes(candidate)) cidrs.push(candidate);
     }
   }
-  // Dual-stack cluster: fail closed if nodes carry IPv6 addresses but no IPv6 pod CIDR was found.
-  if (hasIpv6Node && !cidrs.some((c) => c.includes(":"))) return null;
   return cidrs.length > 0 ? cidrs.join(",") : null;
 }
 

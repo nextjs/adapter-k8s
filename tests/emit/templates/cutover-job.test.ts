@@ -118,11 +118,16 @@ describe("cutoverJobName / emitMetadataConfigMapName — per-build naming is the
     // still get different Job names.
     const long = "b".repeat(120);
     expect(cutoverJobName(RELEASE, `${long}1`)).not.toBe(cutoverJobName(RELEASE, `${long}2`));
-    // Even with a max-length 40-char releaseName, appending `-force` stays inside 63 chars.
-    const maxRelease = "r".repeat(40);
-    const baseName = cutoverJobName(maxRelease, BUILD);
-    expect(baseName.length).toBeLessThanOrEqual(57);
-    expect(`${baseName}-force`.length).toBeLessThanOrEqual(63);
+    // Even with a max-length 40-char releaseName, appending `-force` stays inside 63 chars,
+    // and two 40-char releases sharing the first 36 chars still produce distinct Job names.
+    const maxReleaseA = `${"r".repeat(36)}-web`;
+    const maxReleaseB = `${"r".repeat(36)}-api`;
+    const baseNameA = cutoverJobName(maxReleaseA, BUILD);
+    const baseNameB = cutoverJobName(maxReleaseB, BUILD);
+    expect(baseNameA.length).toBeLessThanOrEqual(57);
+    expect(`${baseNameA}-force`.length).toBeLessThanOrEqual(63);
+    expect(baseNameB.length).toBeLessThanOrEqual(57);
+    expect(baseNameA).not.toBe(baseNameB);
   });
 
   it("names the mounted metadata ConfigMap per build (a fresh NAME, never an update)", () => {

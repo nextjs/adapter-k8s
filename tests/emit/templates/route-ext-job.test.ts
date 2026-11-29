@@ -136,7 +136,7 @@ describe("renderRouteExtUpdateJob", () => {
     });
     // Finished Jobs are swept after an hour, and total wall-clock execution is bounded.
     expect(yaml).toContain("ttlSecondsAfterFinished: 3600");
-    expect(yaml).toContain("activeDeadlineSeconds: 1200");
+    expect(yaml).toContain("activeDeadlineSeconds: 2400");
     // Pod template carries app/component labels and runs as nobody (65534) with seccomp.
     expect(yaml).toMatch(
       /template:\n\s+metadata:\n\s+labels:\n\s+app\.kubernetes\.io\/name: "my-app"\n\s+app\.kubernetes\.io\/component: route-ext-job/,
@@ -583,6 +583,15 @@ describe("S9: whole-document verification", () => {
       expect(
         render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=600"]),
       ).toMatch(/^\s*ttlSecondsAfterFinished:\s*600$/m);
+      expect(
+        render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=0"]),
+      ).toMatch(/^\s*ttlSecondsAfterFinished:\s*0$/m);
+      expect(
+        render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=1000000"]),
+      ).toMatch(/^\s*ttlSecondsAfterFinished:\s*1000000$/m);
+      expect(() => render(["--set", "routeExt.ttlSecondsAfterFinished=-5"])).toThrow();
+      expect(() => render(["--set", "routeExt.ttlSecondsAfterFinished=abc"])).toThrow();
+      expect(() => render(["--set", "routeExt.ttlSecondsAfterFinished=1.5"])).toThrow();
     } finally {
       rmSync(chartDir, { recursive: true, force: true });
     }

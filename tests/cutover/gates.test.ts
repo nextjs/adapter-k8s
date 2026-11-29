@@ -72,7 +72,26 @@ describe("waitPoolRollouts", () => {
     expect(ctx.deps.restoreEdgeToPreviousBuild).not.toHaveBeenCalled();
   });
 
-  it("fails closed and restores edge when kubectl get deployments exits non-zero", async () => {
+  it("retries transient kubectl get deployments errors before failing closed", async () => {
+    const ctx = makeCtx();
+    let calls = 0;
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "deployments") {
+        calls++;
+        return calls === 1 ? fail("temporary apiserver timeout") : ok("rel-ssr-buildn\n");
+      }
+      if (args[0] === "rollout") return ok();
+      return fail(`unexpected ${args.join(" ")}`);
+    });
+
+    await expect(
+      waitPoolRollouts(ctx, ["ssr"], { pollIntervalMs: 1, maxDiscoveryAttempts: 3 }),
+    ).resolves.toBeUndefined();
+    expect(calls).toBe(2);
+    expect(ctx.deps.restoreEdgeToPreviousBuild).not.toHaveBeenCalled();
+  });
+
+  it("fails closed and restores edge when kubectl get deployments exits non-zero persistently", async () => {
     const ctx = makeCtx();
     vi.mocked(execCapture).mockResolvedValue(fail("deployments.apps is forbidden"));
 

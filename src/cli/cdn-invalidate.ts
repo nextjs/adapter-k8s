@@ -102,6 +102,7 @@ export async function resolveCdnUrlMapsRest(
   projectId: string,
   releaseName: string,
   token: string,
+  log?: (message: string) => void,
 ): Promise<string[]> {
   assertSafeProjectId(projectId);
   assertSafeReleaseName(releaseName);
@@ -109,20 +110,31 @@ export async function resolveCdnUrlMapsRest(
     token,
     `${COMPUTE_BASE}/projects/${projectId}/global/addresses/${releaseName}-ip`,
   );
+  if (!addressRes.ok) {
+    log?.(
+      `  ! CDN REST address lookup failed (${sanitizeForTerminal(addressRes.errorText).slice(0, 200)})`,
+    );
+    return [];
+  }
   const ip = typeof addressRes.body?.address === "string" ? addressRes.body.address.trim() : "";
-  if (!addressRes.ok || !ip || isIP(ip) === 0) return [];
+  if (!ip || isIP(ip) === 0) return [];
 
   const targets: string[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < 50; page++) {
     const query =
-      `?filter=${encodeURIComponent(`IPAddress="${ip}"`)}` +
+      `?filter=${encodeURIComponent(`IPAddress = "${ip}"`)}` +
       (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "");
     const frRes = await computeRequest(
       token,
       `${COMPUTE_BASE}/projects/${projectId}/global/forwardingRules${query}`,
     );
-    if (!frRes.ok) return [];
+    if (!frRes.ok) {
+      log?.(
+        `  ! CDN REST forwarding-rules lookup failed (${sanitizeForTerminal(frRes.errorText).slice(0, 200)})`,
+      );
+      return [];
+    }
     const items = Array.isArray(frRes.body?.items)
       ? (frRes.body!.items as Array<{ target?: unknown }>)
       : [];
@@ -346,7 +358,8 @@ export async function invalidateCdnBuildTag(opts: {
   /**
    * Use the Compute Engine REST API + GKE Workload Identity metadata server instead of
    * shelling out to `gcloud` (the in-cluster cutover Job does not install `gcloud`).
-   * Defaults to true when running inside Kubernetes (`KUBERNETES_SERVICE_HOST` is set).
+   * Defaults to false so CLI runs inside Kubernetes-hosted CI runners continue using `gcloud`;
+   * the in-cluster cutover Job enables this explicitly via `stateStore === "cluster-only"`.
    */
   useRestApi?: boolean;
   /** Operation poll interval for REST invalidation (ms; exposed for tests). */
@@ -365,12 +378,12 @@ export async function invalidateCdnBuildTag(opts: {
     }
   }
 
-  const useRestApi = opts.useRestApi ?? Boolean(process.env.KUBERNETES_SERVICE_HOST);
+  const useRestApi = opts.useRestApi === true;
   let restToken: string | undefined;
   let urlMaps: string[];
   if (useRestApi) {
     restToken = await fetchMetadataAccessToken();
-    urlMaps = await resolveCdnUrlMapsRest(opts.projectId, opts.releaseName, restToken);
+    urlMaps = await resolveCdnUrlMapsRest(opts.projectId, opts.releaseName, restToken, opts.log);
   } else {
     urlMaps = await resolveCdnUrlMaps(opts.projectId, opts.releaseName, opts.run);
   }

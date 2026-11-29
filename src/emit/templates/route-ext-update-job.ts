@@ -81,16 +81,20 @@ spec:
   # Sweep finished Jobs so re-registrations don't accumulate in the namespace.
   # Under cutover.mode: job (GitOps), omit TTL by default (or set routeExt.ttlSecondsAfterFinished: null)
   # so the reconciler does not re-create and re-run a TTL-swept Job every hour; cutover GC sweeps old Jobs.
-  {{- if and .Values.routeExt (hasKey .Values.routeExt "ttlSecondsAfterFinished") }}
-  {{- if not (kindIs "invalid" .Values.routeExt.ttlSecondsAfterFinished) }}
-  ttlSecondsAfterFinished: {{ .Values.routeExt.ttlSecondsAfterFinished }}
+  {{- if and .Values.routeExt (kindIs "map" .Values.routeExt) (hasKey .Values.routeExt "ttlSecondsAfterFinished") }}
+  {{- $ttl := .Values.routeExt.ttlSecondsAfterFinished }}
+  {{- if not (kindIs "invalid" $ttl) }}
+  {{- if not (and (or (kindIs "int" $ttl) (kindIs "int64" $ttl) (kindIs "float64" $ttl)) (eq (float64 (int64 $ttl)) (float64 $ttl)) (ge (int64 $ttl) 0)) }}
+  {{- fail (printf "routeExt.ttlSecondsAfterFinished must be a non-negative integer or null, got %v" $ttl) }}
+  {{- end }}
+  ttlSecondsAfterFinished: {{ int64 $ttl }}
   {{- end }}
   {{- else if not (and .Values.cutover (eq .Values.cutover.mode "job")) }}
   ttlSecondsAfterFinished: 3600
   {{- end }}
-  # Bound total Job wall-clock time so a wedged gcloud call cannot linger indefinitely,
-  # while staying generous enough for multi-zone NEG discovery + sequential attaches.
-  activeDeadlineSeconds: 1200
+  # Bound total Job wall-clock time across all backoffLimit+1 attempts so a wedged gcloud
+  # call cannot linger indefinitely while leaving ample budget for multi-zone NEG discovery.
+  activeDeadlineSeconds: 2400
   template:
     metadata:
       labels:

@@ -118,6 +118,13 @@ export interface CutoverInputs {
   hasEnvoyExtensionPolicy: boolean;
   /** Chart renders cdn-http-filter.yaml (E4 invalidation applies). */
   cdnEnabled: boolean;
+  /**
+   * True when a retried in-cluster cutover Job discovers that active Service selectors
+   * ALREADY point at `buildId` (a prior attempt switched traffic and failed before committing
+   * state). `runCutover` skips pre-switch gates and selector patching and completes only
+   * post-cutover durability and cleanup (E2–E6).
+   */
+  selectorsAlreadySwitched?: boolean;
 }
 
 /**

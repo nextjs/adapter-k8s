@@ -641,7 +641,7 @@ describe("discoverPodCidrsFromCluster", () => {
     await expect(discoverPodCidrsFromCluster()).resolves.toBeNull();
   });
 
-  it("fails closed when a dual-stack node has an IPv6 InternalIP but no IPv6 podCIDR", async () => {
+  it("returns valid IPv4 podCIDRs on single-stack IPv4 clusters whose nodes are dual-homed with an IPv6 InternalIP", async () => {
     vi.mocked(exec.execCapture).mockResolvedValue({
       exitCode: 0,
       stdout: JSON.stringify({
@@ -659,7 +659,7 @@ describe("discoverPodCidrsFromCluster", () => {
       }),
       stderr: "",
     });
-    await expect(discoverPodCidrsFromCluster()).resolves.toBeNull();
+    await expect(discoverPodCidrsFromCluster()).resolves.toBe("10.42.0.0/24");
   });
 });
 

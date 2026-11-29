@@ -1222,7 +1222,28 @@ describe("jobMain — the poison pill", () => {
     expect(body).not.toHaveProperty("failedPromotions");
   });
 
-  it("second GitOps reconciliation: short-circuits after promotion (including origin Service), and re-runs after rollback", async () => {
+  it("resumes E2 state commit on Job retry (backoffLimit: 1) when selectors already switched, without reverting edge or poison-pilling", async () => {
+    // Attempt 1 switched active Service selectors to BUILD, then failed on writeState.
+    // Attempt 2 starts fresh in a new pod: state still names PREV, but live selectors name BUILD.
+    vi.mocked(readState).mockResolvedValue(STATE);
+    const base = cluster({ serviceVersion: BUILD });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+        return { exitCode: 0, stdout: `${BUILD}\n`, stderr: "" };
+      }
+      return base(cmd, args);
+    });
+
+    const code = await jobMain(env());
+    expect(code).toBe(0);
+    // Skipped pre-switch gates and selector patching (never tripped concurrent-selector abort or edge revert)
+    expect(events.some((e) => e.startsWith("rollout:"))).toBe(false);
+    expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
+    expect(vi.mocked(writeState)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(writeState).mock.calls[0]![1]).toMatchObject({ buildId: BUILD });
+  });
+
+  it("second GitOps reconciliation: short-circuits after promotion (including origin Service), refuses partial split without poison-pill, and re-runs after rollback", async () => {
     writeMetadata({ hasPortableOrigin: true });
     vi.mocked(loadDeployedCompositionPlan).mockResolvedValue({
       plan: { metadata: { buildId: BUILD }, target: { fingerprint: "fp" }, readiness: [] },
@@ -1251,7 +1272,7 @@ describe("jobMain — the poison pill", () => {
         .map(([, a]) => a[2]),
     ).toEqual(["rel-ssr", "rel-origin"]);
 
-    // 2. If origin Service was NOT switched yet (partial promotion), do NOT short-circuit.
+    // 2. If origin Service was NOT switched yet (partial/split selectors), refuse without poison-pilling or reverting edge.
     vi.clearAllMocks();
     vi.mocked(readState).mockResolvedValue({
       buildId: BUILD,
@@ -1259,15 +1280,14 @@ describe("jobMain — the poison pill", () => {
       generation: 5,
       poolTopologies: { [BUILD]: ["ssr"], [PREV]: ["ssr"] },
     });
-    const base = cluster({ serviceVersion: BUILD });
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
         return { exitCode: 0, stdout: args[2] === "rel-origin" ? PREV : BUILD, stderr: "" };
       }
-      return base(cmd, args);
+      throw new Error(`unexpected kubectl ${args.join(" ")}`);
     });
-    expect(await jobMain(env())).toBe(0);
-    expect(events).toContain("patch:rel-origin");
+    expect(await jobMain(env())).toBe(1);
+    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
 
     // 3. After rollback to PREV, state CM points to PREV -> re-syncing BUILD does NOT short-circuit.
     vi.clearAllMocks();
@@ -1278,7 +1298,13 @@ describe("jobMain — the poison pill", () => {
       generation: 6,
       poolTopologies: { [PREV]: ["ssr"], [BUILD]: ["ssr"] },
     });
-    vi.mocked(execCapture).mockImplementation(cluster({ serviceVersion: PREV }) as never);
+    const baseRollback = cluster({ serviceVersion: PREV });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+        return { exitCode: 0, stdout: `${PREV}\n`, stderr: "" };
+      }
+      return baseRollback(cmd, args);
+    });
     expect(await jobMain(env())).toBe(0);
     expect(events).toContain("patch:rel-ssr");
     expect(events).toContain("patch:rel-origin");

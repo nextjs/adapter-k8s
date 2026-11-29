@@ -209,6 +209,7 @@ export async function waitPoolRollouts(
   const pollIntervalMs = opts?.pollIntervalMs ?? 2000;
   const maxDiscoveryAttempts = opts?.maxDiscoveryAttempts ?? 60;
   let missingDeploys = expectedDeploys;
+  let lastListError = "";
   for (let attempt = 0; attempt < maxDiscoveryAttempts; attempt++) {
     const newDeployResult = await execCapture(
       "kubectl",
@@ -225,16 +226,17 @@ export async function waitPoolRollouts(
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (newDeployResult.exitCode !== 0) {
-      const edge = await deps.restoreEdgeToPreviousBuild();
-      throw new Error(
-        [
-          `Could not list expected pool Deployments for build "${buildId}"; refusing traffic cutover.`,
-          sanitizeForTerminal((newDeployResult.stderr || newDeployResult.stdout).trim()) ||
-            `kubectl exited ${newDeployResult.exitCode}`,
-          ...deps.edgeStatusLines(edge),
-        ].join("\n"),
-      );
+      // Retry transient apiserver errors within the discovery window so a single blip
+      // does not abort or poison-pill a cutover Job; persistent failures still fail closed.
+      lastListError =
+        sanitizeForTerminal((newDeployResult.stderr || newDeployResult.stdout).trim()) ||
+        `kubectl exited ${newDeployResult.exitCode}`;
+      if (attempt < maxDiscoveryAttempts - 1) {
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
+      continue;
     }
+    lastListError = "";
     // The routing service carries the same version label but is a stable in-place Deployment,
     // verified separately below — exclude it here by EXACT name (a substring match would
     // also exclude a pool deployment that merely contains "routing-service" in its name).
@@ -246,6 +248,17 @@ export async function waitPoolRollouts(
     if (attempt < maxDiscoveryAttempts - 1) {
       await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
+  }
+
+  if (lastListError) {
+    const edge = await deps.restoreEdgeToPreviousBuild();
+    throw new Error(
+      [
+        `Could not list expected pool Deployments for build "${buildId}"; refusing traffic cutover.`,
+        lastListError,
+        ...deps.edgeStatusLines(edge),
+      ].join("\n"),
+    );
   }
 
   if (missingDeploys.length > 0) {

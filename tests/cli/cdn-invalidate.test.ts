@@ -476,4 +476,47 @@ describe("invalidateCdnBuildTag", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("defaults to gcloud even when KUBERNETES_SERVICE_HOST is set (e.g. K8s-hosted CI runners)", async () => {
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.0.0.1");
+    try {
+      const { run, calls } = fakeRunner(happyRoutes);
+      await invalidateCdnBuildTag({
+        projectId: "proj-12345",
+        releaseName: "rel",
+        outputDir: dir,
+        buildId: "old42",
+        run,
+        log,
+      });
+      expect(invalidateCall(calls)).toBeDefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("surfaces HTTP 403 details on REST lookup failure instead of hiding permission errors", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    try {
+      fetchMock
+        .mockResolvedValueOnce(json({ access_token: "wi-token" }))
+        .mockResolvedValueOnce(json({ error: { message: "Permission denied" } }, 403));
+
+      const { run } = fakeRunner([]);
+      await invalidateCdnBuildTag({
+        projectId: "proj-12345",
+        releaseName: "rel",
+        outputDir: dir,
+        buildId: "old42",
+        useRestApi: true,
+        run,
+        log,
+      });
+      expect(logs.some((l) => /HTTP 403: Permission denied/.test(l))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
