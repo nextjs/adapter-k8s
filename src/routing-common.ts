@@ -2120,6 +2120,39 @@ export function mergeHeaders(
   return merged;
 }
 
+/**
+ * Work around `@next/routing`'s falsy check on `x-middleware-override-headers`:
+ * `NextResponse.next({ request: { headers: new Headers() } })` emits
+ * `x-middleware-override-headers: ""`, which `responseToMiddlewareResult` skips because `""` is
+ * falsy — leaving every original client header intact and copying `x-middleware-override-headers`
+ * onto both request and response headers.
+ *
+ * When the header is present and empty after trimming, clear `reqHeaders` here and return a
+ * header-only `Response` view with `x-middleware-override-headers` (and any `x-middleware-request-*`)
+ * removed so `responseToMiddlewareResult` still processes `x-middleware-next`, rewrites, redirects,
+ * cookies, and custom response headers without resurrecting client headers.
+ */
+export function prepareMiddlewareOverrideResponse(
+  response: Response,
+  reqHeaders: Headers,
+): Response {
+  const overrideHeader = response.headers.get("x-middleware-override-headers");
+  if (overrideHeader === null || overrideHeader.trim() !== "") {
+    return response;
+  }
+  for (const key of Array.from(reqHeaders.keys())) {
+    reqHeaders.delete(key);
+  }
+  const cleanHeaders = new Headers(response.headers);
+  cleanHeaders.delete("x-middleware-override-headers");
+  for (const key of Array.from(cleanHeaders.keys())) {
+    if (key.toLowerCase().startsWith("x-middleware-request-")) {
+      cleanHeaders.delete(key);
+    }
+  }
+  return new Response(null, { status: response.status, headers: cleanHeaders });
+}
+
 export function mergeInvocationQuery(
   resolvedQuery: Record<string, string | string[]> | undefined,
   targetQuery: Record<string, string | string[]> | undefined,

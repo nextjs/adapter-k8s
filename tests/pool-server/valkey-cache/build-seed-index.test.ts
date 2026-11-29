@@ -366,5 +366,9 @@ describe("filesystem-mirror seeds (PPR shells, segments — sub-shell-generation
     const onceDecoded = decodeNextPathname("/sub/%252e%252e/%252e%252e/pages/secret");
     expect(onceDecoded).toBe("/sub/%2e%2e/%2e%2e/pages/secret");
     expect(await handler.get(onceDecoded, { kind: "APP_PAGE" })).toBeNull();
+    // Dispatch paths (getPeek / getSeed) also reject traversal and do not double-decode percent keys.
+    expect(await handler.getPeek("/sub/../../pages/secret", { kind: "APP_PAGE" })).toBeNull();
+    expect(await handler.getSeed("/sub/../../pages/secret", { kind: "APP_PAGE" })).toBeNull();
+    expect(await handler.getPeek("/a%20b", { kind: "APP_PAGE" })).toBeNull();
   });
 });

@@ -413,6 +413,39 @@ describe("Phase 1 / Phase 2 middleware request-header parity (N40 / finding #5)"
     expect(r.phase2.mwRequestHeaders).not.toHaveProperty("x-mw-request-headers");
     expect(r.phase1.mwRequestHeaders).not.toHaveProperty("x-mw-request-headers");
   });
+
+  it("clears all client request headers on both tiers when middleware emits an empty x-middleware-override-headers (real responseToMiddlewareResult)", async () => {
+    // NextResponse.next({ request: { headers: new Headers() } }) emits
+    // `x-middleware-override-headers: ""`. @next/routing's responseToMiddlewareResult checks
+    // truthiness and would skip the override branch unless prepareMiddlewareOverrideResponse
+    // handles the present-but-empty case first.
+    const r = await bothTiersWithMiddleware({
+      manifest: makeManifest(),
+      target: "/about",
+      headers: { "x-client-spoof": "evil", authorization: "Bearer raw" },
+      makeModule: () =>
+        realArtifact(
+          () =>
+            new Response(null, {
+              status: 200,
+              headers: {
+                "x-middleware-next": "1",
+                "x-middleware-override-headers": "",
+              },
+            }),
+        ),
+      resolution: () => ({
+        resolvedPathname: "/about",
+        resolvedQuery: {},
+        invocationTarget: { pathname: "/about", query: {} },
+      }),
+    });
+
+    expect(r.phase1.mwRequestHeaders).toEqual({});
+    expect(r.phase2.mwRequestHeaders).toEqual({});
+    expect(r.phase2.dispatch("x-mw-request-headers")).toBe("{}");
+    expect(r.phase2.dispatch("x-mw-evaluated")).toBe("ran");
+  });
 });
 
 /**
@@ -1397,6 +1430,8 @@ describe("no tier re-declares a shared routing helper", () => {
     "parseRequestUrl",
     "grantsSharedCacheFreshness",
     "assertValidRoutingManifest",
+    "mergeHeaders",
+    "prepareMiddlewareOverrideResponse",
   ];
   const read = (rel: string) =>
     readFileSync(fileURLToPath(new URL(`../src/${rel}`, import.meta.url)), "utf8");

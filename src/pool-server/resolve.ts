@@ -19,6 +19,7 @@ import {
   mergeInvocationQuery,
   middlewareAuthoredRedirect,
   normalizeResolvedRedirect,
+  prepareMiddlewareOverrideResponse,
   prepareRequest,
   queryFromUrl,
   resolveOutputPathname,
@@ -213,7 +214,7 @@ export function createLocalResolver(
                       middlewareRewriteStatus = response.status;
                     const reqHeaders = new Headers(ctx.headers);
                     const mwResult = responseToMiddlewareResult(
-                      response.clone(),
+                      prepareMiddlewareOverrideResponse(response, reqHeaders),
                       reqHeaders,
                       ctx.url,
                     );

@@ -575,4 +575,63 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
     socket.destroy();
     expect(closed).toBe(true);
   });
+
+  it("releases deferred handler body reservations only after yield completes or stream closes", async () => {
+    const { createRequestHandler } = await import("../../src/routing-service/handler.js");
+    const manifest = {
+      buildId: "b1",
+      basePath: "",
+      pathnames: ["/"],
+      poolAssignments: { "/": "default" },
+      pprRoutes: {},
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [],
+        afterFiles: [],
+        dynamicRoutes: [],
+        onMatch: [],
+        fallback: [],
+        shouldNormalizeNextData: false,
+      },
+      i18n: null,
+      trailingSlash: false,
+      middleware: { filePath: "mw.js", matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }] },
+      nextVersion: "16.3.8",
+    } as any;
+    const mw = {
+      default: async () => ({
+        response: new Response(new Uint8Array(80), { status: 200 }),
+        waitUntil: Promise.resolve(),
+      }),
+    };
+    const handler = createRequestHandler(manifest, mw, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+      releaseManagedByServer: true,
+    });
+    const proc = createProcessHandler(handler, false);
+    const gen1 = proc(once(makeRequestHeadersCallout("/")));
+    // First next() produces the yielded response and pauses at `yield response`.
+    const step1 = await gen1.next();
+    expect(step1.done).toBe(false);
+    expect(step1.value!.response.case).toBe("immediateResponse");
+    if (step1.value!.response.case === "immediateResponse") {
+      expect(step1.value!.response.value.status?.code).toBe(200);
+    }
+
+    // While gen1 is paused at `yield` (transport backpressure), a concurrent request sees budget full (503).
+    const [concurrent] = await collect(proc(once(makeRequestHeadersCallout("/"))));
+    expect(concurrent!.response.case).toBe("immediateResponse");
+    if (concurrent!.response.case === "immediateResponse") {
+      expect(concurrent!.response.value.status?.code).toBe(503);
+    }
+
+    // Advancing/finishing gen1 runs `finally` → releases budget → next request gets 200.
+    await gen1.next();
+    const [afterRelease] = await collect(proc(once(makeRequestHeadersCallout("/"))));
+    expect(afterRelease!.response.case).toBe("immediateResponse");
+    if (afterRelease!.response.case === "immediateResponse") {
+      expect(afterRelease!.response.value.status?.code).toBe(200);
+    }
+  });
 });

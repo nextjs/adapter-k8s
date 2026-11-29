@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { signRetention } from "../../src/retention.js";
-import { createRequestHandler } from "../../src/routing-service/handler.js";
+import { createRequestHandler, releaseRoutingResponse } from "../../src/routing-service/handler.js";
 import { createProcessHandler, plainResponseToProto } from "../../src/routing-service/server.js";
 import {
   ProcessingRequestSchema,
@@ -2513,5 +2513,90 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     const firstRes = await firstPromise;
     expect(firstRes.immediateResponse!.status!.code).toBe(200);
     expect((firstRes.immediateResponse!.body as Uint8Array).byteLength).toBe(80);
+  });
+
+  it("releases body budget promptly on overflow even when stream cancel() never resolves", async () => {
+    let call = 0;
+    const middlewareModule = {
+      default: vi.fn().mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          let chunks = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              chunks += 1;
+              controller.enqueue(new Uint8Array(chunks === 1 ? 80 : 40));
+            },
+            cancel() {
+              return new Promise(() => {});
+            },
+          });
+          return { response: new Response(stream, { status: 200 }), waitUntil: Promise.resolve() };
+        }
+        return {
+          response: new Response(new Uint8Array(80), { status: 200 }),
+          waitUntil: Promise.resolve(),
+        };
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+    });
+    const first = await handler(makeHeaders("/overflow"));
+    expect(first.immediateResponse!.status!.code).toBe(502);
+
+    // Budget was released despite the never-resolving cancel(), so the next 80-byte body succeeds.
+    const second = await handler(makeHeaders("/ok"));
+    expect(second.immediateResponse!.status!.code).toBe(200);
+    expect((second.immediateResponse!.body as Uint8Array).byteLength).toBe(80);
+  });
+
+  it("holds body budget until releaseRoutingResponse when releaseManagedByServer is enabled", async () => {
+    const middlewareModule = {
+      default: vi.fn().mockImplementation(async () => ({
+        response: new Response(new Uint8Array(80), { status: 200 }),
+        waitUntil: Promise.resolve(),
+      })),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+      releaseManagedByServer: true,
+    });
+    const first = await handler(makeHeaders("/one"));
+    expect(first.immediateResponse!.status!.code).toBe(200);
+
+    // While first is still awaiting transport handoff, the 80-byte reservation blocks another 80-byte body.
+    const second = await handler(makeHeaders("/two"));
+    expect(second.immediateResponse!.status!.code).toBe(503);
+
+    // Once server transport finishes yielding and releases `first`, budget is available again.
+    releaseRoutingResponse(first);
+    const third = await handler(makeHeaders("/three"));
+    expect(third.immediateResponse!.status!.code).toBe(200);
+    releaseRoutingResponse(third);
   });
 });

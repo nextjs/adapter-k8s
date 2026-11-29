@@ -362,7 +362,10 @@ async function main() {
   // Create handler and server. Mint the TLS identity first so createRoutingServer sees the
   // cert files (or their deliberate absence, after a generation failure) when it picks its
   // transport.
-  const handler = createRequestHandler(manifest, middlewareModule, { timeoutMs });
+  const handler = createRequestHandler(manifest, middlewareModule, {
+    timeoutMs,
+    releaseManagedByServer: true,
+  });
   ensureTlsIdentity();
   const server = createRoutingServer({ handler, port, host: listenHost, failOpen, timeoutMs });
 

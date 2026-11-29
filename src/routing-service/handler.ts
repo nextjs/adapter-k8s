@@ -25,6 +25,7 @@ import {
   middlewareAuthoredRedirect,
   normalizeResolvedRedirect,
   parseRequestUrl,
+  prepareMiddlewareOverrideResponse,
   prepareRequest,
   resolveOutputPathname,
   resolveRscOutput,
@@ -248,8 +249,21 @@ function withMiddlewareCachePolicy(headers: Record<string, string>): Record<stri
 const DEFAULT_MAX_IMMEDIATE_BODY_BYTES = 3 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BODY_BYTES = 32 * 1024 * 1024;
 
+const responseBodyReleasers = new WeakMap<ProcessingResponse, () => void>();
+
+/**
+ * Release any deferred immediate-body byte budget attached to a `ProcessingResponse` after
+ * protobuf serialization and transport write/yield complete (or on stream abort).
+ */
+export function releaseRoutingResponse(response: ProcessingResponse): void {
+  const release = responseBodyReleasers.get(response);
+  if (!release) return;
+  responseBodyReleasers.delete(response);
+  release();
+}
+
 type ReadBodyResult =
-  | { ok: true; body: Uint8Array }
+  | { ok: true; body: Uint8Array; reservedBytes: number }
   | { ok: false; reason: "too-large" | "budget-exceeded" };
 
 async function readBoundedResponseBody(
@@ -257,21 +271,22 @@ async function readBoundedResponseBody(
   maxBytes: number,
   budget: { used: number; limit: number },
   signal?: AbortSignal,
+  keepReservationOnSuccess = false,
 ): Promise<ReadBodyResult> {
-  if (!res.body) return { ok: true, body: new Uint8Array(0) };
+  if (!res.body) return { ok: true, body: new Uint8Array(0), reservedBytes: 0 };
   if (signal?.aborted) {
-    await res.body.cancel(signal.reason).catch(() => {});
+    void res.body.cancel(signal.reason).catch(() => {});
     throw signal.reason ?? new DOMException("Aborted", "AbortError");
   }
   const contentLengthHeader = res.headers.get("content-length");
   if (contentLengthHeader && /^\d+$/.test(contentLengthHeader.trim())) {
     const declared = Number(contentLengthHeader.trim());
     if (declared > maxBytes) {
-      await res.body.cancel().catch(() => {});
+      void res.body.cancel().catch(() => {});
       return { ok: false, reason: "too-large" };
     }
     if (budget.used + declared > budget.limit) {
-      await res.body.cancel().catch(() => {});
+      void res.body.cancel().catch(() => {});
       return { ok: false, reason: "budget-exceeded" };
     }
   }
@@ -279,6 +294,7 @@ async function readBoundedResponseBody(
   const chunks: Uint8Array[] = [];
   let total = 0;
   let aborted = false;
+  let keepReserved = false;
   const onAbort = () => {
     aborted = true;
     void reader.cancel(signal?.reason).catch(() => {});
@@ -293,11 +309,13 @@ async function readBoundedResponseBody(
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
+        // Initiate cancellation without awaiting: a stalled/teed stream's cancel() promise must
+        // never block `finally` from releasing reserved budget bytes.
+        void reader.cancel().catch(() => {});
         return { ok: false, reason: "too-large" };
       }
       if (budget.used + value.byteLength > budget.limit) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         return { ok: false, reason: "budget-exceeded" };
       }
       budget.used += value.byteLength;
@@ -310,10 +328,13 @@ async function readBoundedResponseBody(
       out.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return { ok: true, body: out };
+    keepReserved = keepReservationOnSuccess && total > 0;
+    return { ok: true, body: out, reservedBytes: keepReserved ? total : 0 };
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    budget.used = Math.max(0, budget.used - total);
+    if (!keepReserved) {
+      budget.used = Math.max(0, budget.used - total);
+    }
     reader.releaseLock();
   }
 }
@@ -325,6 +346,9 @@ export function createRequestHandler(
     timeoutMs?: number;
     maxImmediateBodyBytes?: number;
     maxTotalBodyBytes?: number;
+    /** When true, keep immediate body byte reservations alive until `releaseRoutingResponse()` is
+     * called by `createProcessHandler` after protobuf serialization and transport yield. */
+    releaseManagedByServer?: boolean;
   },
 ) {
   // Shared secret authenticating the internal dispatch headers to the pool. Present in GKE
@@ -353,6 +377,7 @@ export function createRequestHandler(
   // instead of racing a shed response it can no longer influence. 0 disables.
   const timeoutMs = opts?.timeoutMs ?? 0;
   const maxImmediateBodyBytes = opts?.maxImmediateBodyBytes ?? DEFAULT_MAX_IMMEDIATE_BODY_BYTES;
+  const releaseManagedByServer = opts?.releaseManagedByServer ?? false;
   const bodyBudget = {
     used: 0,
     limit: opts?.maxTotalBodyBytes ?? DEFAULT_MAX_TOTAL_BODY_BYTES,
@@ -650,7 +675,11 @@ export function createRequestHandler(
               // unconsumed branch that holds chunks in memory and stops reader.cancel() from
               // cancelling the underlying source. responseToMiddlewareResult reads only status
               // and headers.
-              const mwResult = responseToMiddlewareResult(invoked.response, reqHeaders, ctx.url);
+              const mwResult = responseToMiddlewareResult(
+                prepareMiddlewareOverrideResponse(invoked.response, reqHeaders),
+                reqHeaders,
+                ctx.url,
+              );
               middlewareRequestHeaders = reqHeaders;
               return mwResult;
             } catch (err) {
@@ -757,6 +786,7 @@ export function createRequestHandler(
         maxImmediateBodyBytes,
         bodyBudget,
         shedSignal,
+        releaseManagedByServer,
       );
       if (!bodyResult.ok) {
         return buildImmediateResponse(
@@ -767,13 +797,19 @@ export function createRequestHandler(
             : "Middleware response body too large",
         );
       }
-      return buildImmediateResponse(
+      const immediate = buildImmediateResponse(
         mwRes.status,
         // S4: a middleware-AUTHORED body is the middleware-covered case by definition.
         withMiddlewareCachePolicy(withRscCacheBustingGuard(respHeaders, unvalidatedRscRequest)),
         bodyResult.body,
         setCookies,
       );
+      if (bodyResult.reservedBytes > 0) {
+        responseBodyReleasers.set(immediate, () => {
+          bodyBudget.used = Math.max(0, bodyBudget.used - bodyResult.reservedBytes);
+        });
+      }
+      return immediate;
     }
 
     const externalRewrite = resolution.externalRewrite;

@@ -25,6 +25,7 @@ import type {
   ProcessingResponse as PlainProcessingResponse,
 } from "./ext-proc-types.js";
 import { buildHeaderMutationResponse } from "./response-builders.js";
+import { releaseRoutingResponse } from "./handler.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
@@ -305,70 +306,76 @@ export function createProcessHandler(
       const method = requestMetricHttpMethod(requestHeaders);
       const providerAttributes = runtimeTelemetryAttributes();
       const parentContext = requestParentContext(requestTraceCarrier(requestHeaders), false);
-      const response = await withAdapterSpan(
-        "adapter-k8s.routing.request",
-        parentContext,
-        {
-          "adapter_k8s.component": "routing-service",
-          "http.request.method": method,
-          ...providerAttributes,
-        },
-        async ({ span, spanContext }) => {
-          let metricAttributes = {
+      let plainResult: PlainProcessingResponse | undefined;
+      try {
+        const response = await withAdapterSpan(
+          "adapter-k8s.routing.request",
+          parentContext,
+          {
             "adapter_k8s.component": "routing-service",
             "http.request.method": method,
-            "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
             ...providerAttributes,
-          };
-          try {
-            const result = await withTimeout(handler(requestHeaders), timeoutMs);
-            const outcome = routingResult(result);
-            metricAttributes = {
+          },
+          async ({ span, spanContext }) => {
+            let metricAttributes = {
               "adapter_k8s.component": "routing-service",
               "http.request.method": method,
-              "adapter_k8s.routing.result": outcome.result,
+              "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
               ...providerAttributes,
-              ...(outcome.pool ? { "adapter_k8s.pool.name": outcome.pool } : {}),
             };
-            setSpanAttributes(span, metricAttributes);
-            if (outcome.statusCode !== undefined) setSpanHttpStatus(span, outcome.statusCode);
+            try {
+              const result = await withTimeout(handler(requestHeaders), timeoutMs);
+              plainResult = result;
+              const outcome = routingResult(result);
+              metricAttributes = {
+                "adapter_k8s.component": "routing-service",
+                "http.request.method": method,
+                "adapter_k8s.routing.result": outcome.result,
+                ...providerAttributes,
+                ...(outcome.pool ? { "adapter_k8s.pool.name": outcome.pool } : {}),
+              };
+              setSpanAttributes(span, metricAttributes);
+              if (outcome.statusCode !== undefined) setSpanHttpStatus(span, outcome.statusCode);
 
-            // Propagate the routing span to the pool. The handler's header-budget guard keeps a
-            // 2 KiB reserve for post-ext_proc mutations; these bounded W3C fields fit inside it.
-            injectTraceHeaders(spanContext, (key, value) =>
-              setPlainRequestHeader(result, key, value),
-            );
-            return plainResponseToProto(result);
-          } catch (err) {
-            console.error("ext_proc handler error:", err);
-            recordSpanError(span, err);
-            setSpanAttributes(span, metricAttributes);
-            if (!failOpen) setSpanHttpStatus(span, 500);
-            if (!failOpen) return internalError500();
+              // Propagate the routing span to the pool. The handler's header-budget guard keeps a
+              // 2 KiB reserve for post-ext_proc mutations; these bounded W3C fields fit inside it.
+              injectTraceHeaders(spanContext, (key, value) =>
+                setPlainRequestHeader(result, key, value),
+              );
+              return plainResponseToProto(result);
+            } catch (err) {
+              console.error("ext_proc handler error:", err);
+              recordSpanError(span, err);
+              setSpanAttributes(span, metricAttributes);
+              if (!failOpen) setSpanHttpStatus(span, 500);
+              if (!failOpen) return internalError500();
 
-            // The request still reaches a pool on fail-open. Strip every spoofable internal
-            // dispatch/credential header and clear the route cache so a client-supplied
-            // x-upstream-pool or dispatch header cannot survive fail-open, while still
-            // propagating this failed routing span so the trace stays connected.
-            const continued = buildHeaderMutationResponse(
-              [],
-              [
-                ...INTERNAL_DISPATCH_HEADERS,
-                ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-                INTERNAL_SECRET_HEADER,
-                INTERNAL_DISPATCH_PROOF_HEADER,
-              ],
-            );
-            injectTraceHeaders(spanContext, (key, value) =>
-              setPlainRequestHeader(continued, key, value),
-            );
-            return plainResponseToProto(continued);
-          } finally {
-            recordRoutingRequest(performance.now() - startedAt, metricAttributes);
-          }
-        },
-      );
-      yield response;
+              // The request still reaches a pool on fail-open. Strip every spoofable internal
+              // dispatch/credential header and clear the route cache so a client-supplied
+              // x-upstream-pool or dispatch header cannot survive fail-open, while still
+              // propagating this failed routing span so the trace stays connected.
+              const continued = buildHeaderMutationResponse(
+                [],
+                [
+                  ...INTERNAL_DISPATCH_HEADERS,
+                  ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+                  INTERNAL_SECRET_HEADER,
+                  INTERNAL_DISPATCH_PROOF_HEADER,
+                ],
+              );
+              injectTraceHeaders(spanContext, (key, value) =>
+                setPlainRequestHeader(continued, key, value),
+              );
+              return plainResponseToProto(continued);
+            } finally {
+              recordRoutingRequest(performance.now() - startedAt, metricAttributes);
+            }
+          },
+        );
+        yield response;
+      } finally {
+        if (plainResult) releaseRoutingResponse(plainResult);
+      }
     }
   };
 }
