@@ -2389,4 +2389,129 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     expect(parsed["x-from-pass2"]).toBe("yes");
     expect(parsed["set-cookie"]).toEqual(["p1=1; Path=/", "p2=2; Path=/"]);
   });
+
+  it("caps oversized streaming middleware immediate response bodies with 502 and cancels the stream", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(stream, { status: 200 }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+    });
+    const res = await handler(makeHeaders("/big"));
+    expect(res.immediateResponse!.status!.code).toBe(502);
+    expect(cancelled).toBe(true);
+  });
+
+  it("cancels a stalled middleware response body stream when shedSignal aborts", async () => {
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(stalled, { status: 200 }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, { timeoutMs: 30 });
+    await expect(handler(makeHeaders("/stalled"))).rejects.toThrow();
+    expect(cancelled).toBe(true);
+  });
+
+  it("enforces the process-wide immediate body budget with 503", async () => {
+    let releaseFirst!: () => void;
+    const firstStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(80));
+      },
+      pull(controller) {
+        return new Promise<void>((resolve) => {
+          releaseFirst = () => {
+            controller.close();
+            resolve();
+          };
+        });
+      },
+    });
+    const secondStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(40));
+        controller.close();
+      },
+    });
+    let call = 0;
+    const middlewareModule = {
+      default: vi.fn().mockImplementation(async () => {
+        call += 1;
+        return {
+          response: new Response(call === 1 ? firstStream : secondStream, { status: 200 }),
+          waitUntil: Promise.resolve(),
+        };
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+    });
+    const firstPromise = handler(makeHeaders("/first"));
+    // Let first request read its 80-byte chunk and block in pull().
+    await new Promise((r) => setTimeout(r, 10));
+    const secondRes = await handler(makeHeaders("/second"));
+    expect(secondRes.immediateResponse!.status!.code).toBe(503);
+
+    releaseFirst();
+    const firstRes = await firstPromise;
+    expect(firstRes.immediateResponse!.status!.code).toBe(200);
+    expect((firstRes.immediateResponse!.body as Uint8Array).byteLength).toBe(80);
+  });
 });

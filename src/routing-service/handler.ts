@@ -242,10 +242,90 @@ function withMiddlewareCachePolicy(headers: Record<string, string>): Record<stri
   return enforceSharedCachePolicyHeaders(headers, "no-cache");
 }
 
+// Immediate middleware responses are serialized inside ConnectRPC's writeMaxBytes (4 MiB)
+// envelope. Cap each buffered body at 3 MiB (leaving headroom for protobuf framing and headers)
+// and bound concurrent buffered bytes across all in-flight responses at 32 MiB.
+const DEFAULT_MAX_IMMEDIATE_BODY_BYTES = 3 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BODY_BYTES = 32 * 1024 * 1024;
+
+type ReadBodyResult =
+  | { ok: true; body: Uint8Array }
+  | { ok: false; reason: "too-large" | "budget-exceeded" };
+
+async function readBoundedResponseBody(
+  res: Response,
+  maxBytes: number,
+  budget: { used: number; limit: number },
+  signal?: AbortSignal,
+): Promise<ReadBodyResult> {
+  if (!res.body) return { ok: true, body: new Uint8Array(0) };
+  if (signal?.aborted) {
+    await res.body.cancel(signal.reason).catch(() => {});
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader && /^\d+$/.test(contentLengthHeader.trim())) {
+    const declared = Number(contentLengthHeader.trim());
+    if (declared > maxBytes) {
+      await res.body.cancel().catch(() => {});
+      return { ok: false, reason: "too-large" };
+    }
+    if (budget.used + declared > budget.limit) {
+      await res.body.cancel().catch(() => {});
+      return { ok: false, reason: "budget-exceeded" };
+    }
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let aborted = false;
+  const onAbort = () => {
+    aborted = true;
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (aborted || signal?.aborted) {
+        throw signal?.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: "too-large" };
+      }
+      if (budget.used + value.byteLength > budget.limit) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, reason: "budget-exceeded" };
+      }
+      budget.used += value.byteLength;
+      total += value.byteLength;
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, body: out };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    budget.used = Math.max(0, budget.used - total);
+    reader.releaseLock();
+  }
+}
+
 export function createRequestHandler(
   manifest: RoutingManifest,
   middlewareModule: LoadedModule | null,
-  opts?: { timeoutMs?: number },
+  opts?: {
+    timeoutMs?: number;
+    maxImmediateBodyBytes?: number;
+    maxTotalBodyBytes?: number;
+  },
 ) {
   // Shared secret authenticating the internal dispatch headers to the pool. Present in GKE
   // (injected from a Secret); absent in emulate/tests, where the pool trusts nothing over the
@@ -272,6 +352,11 @@ export function createRequestHandler(
   // this signal aborts so middleware awaiting a slow upstream is actually cancelled
   // instead of racing a shed response it can no longer influence. 0 disables.
   const timeoutMs = opts?.timeoutMs ?? 0;
+  const maxImmediateBodyBytes = opts?.maxImmediateBodyBytes ?? DEFAULT_MAX_IMMEDIATE_BODY_BYTES;
+  const bodyBudget = {
+    used: 0,
+    limit: opts?.maxTotalBodyBytes ?? DEFAULT_MAX_TOTAL_BODY_BYTES,
+  };
 
   return async function handleRequest(
     requestHeaders: HeaderValue[],
@@ -561,11 +646,11 @@ export function createRequestHandler(
               // handler unmodified. Capture it and transport it below (x-mw-request-headers),
               // exactly as pool-server/resolve.ts does for Phase 1.
               const reqHeaders = new Headers(ctx.headers);
-              const mwResult = responseToMiddlewareResult(
-                invoked.response.clone(),
-                reqHeaders,
-                ctx.url,
-              );
+              // Do not call invoked.response.clone(): cloning tees the body stream into an
+              // unconsumed branch that holds chunks in memory and stops reader.cancel() from
+              // cancelling the underlying source. responseToMiddlewareResult reads only status
+              // and headers.
+              const mwResult = responseToMiddlewareResult(invoked.response, reqHeaders, ctx.url);
               middlewareRequestHeaders = reqHeaders;
               return mwResult;
             } catch (err) {
@@ -664,16 +749,29 @@ export function createRequestHandler(
       const mwRes = middlewareResponse as Response;
       const respHeaders = copyImmediateResponseHeaders(mwRes.headers);
       const setCookies = mwRes.headers.getSetCookie();
+      // N40: carry the body as BYTES, streamed with per-response + process-wide bounds and true
+      // reader.cancel() on shedSignal abort so oversized or stalled middleware bodies cannot OOM
+      // the routing-service pod or outlive the request timeout.
+      const bodyResult = await readBoundedResponseBody(
+        mwRes,
+        maxImmediateBodyBytes,
+        bodyBudget,
+        shedSignal,
+      );
+      if (!bodyResult.ok) {
+        return buildImmediateResponse(
+          bodyResult.reason === "budget-exceeded" ? 503 : 502,
+          { "content-type": "text/plain; charset=utf-8" },
+          bodyResult.reason === "budget-exceeded"
+            ? "Routing service body buffer budget exceeded"
+            : "Middleware response body too large",
+        );
+      }
       return buildImmediateResponse(
         mwRes.status,
         // S4: a middleware-AUTHORED body is the middleware-covered case by definition.
         withMiddlewareCachePolicy(withRscCacheBustingGuard(respHeaders, unvalidatedRscRequest)),
-        // N40: carry the body as BYTES. `await mwRes.text()` decoded it as UTF-8 and
-        // server.ts's `toBytes` re-encoded it, so every byte >= 0x80 in a
-        // middleware-authored binary body became U+FFFD (3 bytes) — measured: an 8-byte PNG
-        // signature arrived as 10 bytes. Phase 1 streams the real body
-        // (pool-server/dispatch.ts), so this was edge-only corruption.
-        new Uint8Array(await mwRes.arrayBuffer()),
+        bodyResult.body,
         setCookies,
       );
     }

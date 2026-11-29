@@ -509,4 +509,70 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
 
     expect(handler).not.toHaveBeenCalled();
   });
+
+  it("closes idle HTTP/2 sessions after idleTimeoutMs without severing active streams", async () => {
+    let finishInFlight!: () => void;
+    const server = createRoutingServer({
+      handler: () =>
+        new Promise((resolve) => {
+          finishInFlight = () =>
+            resolve({
+              requestHeaders: { response: { status: "CONTINUE" } },
+            });
+        }),
+      port: 0,
+      host: "127.0.0.1",
+      idleTimeoutMs: 60,
+    });
+    const { port } = await server.start();
+    try {
+      // 1. An idle session with zero streams closes after idleTimeoutMs.
+      const idleClient = http2.connect(`http://127.0.0.1:${port}`);
+      const idleClosed = eventOnce(idleClient, "close");
+      await idleClosed;
+      expect(idleClient.closed).toBe(true);
+
+      // 2. A session carrying an active stream stays open past idleTimeoutMs.
+      const activeClient = http2.connect(`http://127.0.0.1:${port}`);
+      const req = activeClient.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+      });
+      const payload = toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/slow"));
+      const frame = Buffer.alloc(5 + payload.byteLength);
+      frame[0] = 0;
+      frame.writeUInt32BE(payload.byteLength, 1);
+      frame.set(payload, 5);
+      req.write(frame);
+      req.end();
+
+      // Wait longer than idleTimeoutMs while the handler is still pending.
+      await new Promise((r) => setTimeout(r, 120));
+      expect(activeClient.closed).toBe(false);
+      finishInFlight();
+      const [status] = await eventOnce(req, "response");
+      expect(status[":status"]).toBe(200);
+      req.resume();
+      await eventOnce(req, "end");
+      activeClient.close();
+      await eventOnce(activeClient, "close");
+    } finally {
+      await server.stop({ graceMs: 1000 });
+    }
+  });
+
+  it("closes health server promptly even with an open keep-alive connection", async () => {
+    const health = await startHealthServer(0, () => true, "127.0.0.1");
+    const socket = tcpConnect(health.port, "127.0.0.1");
+    await eventOnce(socket, "connect");
+    socket.write("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    await eventOnce(socket, "data");
+    const closed = await Promise.race([
+      health.close().then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 500)),
+    ]);
+    socket.destroy();
+    expect(closed).toBe(true);
+  });
 });

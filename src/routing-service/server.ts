@@ -56,7 +56,15 @@ export interface RoutingServerOptions {
   // Per-request budget (ms) for the handler; 0 disables. Shed a slow request
   // deterministically before the ext_proc deadline. Only bounds async slowness.
   timeoutMs?: number;
+  /** Idle HTTP/2 session timeout (ms); closes only when zero streams are active. 0 disables. */
+  idleTimeoutMs?: number;
 }
+
+const EXT_PROC_READ_MAX_BYTES = 1024 * 1024; // 1 MiB per inbound ext_proc message
+const EXT_PROC_WRITE_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB per outbound ext_proc message
+const HTTP2_MAX_CONCURRENT_STREAMS = 1024;
+const HTTP2_MAX_SESSION_MEMORY_MB = 16;
+const DEFAULT_HTTP2_SESSION_IDLE_TIMEOUT_MS = 120_000;
 
 const encoder = new TextEncoder();
 // N40: a body that is ALREADY bytes must pass through untouched. Encoding a string is only
@@ -407,7 +415,14 @@ export async function startHealthServer(
   const address = srv.address();
   const boundPort = typeof address === "object" && address ? address.port : port;
   console.log(`Routing health server on port ${boundPort}`);
-  return { port: boundPort, close: () => new Promise<void>((r) => srv.close(() => r())) };
+  return {
+    port: boundPort,
+    close: () =>
+      new Promise<void>((r) => {
+        srv.close(() => r());
+        srv.closeAllConnections?.();
+      }),
+  };
 }
 interface HealthServer {
   port: number;
@@ -415,7 +430,14 @@ interface HealthServer {
 }
 
 export function createRoutingServer(options: RoutingServerOptions) {
-  const { handler, port, host = "0.0.0.0", failOpen = true, timeoutMs = 0 } = options;
+  const {
+    handler,
+    port,
+    host = "0.0.0.0",
+    failOpen = true,
+    timeoutMs = 0,
+    idleTimeoutMs = DEFAULT_HTTP2_SESSION_IDLE_TIMEOUT_MS,
+  } = options;
 
   const processImpl = createProcessHandler(handler, failOpen, timeoutMs);
   const routes = (router: ConnectRouter) =>
@@ -437,13 +459,26 @@ export function createRoutingServer(options: RoutingServerOptions) {
   const h2cDeclared = process.env.ROUTING_TRANSPORT?.trim() === "h2c";
   const useTls =
     !h2cDeclared && !!(certFile && keyFile && existsSync(certFile) && existsSync(keyFile));
-  const nodeHandler = connectNodeAdapter({ routes });
+  const nodeHandler = connectNodeAdapter({
+    routes,
+    readMaxBytes: EXT_PROC_READ_MAX_BYTES,
+    writeMaxBytes: EXT_PROC_WRITE_MAX_BYTES,
+  });
+  const h2Limits = {
+    settings: { maxConcurrentStreams: HTTP2_MAX_CONCURRENT_STREAMS },
+    maxSessionMemory: HTTP2_MAX_SESSION_MEMORY_MB,
+  };
   const server: Http2Server = useTls
     ? createSecureServer(
-        { cert: readFileSync(certFile!), key: readFileSync(keyFile!), allowHTTP1: false },
+        {
+          ...h2Limits,
+          cert: readFileSync(certFile!),
+          key: readFileSync(keyFile!),
+          allowHTTP1: false,
+        },
         nodeHandler,
       )
-    : createServer(nodeHandler);
+    : createServer(h2Limits, nodeHandler);
   console.log(`Routing service transport: ${useTls ? "TLS (h2)" : "plaintext (h2c)"}`);
 
   const sessions = new Set<ServerHttp2Session>();
@@ -457,6 +492,21 @@ export function createRoutingServer(options: RoutingServerOptions) {
   server.on("session", (session) => {
     sessions.add(session);
     session.once("close", () => sessions.delete(session));
+    let activeStreams = 0;
+    session.on("stream", (stream) => {
+      activeStreams++;
+      stream.once("close", () => {
+        activeStreams = Math.max(0, activeStreams - 1);
+      });
+    });
+    if (idleTimeoutMs > 0) {
+      session.setTimeout(idleTimeoutMs, () => {
+        // Never sever a session carrying active ext_proc streams; close only when truly idle.
+        if (activeStreams === 0 && !session.closed && !session.destroyed) {
+          session.close();
+        }
+      });
+    }
     // A TLS handshake accepted before listener closure can finish after it.
     if (closing) session.close();
   });
