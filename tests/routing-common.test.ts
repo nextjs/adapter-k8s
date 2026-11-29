@@ -26,6 +26,7 @@ import {
   assertValidRoutingManifest,
   collapseSlashesRedirect,
   enforceSharedCachePolicyHeaders,
+  filterInternalQuery,
   fitsPoolHeaderBudget,
   grantsSharedCacheFreshness,
   headerBlockBytes,
@@ -47,6 +48,7 @@ import {
   queryFromUrl,
   resolveOutputPathname,
   rscParentCandidates,
+  sanitizeRouteMatches,
   stripAddedLocale,
   stripBasePath,
   templateOutputCandidates,
@@ -1181,5 +1183,35 @@ describe("shared-cache freshness & i18n middleware coverage (PR 0b)", () => {
         basePath: "/docs",
       }),
     ).toBe(true);
+  });
+
+  it("rejects trailing slashes and backslashes in parseRequestUrl hostHeader", () => {
+    expect(() => parseRequestUrl("/path", "example.com/")).toThrow(/malformed Host/);
+    expect(() => parseRequestUrl("/path", "example.com\\")).toThrow(/malformed Host/);
+    expect(() => parseRequestUrl("/path", "example.com/foo")).toThrow(/malformed Host/);
+    expect(parseRequestUrl("/path", "example.com").href).toBe("http://example.com/path");
+  });
+
+  it("uses null-prototype objects for query and route-match accumulators", () => {
+    const query = queryFromUrl(
+      new URL("https://example.com/?toString=1&__proto__=2&constructor=3"),
+    );
+    expect(Object.getPrototypeOf(query)).toBeNull();
+    expect(query.toString).toBe("1");
+    expect(query["__proto__"]).toBe("2");
+    expect(query.constructor).toBe("3");
+
+    const filtered = filterInternalQuery(query);
+    expect(Object.getPrototypeOf(filtered)).toBeNull();
+    expect(filtered!.toString).toBe("1");
+    expect(filtered!["__proto__"]).toBe("2");
+
+    const rawMatches: Record<string, string> = Object.create(null);
+    rawMatches["__proto__"] = "evil";
+    rawMatches.slug = "ok";
+    const sanitized = sanitizeRouteMatches(rawMatches);
+    expect(Object.getPrototypeOf(sanitized)).toBeNull();
+    expect(sanitized!["__proto__"]).toBe("evil");
+    expect(sanitized!.slug).toBe("ok");
   });
 });

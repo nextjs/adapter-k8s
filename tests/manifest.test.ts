@@ -1,5 +1,5 @@
 // tests/manifest.test.ts
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +8,8 @@ import {
   mockAppPage,
   mockAppRoute,
   mockOutputs,
+  mockPage,
+  mockPagesApi,
   mockPrerender,
   mockStaticFile,
   mockRouting,
@@ -950,6 +952,93 @@ describe("buildRoutingManifest public files", () => {
       expect(manifest.pathnames).toContain("/static/data.txt");
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it("inherits poolAssignments['/'] from '/index' before defaultPool fallback", () => {
+    const apiOut = mockPagesApi({ pathname: "/api/ping" });
+    const indexOut = mockPage({ pathname: "/index" });
+    const outputs = mockOutputs({ pagesApi: [apiOut], pages: [indexOut] });
+    const pools = new Map<string, PoolDefinition>([
+      ["api", { name: "api", outputs: [apiOut], config: { routes: ["/api/**"] } }],
+      ["pages", { name: "pages", outputs: [indexOut], config: { routes: ["pages"] } }],
+    ]);
+    const manifest = buildRoutingManifest({
+      routing: mockRouting(),
+      outputs,
+      pools,
+      buildId: "b",
+      basePath: "",
+      i18n: null,
+      trailingSlash: false,
+      nextVersion: "16.2.0",
+      projectDir: "/app",
+    });
+    expect(manifest.poolAssignments["/index"]).toBe("pages");
+    expect(manifest.poolAssignments["/"]).toBe("pages");
+  });
+
+  it("wraps partial (?i:...) route regexes without double-wrapping already wrapped regexes", () => {
+    const outputs = mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] });
+    const pools = new Map<string, PoolDefinition>([
+      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+    ]);
+    const routing = mockRouting({
+      beforeFiles: [
+        { sourceRegex: "(?i:^/already$)", destination: "/a" },
+        { sourceRegex: "(?i:^/foo)/bar$", destination: "/b" },
+        { sourceRegex: "(?i:^/a)|^/b$", destination: "/c" },
+      ] as any,
+    });
+    const manifest = buildRoutingManifest({
+      routing,
+      outputs,
+      pools,
+      buildId: "b",
+      basePath: "",
+      i18n: null,
+      trailingSlash: false,
+      nextVersion: "16.2.0",
+      projectDir: "/app",
+    });
+    expect(manifest.routeGraph.beforeFiles.map((r) => r.sourceRegex)).toEqual([
+      "(?i:^/already$)",
+      "(?i:(?i:^/foo)/bar$)",
+      "(?i:(?i:^/a)|^/b$)",
+    ]);
+  });
+
+  it("warns without throwing on potentially backtracking routeGraph has/missing conditions", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const outputs = mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] });
+      const pools = new Map<string, PoolDefinition>([
+        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+      ]);
+      const routing = mockRouting({
+        beforeFiles: [
+          {
+            sourceRegex: "^/guarded$",
+            has: [{ type: "header", key: "x-val", value: "^(a+)+$" }],
+          },
+        ] as any,
+      });
+      expect(() =>
+        buildRoutingManifest({
+          routing,
+          outputs,
+          pools,
+          buildId: "b",
+          basePath: "",
+          i18n: null,
+          trailingSlash: false,
+          nextVersion: "16.2.0",
+          projectDir: "/app",
+        }),
+      ).not.toThrow();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("routeGraph.beforeFiles"));
+    } finally {
+      warn.mockRestore();
     }
   });
 });

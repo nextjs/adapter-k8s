@@ -260,8 +260,9 @@ describe("createRequestHandler", () => {
     const setHeaders = response.immediateResponse!.headers!.setHeaders!;
     const loc = setHeaders.find((h) => h.header.key === "location");
     expect(loc!.header.value).toBe("/login");
-    // `next start` pairs a 308 with `Refresh: 0;url=<location>` (router-server.ts).
-    expect(setHeaders.find((h) => h.header.key === "Refresh")!.header.value).toBe("0;url=/login");
+    // `next start` pairs a 308 with `Refresh: 0;url=<location>` (router-server.ts);
+    // HTTP/2 requires lowercase header names on ext_proc immediateResponse.
+    expect(setHeaders.find((h) => h.header.key === "refresh")!.header.value).toBe("0;url=/login");
   });
 
   it("hands an authenticated external-rewrite terminal to the pool instead of re-resolving", async () => {
@@ -1729,7 +1730,7 @@ describe("RSC redirects keep the real 3xx (next start parity)", () => {
     const setHeaders = response.immediateResponse!.headers!.setHeaders!;
     expect(setHeaders.find((h) => h.header.key === "x-nextjs-redirect")).toBeUndefined();
     expect(setHeaders.find((h) => h.header.key === "location")!.header.value).toBe("/new");
-    expect(setHeaders.find((h) => h.header.key === "Refresh")!.header.value).toBe("0;url=/new");
+    expect(setHeaders.find((h) => h.header.key === "refresh")!.header.value).toBe("0;url=/new");
   });
 
   it("treats a non-RSC redirect identically (no RSC special-case remains)", async () => {
@@ -2280,5 +2281,112 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     const headers = res.immediateResponse!.headers!.setHeaders!;
     const location = headers.find((h) => h.header.key.toLowerCase() === "location")?.header.value;
     expect(location).toBe("https://example.com//evil.com");
+  });
+
+  it("coalesces duplicate singleton request headers (first wins) and decodes non-UTF8 wire bytes as latin1", async () => {
+    let seenHeaders: Headers | undefined;
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      seenHeaders = params.headers;
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+
+    const handler = createRequestHandler(makeManifest(), null);
+    const res = await handler([
+      ...makeHeaders("/about"),
+      { key: "authorization", value: "Bearer first" },
+      { key: "authorization", value: "Bearer second" },
+      { key: "cookie", value: "a=1" },
+      { key: "cookie", value: "b=2" },
+      { key: "x-raw", rawValue: Buffer.from([0x61, 0xff, 0x62]) },
+    ]);
+
+    expect(res.requestHeaders).toBeDefined();
+    expect(seenHeaders?.get("authorization")).toBe("Bearer first");
+    expect(seenHeaders?.get("cookie")).toBe("a=1; b=2");
+    expect(seenHeaders?.get("x-raw")).toBe("a\xffb");
+  });
+
+  it("strips internal x-middleware-* (keeping x-middleware-skip) and HTTP/2 hop-by-hop headers from immediate responses", async () => {
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response("ok", {
+          status: 200,
+          headers: {
+            "x-middleware-next": "1",
+            "x-middleware-override-headers": "x-foo",
+            "x-middleware-request-x-foo": "bar",
+            "x-middleware-skip": "1",
+            connection: "keep-alive, x-hop-custom",
+            "keep-alive": "timeout=5",
+            "transfer-encoding": "chunked",
+            "x-hop-custom": "drop-me",
+            "x-safe": "keep-me",
+          },
+        }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule);
+    const res = await handler(makeHeaders("/secret"));
+    const keys = res.immediateResponse!.headers!.setHeaders!.map((h) => h.header.key);
+    expect(keys).toContain("x-safe");
+    expect(keys).toContain("x-middleware-skip");
+    expect(keys).not.toContain("x-middleware-next");
+    expect(keys).not.toContain("x-middleware-override-headers");
+    expect(keys).not.toContain("x-middleware-request-x-foo");
+    expect(keys).not.toContain("connection");
+    expect(keys).not.toContain("keep-alive");
+    expect(keys).not.toContain("transfer-encoding");
+    expect(keys).not.toContain("x-hop-custom");
+  });
+
+  it("merges pass-1 resolvedHeaders across an i18n trailing-slash retry", async () => {
+    let call = 0;
+    vi.mocked(resolveRoutes).mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        const firstHeaders = new Headers({ "x-from-pass1": "yes" });
+        firstHeaders.append("set-cookie", "p1=1; Path=/");
+        return {
+          redirect: { url: new URL("https://app.example.com/en/"), status: 308 },
+          resolvedHeaders: firstHeaders,
+        } as any;
+      }
+      const secondHeaders = new Headers({ "x-from-pass2": "yes" });
+      secondHeaders.append("set-cookie", "p2=2; Path=/");
+      return {
+        resolvedPathname: "/",
+        invocationTarget: { pathname: "/", query: {} },
+        resolvedHeaders: secondHeaders,
+      } as any;
+    });
+
+    const manifest = makeManifest({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+    });
+    const handler = createRequestHandler(manifest, null);
+    const res = await handler(makeHeaders("/"));
+    expect(call).toBe(2);
+    const setHeaders = res.requestHeaders!.response!.headerMutation!.setHeaders!;
+    const resolvedRaw = setHeaders.find((h) => h.header.key === "x-resolved-headers")?.header.value;
+    expect(resolvedRaw).toBeDefined();
+    const parsed = JSON.parse(resolvedRaw!);
+    expect(parsed["x-from-pass1"]).toBe("yes");
+    expect(parsed["x-from-pass2"]).toBe("yes");
+    expect(parsed["set-cookie"]).toEqual(["p1=1; Path=/", "p2=2; Path=/"]);
   });
 });

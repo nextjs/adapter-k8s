@@ -144,7 +144,7 @@ export function createImageOptimizer(projectDir: string, distDir: string) {
       );
     },
     validate(req: IncomingMessage, search: URLSearchParams) {
-      const query: Record<string, string | string[]> = {};
+      const query: Record<string, string | string[]> = Object.create(null);
       for (const key of new Set(search.keys())) {
         const values = search.getAll(key);
         query[key] = values.length === 1 ? values[0]! : values;

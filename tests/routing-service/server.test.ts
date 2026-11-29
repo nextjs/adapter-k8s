@@ -24,6 +24,7 @@ import {
 } from "../../src/routing-service/protos/envoy/service/ext_proc/v3/external_processor_pb.js";
 import { HeaderValueOption_HeaderAppendAction } from "../../src/routing-service/protos/envoy/config/core/v3/base_pb.js";
 import type { ProcessingResponse as PlainProcessingResponse } from "../../src/routing-service/ext-proc-types.js";
+import { INTERNAL_DISPATCH_PROOF_HEADER } from "../../src/routing-common.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -401,10 +402,32 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
   it("fails open (CONTINUE) when failOpen is true and the handler throws", async () => {
     const handler = vi.fn().mockRejectedValue(new Error("boom"));
     const proc = createProcessHandler(handler, true);
-    const [response] = await collect(proc(once(makeRequestHeadersCallout("/"))));
+    const callout = create(ProcessingRequestSchema, {
+      request: {
+        case: "requestHeaders",
+        value: {
+          headers: {
+            headers: [
+              { key: ":path", rawValue: enc.encode("/") },
+              { key: "x-upstream-pool", rawValue: enc.encode("spoofed") },
+              {
+                key: "traceparent",
+                rawValue: enc.encode("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+              },
+            ],
+          },
+        },
+      },
+    });
+    const [response] = await collect(proc(once(callout)));
     expect(response!.response.case).toBe("requestHeaders");
     if (response!.response.case !== "requestHeaders") throw new Error("wrong case");
-    expect(response!.response.value.response!.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
+    const common = response!.response.value.response!;
+    expect(common.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
+    expect(common.clearRouteCache).toBe(true);
+    expect(common.headerMutation!.removeHeaders).toContain("x-upstream-pool");
+    expect(common.headerMutation!.removeHeaders).toContain("x-mw-evaluated");
+    expect(common.headerMutation!.removeHeaders).toContain(INTERNAL_DISPATCH_PROOF_HEADER);
   });
 
   it("fails closed (immediate 500) when failOpen is false and the handler throws", async () => {

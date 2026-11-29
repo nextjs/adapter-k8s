@@ -1589,6 +1589,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         dynamicRoutes: routing.dynamicRoutes,
         // request.path at the LB includes the basePath — the CEL must too.
         basePath: nextConfig.basePath ?? "",
+        poolCount: pools.size,
         // N40: Next never enumerates `public/` as an adapter output, so the CEL's per-file
         // exclusion loop saw NOTHING to exclude — MEASURED on fixtures/main (whose matcher
         // explicitly carves out cdn-probe.txt and header-priority.txt), the emitted

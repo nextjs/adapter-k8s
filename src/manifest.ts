@@ -59,6 +59,50 @@ function assertSafeMatcherConditions(m: MiddlewareMatcherBuild): void {
   }
 }
 
+const ROUTE_GRAPH_CONDITION_BUCKETS = [
+  "beforeMiddleware",
+  "beforeFiles",
+  "afterFiles",
+  "dynamicRoutes",
+  "onMatch",
+  "fallback",
+] as const;
+
+/**
+ * Advisory ReDoS check for `next.config` rewrites/redirects/headers `has`/`missing` conditions.
+ * Unlike middleware matchers (which throw because degrading silently narrows auth coverage),
+ * `routeGraph` conditions are evaluated inside `@next/routing` and valid `next start` apps may
+ * carry complex patterns — warn so authors see the hazard without breaking builds.
+ */
+function warnUnsafeRouteGraphConditions(routing: BuildCompleteContext["routing"]): void {
+  for (const bucket of ROUTE_GRAPH_CONDITION_BUCKETS) {
+    const routes = routing[bucket] as
+      | Array<{
+          sourceRegex?: string;
+          has?: RouteHasCondition[];
+          missing?: RouteHasCondition[];
+        }>
+      | undefined;
+    if (!Array.isArray(routes)) continue;
+    for (const route of routes) {
+      for (const field of ["has", "missing"] as const) {
+        for (const cond of route[field] ?? []) {
+          if (cond.value === undefined) continue;
+          const unsafe = unsafeConditionPattern(cond.value);
+          if (!unsafe) continue;
+          console.warn(
+            `[adapter-k8s] Route rule in routeGraph.${bucket} (${JSON.stringify(route.sourceRegex ?? "")}) ` +
+              `has a potentially backtracking ${field}.${cond.type} condition` +
+              `${cond.key ? ` on ${JSON.stringify(cond.key)}` : ""}: ` +
+              `${JSON.stringify(cond.value)} — ${unsafe}. Consider rewriting it without nested ` +
+              `quantifiers or repeated alternation to avoid per-request ReDoS.`,
+          );
+        }
+      }
+    }
+  }
+}
+
 export function collectOutputPathnames(outputs: AdapterOutputs): string[] {
   const pathnames = new Set<string>();
 
@@ -92,13 +136,40 @@ export function collectOutputPathnames(outputs: AdapterOutputs): string[] {
 // routes with a flagless RegExp. Keep the resolver globally sensitive, and encode the default
 // insensitive policy only on custom-route sources. Node 24 is the emitted/runtime floor because
 // it is the first supported runtime with scoped regexp modifiers.
+/** True only when the ENTIRE pattern is wrapped in a single outermost `(?i:...)` group. */
+function isWrappedCaseInsensitive(pattern: string): boolean {
+  if (!pattern.startsWith("(?i:")) return false;
+  let depth = 0;
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i === pattern.length - 1;
+    }
+  }
+  return false;
+}
+
 function customRouteSources<T extends { sourceRegex: string }>(
   routes: T[],
   caseSensitive: boolean,
 ): T[] {
   if (caseSensitive) return routes;
   return routes.map((route) =>
-    route.sourceRegex && !route.sourceRegex.startsWith("(?i")
+    route.sourceRegex && !isWrappedCaseInsensitive(route.sourceRegex)
       ? { ...route, sourceRegex: `(?i:${route.sourceRegex})` }
       : route,
   );
@@ -233,6 +304,19 @@ export function buildRoutingManifest({
     }
   }
 
+  // Pages Router keys its root page as "/index", while collectOutputPathnames adds
+  // "/" as the public alias. Inherit "/index"'s pool before falling back to defaultPool
+  // so multi-pool configs that assign "/index" to a non-default pool don't misroute "/".
+  if (!poolAssignments["/"] && poolAssignments["/index"]) {
+    poolAssignments["/"] = poolAssignments["/index"];
+    if (
+      routeExecutionTimeouts["/"] === undefined &&
+      routeExecutionTimeouts["/index"] !== undefined
+    ) {
+      routeExecutionTimeouts["/"] = routeExecutionTimeouts["/index"];
+    }
+  }
+
   // Assign remaining pathnames (static files, unresolved prerenders, etc.) to
   // the first pool.
   const allPathnames = collectOutputPathnames(outputs);
@@ -345,6 +429,8 @@ export function buildRoutingManifest({
   for (const pathname of pathnames) {
     assertSafePathname(pathname);
   }
+
+  warnUnsafeRouteGraphConditions(routing);
 
   return {
     // rsc is inside routeGraph per design doc §5.3

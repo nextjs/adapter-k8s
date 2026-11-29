@@ -377,7 +377,7 @@ function responseHeadersRecord(
   headers: Headers | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!headers) return undefined;
-  const record: Record<string, string | string[]> = {};
+  const record: Record<string, string | string[]> = Object.create(null);
   for (const [name, value] of headers.entries()) {
     if (name.toLowerCase() !== "set-cookie") record[name] = value;
   }

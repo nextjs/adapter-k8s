@@ -60,7 +60,7 @@ export function classifyIntoPools(
           ...outputs.appRoutes,
           ...outputs.pages,
           ...outputs.pagesApi,
-        ].filter((o) => minimatch(o.pathname, selector));
+        ].filter((o) => minimatch(o.pathname, selector, { dot: true }));
       }
 
       if (candidates.length > 0) specsWithCandidates.add(routeSpec);

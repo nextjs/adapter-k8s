@@ -1254,6 +1254,46 @@ describe("createLocalResolver", () => {
       ]);
     }
   });
+
+  it("merges pass-1 resolvedHeaders across an i18n trailing-slash retry", async () => {
+    const manifest = makeManifest({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+    });
+    let call = 0;
+    (resolveRoutes as any).mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        const firstHeaders = new Headers({ "x-from-pass1": "yes" });
+        firstHeaders.append("set-cookie", "p1=1; Path=/");
+        return {
+          redirect: { url: new URL("http://localhost/en/"), status: 308 },
+          resolvedHeaders: firstHeaders,
+        };
+      }
+      const secondHeaders = new Headers({ "x-from-pass2": "yes" });
+      secondHeaders.append("set-cookie", "p2=2; Path=/");
+      return {
+        resolvedPathname: "/",
+        invocationTarget: { pathname: "/", query: {} },
+        resolvedHeaders: secondHeaders,
+      };
+    });
+
+    const resolver = createLocalResolver(manifest, null);
+    const result = await resolver.resolve(
+      new URL("http://localhost/"),
+      new Headers(),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(call).toBe(2);
+    expect(result.kind).toBe("route");
+    if (result.kind === "route") {
+      expect(result.resolvedHeaders?.get("x-from-pass1")).toBe("yes");
+      expect(result.resolvedHeaders?.get("x-from-pass2")).toBe("yes");
+      expect(result.resolvedHeaders?.getSetCookie()).toEqual(["p1=1; Path=/", "p2=2; Path=/"]);
+    }
+  });
 });
 
 describe("hasCallableMiddlewareExport", () => {

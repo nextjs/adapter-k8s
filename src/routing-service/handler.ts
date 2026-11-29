@@ -21,6 +21,7 @@ import {
   lookupPool,
   manifestNextConfig,
   matchesMiddleware,
+  mergeHeaders,
   middlewareAuthoredRedirect,
   normalizeResolvedRedirect,
   parseRequestUrl,
@@ -102,6 +103,88 @@ function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undef
     values.push(h.rawValue ?? (h.value ? Buffer.from(h.value, "utf8") : Buffer.alloc(0)));
   }
   return coalesceWireHeaderBytes(key, values);
+}
+
+const STRIPPED_INCOMING_HEADERS = new Set<string>([
+  ...INTERNAL_DISPATCH_HEADERS,
+  ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+  INTERNAL_SECRET_HEADER,
+  INTERNAL_DISPATCH_PROOF_HEADER,
+]);
+
+/**
+ * Build the request `Headers` object from raw ext_proc wire entries using the SAME byte-level
+ * coalescing rule (`coalesceWireHeaderBytes`) and Latin-1 ByteString decoding that Node's HTTP
+ * parser uses in the pool.
+ *
+ * S-H1: Duplicate singleton headers (e.g. `authorization`, `host`, `user-agent`) must keep their
+ * FIRST value, matching Node and `getWireHeaderBytes`, rather than Fetch's comma-joining.
+ * S-H3: Decoding coalesced wire octets as `"latin1"` preserves exact 0x00..0xFF code units and
+ * prevents `new Headers()` from throwing `TypeError` on non-UTF-8 / obs-text bytes (which
+ * `toString("utf-8")` turns into U+FFFD > 0xFF).
+ */
+function buildRequestHeaders(requestHeaders: HeaderValue[]): Headers {
+  const grouped = new Map<string, { name: string; values: Buffer[] }>();
+  for (const h of requestHeaders) {
+    if (h.key.startsWith(":")) continue;
+    const lower = h.key.toLowerCase();
+    if (STRIPPED_INCOMING_HEADERS.has(lower)) continue;
+    const bytes = h.rawValue ?? (h.value ? Buffer.from(h.value, "utf8") : Buffer.alloc(0));
+    let entry = grouped.get(lower);
+    if (!entry) {
+      entry = { name: h.key, values: [] };
+      grouped.set(lower, entry);
+    }
+    entry.values.push(bytes);
+  }
+  const headers = new Headers();
+  for (const [lower, { name, values }] of grouped) {
+    const coalesced = coalesceWireHeaderBytes(lower, values);
+    if (coalesced !== undefined) {
+      headers.set(name, coalesced.toString("latin1"));
+    }
+  }
+  return headers;
+}
+
+// RFC 9113 §8.2.2 forbids HTTP/1.1 connection-specific headers on HTTP/2 responses (Envoy's
+// ext_proc immediateResponse flows directly into the downstream response).
+const HOP_BY_HOP_IMMEDIATE_RESPONSE_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+function copyImmediateResponseHeaders(
+  source: Headers | undefined,
+  skipExtra?: ReadonlySet<string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!source) return out;
+  const connectionNominated = new Set<string>();
+  const connectionVal = source.get("connection");
+  if (connectionVal) {
+    for (const token of connectionVal.split(",")) {
+      const trimmed = token.trim().toLowerCase();
+      if (trimmed) connectionNominated.add(trimmed);
+    }
+  }
+  for (const [key, value] of source.entries()) {
+    const k = key.toLowerCase();
+    // Headers.entries() folds multiple Set-Cookie into one comma-joined value; callers forward
+    // each cookie intact via getSetCookie(). Never forward content-length: Envoy frames the
+    // immediateResponse body length itself, and a stale length causes truncation/stalls.
+    if (k === "set-cookie" || k === "content-length") continue;
+    if (skipExtra?.has(k)) continue;
+    if (HOP_BY_HOP_IMMEDIATE_RESPONSE_HEADERS.has(k) || connectionNominated.has(k)) continue;
+    // Strip internal Next middleware control headers (override-headers, request-*, rewrite,
+    // next, set-cookie, etc.) while preserving `x-middleware-skip` for client router prefetch.
+    if (k.startsWith("x-middleware-") && k !== "x-middleware-skip") continue;
+    out[k] = value;
+  }
+  return out;
 }
 
 // The resolved response headers (next.config `headers()` + middleware response headers) and the
@@ -217,6 +300,7 @@ export function createRequestHandler(
       middlewareAlreadyRan: true;
       mwEvaluated: MwEvaluated;
       middlewareRequestHeaders?: Headers | undefined;
+      resolvedHeaders?: Headers | undefined;
       // N40c (SECURITY/AVAILABILITY). The `:path` of the ORIGINAL request — the target the POOL
       // will actually see. See `wireTarget` below: the retry recursion resolves against a
       // REWRITTEN `:path`, but nothing ever mutates `:path` on the wire, so the dispatch proof
@@ -283,18 +367,7 @@ export function createRequestHandler(
     // never reach resolveRoutes or middleware (an auth middleware reading a spoofed
     // x-output-id / x-mw-evaluated would be deciding on attacker input). The pool
     // applies the same strip-unless-proof discipline server-side.
-    const headers = new Headers(
-      requestHeaders
-        .filter(
-          (h) =>
-            !h.key.startsWith(":") &&
-            !(INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(h.key.toLowerCase()) &&
-            !(UNTRUSTED_NEXT_REQUEST_HEADERS as readonly string[]).includes(h.key.toLowerCase()) &&
-            h.key.toLowerCase() !== INTERNAL_SECRET_HEADER &&
-            h.key.toLowerCase() !== INTERNAL_DISPATCH_PROOF_HEADER,
-        )
-        .map((h) => [h.key, h.value ?? h.rawValue?.toString("utf-8") ?? ""] as [string, string]),
-    );
+    const headers = buildRequestHeaders(requestHeaders);
 
     // A retained request must be resolved with that build's middleware and route table.
     // Clear every verdict so the stable origin performs the authenticated retention hop.
@@ -527,6 +600,11 @@ export function createRequestHandler(
       // the N15 request-query carry inert for every app with middleware.
       middlewareAuthored: middlewareAuthoredRedirect(middlewareResponse),
     });
+    const mergedResolvedHeaders = mergeHeaders(
+      retry?.resolvedHeaders,
+      resolution.resolvedHeaders ?? undefined,
+    );
+
     if (redirect) {
       if (redirect.kind === "retry") {
         // Spurious internal trailing-slash redirect — resolve the real target.
@@ -548,18 +626,13 @@ export function createRequestHandler(
           middlewareAlreadyRan: true,
           mwEvaluated,
           middlewareRequestHeaders,
+          resolvedHeaders: mergedResolvedHeaders,
           wireTarget,
         });
       }
-      const responseHeaders: Record<string, string> = {};
-      const setCookies = redirect.resolvedHeaders?.getSetCookie?.() ?? [];
-      if (redirect.resolvedHeaders) {
-        for (const [key, value] of redirect.resolvedHeaders.entries()) {
-          const k = key.toLowerCase();
-          if (k === "location" || k === "set-cookie" || k === "content-length") continue;
-          responseHeaders[key] = value;
-        }
-      }
+      const redirectHeaders = mergeHeaders(retry?.resolvedHeaders, redirect.resolvedHeaders);
+      const responseHeaders = copyImmediateResponseHeaders(redirectHeaders, new Set(["location"]));
+      const setCookies = redirectHeaders?.getSetCookie?.() ?? [];
       // N15: no RSC special-case — `next start` answers RSC redirects with the real 3xx and the
       // App Router flight client follows it (fetch-server-response.ts reads response.redirected).
       // `x-nextjs-redirect` is a PAGES-router protocol (written under isNextDataRequest, read by
@@ -576,7 +649,7 @@ export function createRequestHandler(
         ? redirect.url.pathname + redirect.url.search + redirect.url.hash
         : redirect.url.toString();
       responseHeaders["location"] = location;
-      if (redirect.status === 308) responseHeaders["Refresh"] = `0;url=${location}`;
+      if (redirect.status === 308) responseHeaders["refresh"] = `0;url=${location}`;
       return buildImmediateResponse(
         redirect.status,
         // S4: this redirect is a middleware/rule verdict, so it may never carry
@@ -589,19 +662,7 @@ export function createRequestHandler(
 
     if (resolution.middlewareResponded && middlewareResponse != null) {
       const mwRes = middlewareResponse as Response;
-      const respHeaders: Record<string, string> = {};
-      for (const [key, value] of mwRes.headers.entries()) {
-        // Headers.entries() folds multiple Set-Cookie into one comma-joined
-        // value; skip them here and forward each intact via getSetCookie().
-        if (key.toLowerCase() === "set-cookie") continue;
-        // N40: never forward the middleware's own content-length. The body below is
-        // re-serialized (and the redirect branch above drops the body entirely), so a
-        // forwarded length can disagree with the bytes actually sent — Envoy then frames a
-        // truncated or stalled response. The redirect branch already skipped it; this one
-        // didn't. Envoy sets the correct length for an immediate response.
-        if (key.toLowerCase() === "content-length") continue;
-        respHeaders[key] = value;
-      }
+      const respHeaders = copyImmediateResponseHeaders(mwRes.headers);
       const setCookies = mwRes.headers.getSetCookie();
       return buildImmediateResponse(
         mwRes.status,
@@ -705,12 +766,12 @@ export function createRequestHandler(
           invocationQuery: invocation.invocationQuery,
         });
     const hasSignal = signal.rewrittenPath !== undefined || signal.rewrittenQuery !== undefined;
-    if (resolution.resolvedHeaders || hasSignal) {
+    if (mergedResolvedHeaders || hasSignal) {
       // Overwrite rather than defer to whatever middleware already set, so both tiers land on
       // the one shared derivation (Phase 1 does the same) instead of one tier trusting the
       // middleware adapter's value and the other computing its own.
       const responseHeaders = applyRewriteSignalHeaders(
-        new Headers(resolution.resolvedHeaders ?? undefined),
+        new Headers(mergedResolvedHeaders ?? undefined),
         signal,
       );
       const serialized = serializeHeaderMap(responseHeaders);
@@ -874,7 +935,13 @@ export function createRequestHandler(
           const k = h.key.toLowerCase();
           return !overwritten.has(k) && !clear.has(k);
         })
-        .map((h) => [h.key, h.value ?? h.rawValue?.toString("utf-8") ?? ""] as [string, string]),
+        .map(
+          (h) =>
+            [h.key, h.rawValue ? h.rawValue.toString("latin1") : (h.value ?? "")] as [
+              string,
+              string,
+            ],
+        ),
       ...mutations.map((m) => [m.key, m.value] as [string, string]),
     ]);
     if (!fitsPoolHeaderBudget(projectedBytes)) {

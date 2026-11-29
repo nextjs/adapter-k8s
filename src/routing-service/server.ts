@@ -24,6 +24,13 @@ import type {
   HeaderValueOption as PlainHeaderValueOption,
   ProcessingResponse as PlainProcessingResponse,
 } from "./ext-proc-types.js";
+import { buildHeaderMutationResponse } from "./response-builders.js";
+import {
+  INTERNAL_DISPATCH_HEADERS,
+  INTERNAL_DISPATCH_PROOF_HEADER,
+  INTERNAL_SECRET_HEADER,
+  UNTRUSTED_NEXT_REQUEST_HEADERS,
+} from "../routing-common.js";
 import {
   injectTraceHeaders,
   metricHttpMethod,
@@ -196,10 +203,6 @@ export function plainResponseToProto(plain: PlainProcessingResponse): Processing
   });
 }
 
-function plainContinueResponse(): PlainProcessingResponse {
-  return { requestHeaders: { response: { status: "CONTINUE" } } };
-}
-
 // Answer an unexpected (non-request_headers) callout phase with the response case
 // that MATCHES the request's phase, with a default-CONTINUE verdict. A fully-empty
 // ProcessingResponse (no oneof set) may itself be treated as a protocol error by
@@ -335,9 +338,19 @@ export function createProcessHandler(
             if (!failOpen) setSpanHttpStatus(span, 500);
             if (!failOpen) return internalError500();
 
-            // The request still reaches a pool on fail-open. Propagate this failed routing span
-            // there too, or the pool becomes its sibling and the trace hides the routing failure.
-            const continued = plainContinueResponse();
+            // The request still reaches a pool on fail-open. Strip every spoofable internal
+            // dispatch/credential header and clear the route cache so a client-supplied
+            // x-upstream-pool or dispatch header cannot survive fail-open, while still
+            // propagating this failed routing span so the trace stays connected.
+            const continued = buildHeaderMutationResponse(
+              [],
+              [
+                ...INTERNAL_DISPATCH_HEADERS,
+                ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+                INTERNAL_SECRET_HEADER,
+                INTERNAL_DISPATCH_PROOF_HEADER,
+              ],
+            );
             injectTraceHeaders(spanContext, (key, value) =>
               setPlainRequestHeader(continued, key, value),
             );

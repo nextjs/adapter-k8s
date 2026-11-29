@@ -284,4 +284,20 @@ describe("classifyIntoPools", () => {
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
   });
+
+  it("matches dotfile routes like /.well-known/jwks.json with wildcard globs", () => {
+    const outputs = mockOutputs({
+      appRoutes: [mockAppRoute({ pathname: "/.well-known/jwks.json" })],
+    });
+    const config: K8sAdapterConfig = {
+      pools: {
+        default: { routes: ["/**"] },
+      },
+      provider: { gke: {} },
+    };
+    const pools = classifyIntoPools(outputs, config);
+    expect(pools.get("default")!.outputs.map((o) => o.pathname)).toEqual([
+      "/.well-known/jwks.json",
+    ]);
+  });
 });

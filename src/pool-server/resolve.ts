@@ -15,6 +15,7 @@ import {
   lookupPool,
   manifestNextConfig,
   matchesMiddleware,
+  mergeHeaders,
   mergeInvocationQuery,
   middlewareAuthoredRedirect,
   normalizeResolvedRedirect,
@@ -253,7 +254,7 @@ export function createLocalResolver(
           // continuation returns a route with NO middlewareRequestHeaders and dispatch.ts
           // installs nothing — the handler then sees the client's original headers even though
           // middleware asked for a replacement set (and cannot be re-run to ask again).
-          return this.resolve(
+          const retried = await this.resolve(
             redirect.retryUrl,
             headers,
             method,
@@ -262,6 +263,13 @@ export function createLocalResolver(
             true,
             middlewareRequestHeaders ?? undefined,
           );
+          if (resolution.resolvedHeaders && "resolvedHeaders" in retried) {
+            return {
+              ...retried,
+              resolvedHeaders: mergeHeaders(resolution.resolvedHeaders, retried.resolvedHeaders),
+            };
+          }
+          return retried;
         }
         return {
           kind: "redirect",
@@ -500,24 +508,6 @@ function pagesRewriteSignalPath(target: URL, manifest: RoutingManifest): string 
   }
   if (pagePath !== "/" && pagePath.endsWith("/")) pagePath = pagePath.slice(0, -1);
   return `${pagePath === "/" ? manifest.basePath || "/" : `${manifest.basePath}${pagePath}`}${target.search}`;
-}
-
-function mergeHeaders(
-  first: Headers | undefined,
-  second: Headers | undefined,
-): Headers | undefined {
-  if (!first && !second) return undefined;
-  const merged = new Headers(first);
-  if (second) {
-    for (const [key, value] of second) {
-      if (key.toLowerCase() === "set-cookie") continue;
-      merged.set(key, value);
-    }
-    for (const cookie of second.getSetCookie()) {
-      merged.append("set-cookie", cookie);
-    }
-  }
-  return merged;
 }
 
 function isSameDeploymentRewrite(requestUrl: URL, rewriteUrl: URL): boolean {

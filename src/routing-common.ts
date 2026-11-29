@@ -2050,7 +2050,7 @@ export function filterInternalQuery(
   query: Record<string, string | string[]> | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
-  const out: Record<string, string | string[]> = {};
+  const out: Record<string, string | string[]> = Object.create(null);
   for (const [k, v] of Object.entries(query)) {
     if (k.startsWith("nxtP") || k === "_rsc") continue;
     const values = Array.isArray(v) ? v : [v];
@@ -2092,11 +2092,32 @@ export function sanitizeRouteMatches(
     // oxlint-disable-next-line unicorn/prefer-string-starts-ends-with
     Object.values(matches).filter((value) => /^\$nxtP/.test(value)),
   );
-  if (unresolvedValues.size === 0) return matches;
-  const sanitized = Object.fromEntries(
-    Object.entries(matches).filter(([, value]) => !unresolvedValues.has(value)),
-  );
-  return Object.keys(sanitized).length > 0 ? sanitized : null;
+  const sanitized: Record<string, string> = Object.create(null);
+  let count = 0;
+  for (const [key, value] of Object.entries(matches)) {
+    if (unresolvedValues.size > 0 && unresolvedValues.has(value)) continue;
+    sanitized[key] = value;
+    count++;
+  }
+  return count > 0 || unresolvedValues.size === 0 ? sanitized : null;
+}
+
+export function mergeHeaders(
+  first: Headers | undefined,
+  second: Headers | undefined,
+): Headers | undefined {
+  if (!first && !second) return undefined;
+  const merged = new Headers(first);
+  if (second) {
+    for (const [key, value] of second) {
+      if (key.toLowerCase() === "set-cookie") continue;
+      merged.set(key, value);
+    }
+    for (const cookie of second.getSetCookie()) {
+      merged.append("set-cookie", cookie);
+    }
+  }
+  return merged;
 }
 
 export function mergeInvocationQuery(
@@ -2104,14 +2125,21 @@ export function mergeInvocationQuery(
   targetQuery: Record<string, string | string[]> | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!resolvedQuery && !targetQuery) return undefined;
-  return filterInternalQuery({ ...resolvedQuery, ...targetQuery });
+  const combined: Record<string, string | string[]> = Object.create(null);
+  if (resolvedQuery) {
+    for (const [k, v] of Object.entries(resolvedQuery)) combined[k] = v;
+  }
+  if (targetQuery) {
+    for (const [k, v] of Object.entries(targetQuery)) combined[k] = v;
+  }
+  return filterInternalQuery(combined);
 }
 
 /** Read a URL's search params into the resolved-query record shape, collapsing repeated keys
  * into a string[]. Inverse of buildQueryString; both express the one query representation the
  * dispatch protocol (x-invoke-query) and Next's request contract use. */
 export function queryFromUrl(url: URL): Record<string, string | string[]> {
-  const query: Record<string, string | string[]> = {};
+  const query: Record<string, string | string[]> = Object.create(null);
   for (const [key, value] of url.searchParams) {
     const previous = query[key];
     query[key] =
@@ -2422,7 +2450,13 @@ export function localeAlignedRouteParamPathname(
 // have stopped the next reviewer from checking.)
 // Throws (→ 400 at the call site) when the Host header is not a bare authority.
 export function parseRequestUrl(target: string, hostHeader: string | undefined): URL {
-  const base = new URL(`http://${hostHeader ?? "localhost"}`);
+  const rawHost = hostHeader ?? "localhost";
+  // A Host header with `/` or `\` (e.g. "example.com/" or "example.com\\") parses with
+  // `base.pathname === "/"` under WHATWG URL normalization, so reject slashes explicitly.
+  if (/[/\\]/.test(rawHost)) {
+    throw new Error("malformed Host header");
+  }
+  const base = new URL(`http://${rawHost}`);
   // A Host carrying a path/query/fragment/userinfo ("foo/bar", "user@evil") is a
   // malformed authority: splicing it would inject attacker-controlled path segments.
   // Reject rather than guess.
