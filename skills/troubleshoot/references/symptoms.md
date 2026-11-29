@@ -41,7 +41,7 @@ The routing image bakes its own manifest at `BAKED_CONFIG_DIR` and refuses to se
 
 ## Middleware / ext_proc
 
-Test first: probe for an effect YOUR middleware produces (a header it sets, a rewrite, a redirect) — e.g. `curl -sI https://<host>/ | grep -i <your-middleware-header>`. The repo's e2e fixture stamps `x-mw-executed`; a user app has whatever its own middleware does. Effect present = middleware ran at the edge.
+Test first: probe for an effect YOUR middleware produces (a header it sets, a rewrite, a redirect) — e.g. `curl -sI https://<host>/ | grep -i <your-middleware-header>`. Effect present = middleware ran at the edge.
 
 **GKE (traffic extension).** Doctor branches:
 

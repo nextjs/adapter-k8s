@@ -4,18 +4,23 @@ Everything here exists in `K8sAdapterConfig` (shipped as `dist/types.d.ts` in th
 
 ## Top-level `K8sAdapterConfig`
 
-| Key                 | Type                                                        | Notes                                                                                                                                                                                                           |
-| ------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pools`             | `Record<string, PoolConfig>`                                | Required; at least one pool, max 15                                                                                                                                                                             |
-| `defaultPool`       | `string`                                                    | Pool hosting the stable portable origin; defaults to first declared pool                                                                                                                                        |
-| `env`               | `Record<string, EnvValue>`                                  | Runtime env for every app container; uppercase names only; `NEXT_PUBLIC_*` and reserved names (`NODE_ENV`, `NEXT_BUILD_ID`, `POOL_NAME`, `RELEASE_NAME`, `PORT`, `VALKEY_*`, ...) rejected                      |
-| `envFrom`           | `EnvFromSource[]`                                           | Bulk `envFrom`; individual `env` entries win                                                                                                                                                                    |
-| `cache`             | see below                                                   | Shared Valkey/Redis for ISR/PPR/fetch cache                                                                                                                                                                     |
-| `containerStrategy` | `'traced-assets' \| 'shared-image'`                         | Default `traced-assets` (per-pool minimal images)                                                                                                                                                               |
-| `imagePullSecrets`  | `string[]`                                                  | `dockerconfigjson` Secret names rendered as `imagePullSecrets` on every pod; required for private registries when nodes have no machine-level pull credentials; Secrets must already exist in the app namespace |
-| `routingService`    | `{ resources?, scaling?, requestTimeoutMs?, failureMode? }` | `failureMode: 'auto'` (default) fails closed when middleware exists                                                                                                                                             |
-| `target`            | `defineTarget(...)`                                         | Preferred composition API                                                                                                                                                                                       |
-| `provider`          | `{ gke } \| { generic }`                                    | Deprecated legacy blocks; exactly one; never combined with `target`                                                                                                                                             |
+| Key                 | Type                                                           | Notes                                                                                                                                                                                                           |
+| ------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pools`             | `Record<string, PoolConfig>`                                   | Required; at least one pool, max 15                                                                                                                                                                             |
+| `defaultPool`       | `string`                                                       | Pool hosting the stable portable origin; defaults to first declared pool                                                                                                                                        |
+| `env`               | `Record<string, EnvValue>`                                     | Runtime env for every app container; uppercase names only; `NEXT_PUBLIC_*` and reserved names (`NODE_ENV`, `NEXT_BUILD_ID`, `POOL_NAME`, `RELEASE_NAME`, `PORT`, `VALKEY_*`, ...) rejected                      |
+| `envFrom`           | `EnvFromSource[]`                                              | Bulk `envFrom`; individual `env` entries win                                                                                                                                                                    |
+| `cache`             | see below                                                      | Shared Valkey/Redis for ISR/PPR/fetch cache                                                                                                                                                                     |
+| `compression`       | `{ enabled: boolean }`                                         | Default `{ enabled: true }`; runs a per-pod Envoy sidecar for Brotli/Zstd/gzip outside Node (Next `compress` is always disabled)                                                                                |
+| `middleCache`       | `{ enabled: boolean }`                                         | Default `{ enabled: false }`; serves build/public static assets through an in-pod Go sidecar after middleware                                                                                                   |
+| `retention`         | `{ enabled: boolean; gracePeriodSeconds?: number }`            | Default `{ enabled: false }`; keeps one previous build routable (`1..3600`s, default `300`s) for open tabs' immutable chunks and Server Actions                                                                 |
+| `networkPolicy`     | `{ nodeCidrs?: string[]; podCidrs?: string[] }`                | Static NetworkPolicy ranges required by offline `adapter-k8s emit` (and optional override for `deploy` discovery)                                                                                               |
+| `externalRewrites`  | `{ blockPrivateAddresses?: boolean; allowLoopback?: boolean }` | SSRF policy for external HTTP rewrites; blocks cloud metadata/loopback by default; set `blockPrivateAddresses: true` to block RFC1918/CGNAT/ULA too                                                             |
+| `containerStrategy` | `'traced-assets' \| 'shared-image'`                            | Default `traced-assets` (per-pool minimal images)                                                                                                                                                               |
+| `imagePullSecrets`  | `string[]`                                                     | `dockerconfigjson` Secret names rendered as `imagePullSecrets` on every pod; required for private registries when nodes have no machine-level pull credentials; Secrets must already exist in the app namespace |
+| `routingService`    | `{ resources?, scaling?, requestTimeoutMs?, failureMode? }`    | `failureMode: 'auto'` (default) fails closed when middleware exists                                                                                                                                             |
+| `target`            | `defineTarget(...)`                                            | Preferred composition API                                                                                                                                                                                       |
+| `provider`          | `{ gke } \| { generic }`                                       | Deprecated legacy blocks; exactly one; never combined with `target`                                                                                                                                             |
 
 ### `PoolConfig`
 
@@ -70,7 +75,8 @@ cache: {
 | cluster   | `kubernetesCluster(options?)`, `gkeCluster(options?)`                                                  | `defineClusterComponent`  |
 | exposure  | `gatewayApiExposure(opts)`, `httpRouteExposure(opts)`, `ingressExposure(opts)`, `manualExposure(opts)` | `defineExposureComponent` |
 | routing   | `portableRouting()` (default), `envoyNativeRouting(opts?)`, `gkeNativeRouting(opts?)`                  | `defineRoutingComponent`  |
-| resources | none required                                                                                          | `defineResourceComponent` |
+| resources | `gkeHealthCheckPolicy(opts?)` (optional)                                                               | `defineResourceComponent` |
+| helpers   | `gkeIngressSources()`, `envoyGatewayIngressSources(opts?)`                                             | —                         |
 
 ### `kubernetesCluster(options?)`
 
@@ -102,14 +108,15 @@ kubernetesCluster({
 gatewayApiExposure({
   className: 'eg',                                  // required; validated DNS-ish name
   hosts: [{ hostname: 'app.example.com', tls: { enabled: true } }],  // required, >= 1
-  tlsSecretName: 'app-tls',       // required when TLS enabled, unless controllerManagedTls
+  tlsSecretName: 'app-tls',       // required when TLS enabled, unless certManager or controllerManagedTls
+  certManager: { issuerRef: { name: 'letsencrypt-production', kind: 'ClusterIssuer' } }, // optional; emits cert-manager Certificate
   controllerManagedTls: true,     // controller terminates TLS (GKE certmap path)
   controllerManagedCertificate: { annotation: 'networking.gke.io/certmap', nameSuffix: '-certmap' },
   annotations: {},
   addresses: [{ type: 'IPAddress', value: '1.2.3.4' }],
   requestTimeout: '0s',          // optional; whole-response limit, omitted uses controller default
   releaseAddresses: [{ type: 'NamedAddress', nameSuffix: '-ip' }],
-  ingressSources: { cidrs: [], podSelectors: [{ namespace: 'envoy-gateway-system', labels: {...} }] },
+  ingressSources: { cidrs: [], podSelectors: [{ namespace: 'envoy-gateway-system', labels: {...} }] }, // or gkeIngressSources() / envoyGatewayIngressSources({ gatewayNamespace?, gatewayClassName?, gatewayName?, gatewayOwnerNamespace? })
 })
 ```
 
@@ -139,7 +146,12 @@ Attaches to a Gateway someone else owns: emits **HTTPRoutes only** — no Gatewa
 
 ### `ingressExposure(options)`
 
-`{ className, hosts, tlsSecretName?, annotations?, ingressSources? }` — `tlsSecretName` required when any host has TLS.
+`{ className, hosts, tlsSecretName?, certManager?, annotations?, ingressSources }` — `tlsSecretName` or `certManager` required when any host has TLS; `ingressSources` is required.
+
+### Ingress-source helpers
+
+- `gkeIngressSources()` — returns the Google Cloud external/internal LB health-check and proxy CIDR ranges for GKE `gatewayApiExposure`.
+- `envoyGatewayIngressSources({ gatewayNamespace?, gatewayClassName?, gatewayName?, gatewayOwnerNamespace? })` — returns both per-gateway (`owning-gateway-name` + `owning-gateway-namespace`) and merged-gateway (`owning-gatewayclass`) pod selectors for Envoy Gateway.
 
 ### `manualExposure(options)`
 

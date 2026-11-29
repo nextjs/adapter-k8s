@@ -104,4 +104,25 @@ describe("published package consumer surface", () => {
       expect(content, relative).toContain("ChartVersion");
     }
   });
+
+  it("keeps published skills free of repo-internal paths and e2e fixture leaks", () => {
+    const forbidden = [
+      /\bx-mw-executed\b/,
+      /\be2e-cluster\b/,
+      /\btest-app-cluster\b/,
+      /\bsrc\/[a-z0-9/_-]+\.(?:ts|js)\b/i,
+      /\bfixtures\/[a-z0-9/_-]+\b/i,
+    ];
+    const leaks: string[] = [];
+    for (const file of markdownFiles(path.join(repoRoot, "skills"))) {
+      const content = readFileSync(file, "utf8");
+      for (const pattern of forbidden) {
+        const match = pattern.exec(content);
+        if (match) {
+          leaks.push(`${path.relative(repoRoot, file)} matched ${pattern}: ${match[0]}`);
+        }
+      }
+    }
+    expect(leaks).toEqual([]);
+  });
 });
