@@ -1271,7 +1271,7 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
   const apiVersion = validated(parsed.apiVersion, `${path}.apiVersion`, assertSafeApiVersion);
   const kind = safeText(parsed.kind, `${path}.kind`, 63);
   if (!/^[A-Z][A-Za-z0-9]*$/.test(kind)) fail(`${path}.kind`, "invalid Kubernetes kind");
-  if (kind === "Secret" || kind === "List" || kind === "SecretList") {
+  if (kind === "Secret" || kind === "List" || kind.endsWith("List")) {
     fail(
       `${path}.kind`,
       `build-time resource hooks cannot emit ${kind} objects into composition plans`,
@@ -1308,6 +1308,14 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
     ["apiVersion", "kind", "metadata", "status"].some((key) => Object.hasOwn(body, key))
   ) {
     fail(`${path}.body`, "cannot replace identity fields or declare status");
+  }
+  // Kubernetes unstructured.IsList() treats any object with a top-level `items` array as a
+  // list and Helm/kubectl flattens its elements, bypassing outer kind/namespace/ownership checks.
+  if (body && Object.hasOwn(body, "items")) {
+    fail(
+      `${path}.body`,
+      "list-shaped manifest bodies (top-level items) are not allowed in composition plans",
+    );
   }
   return {
     apiVersion,

@@ -965,11 +965,12 @@ export async function deriveInternalSecret(
 }
 
 export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
+  const userConfigProvided = userConfig !== undefined;
   let config: K8sAdapterConfig | undefined = userConfig;
   let configNormalized = false;
 
-  async function ensureConfig(projectDir: string) {
-    if (!config) {
+  async function ensureConfig(projectDir: string): Promise<K8sAdapterConfig> {
+    if (!userConfigProvided && config === undefined) {
       // ADAPTER_K8S_CONFIG selects a VARIANT, so one project can carry several targets side by
       // side — `adapter.config.scaleway.mjs` next to `adapter.config.mjs` — instead of swapping
       // one file back and forth. Swapping is how a GKE deploy ends up pushing to the wrong
@@ -993,6 +994,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         path.join(projectDir, `adapter.config${s}.js`),
       ]);
 
+      let loadedFromFile = false;
       for (const p of configPaths) {
         if (existsSync(p)) {
           let mod: { default?: unknown };
@@ -1006,19 +1008,31 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             );
           }
           const exported = mod.default;
-          if (exported && typeof exported === "object" && !Array.isArray(exported)) {
-            config =
-              (exported as { config?: K8sAdapterConfig }).config ?? (exported as K8sAdapterConfig);
-            break;
+          if (!exported || typeof exported !== "object" || Array.isArray(exported)) {
+            throw new Error(
+              `[adapter-k8s] ${p} loaded but has no usable default export ` +
+                `(expected a config object or a createK8sAdapter() instance).`,
+            );
           }
-          throw new Error(
-            `[adapter-k8s] ${p} loaded but has no usable default export ` +
-              `(expected a config object or a createK8sAdapter() instance).`,
-          );
+          // Check `Object.hasOwn(exported, "config")` explicitly so wrapped falsy values
+          // like `{ config: false }`, `{ config: 0 }`, or `{ config: "" }` fail closed
+          // instead of falling through to defaults.
+          const candidate: unknown = Object.hasOwn(exported, "config")
+            ? (exported as { config?: unknown }).config
+            : exported;
+          if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+            throw new Error(
+              `[adapter-k8s] ${p} default export has an invalid config value ` +
+                `(expected a plain config object).`,
+            );
+          }
+          config = candidate as K8sAdapterConfig;
+          loadedFromFile = true;
+          break;
         }
       }
 
-      if (!config) {
+      if (!loadedFromFile) {
         console.log("[adapter-k8s] No adapter config found, using defaults");
         config = {
           pools: {
@@ -1050,10 +1064,10 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         // comment used to claim that and both readers were bare `JSON.parse`).
       }
       validateConfig(config, releaseNameForBudget);
-      config = applyDefaults(config);
+      config = applyDefaults(config as K8sAdapterConfig);
       configNormalized = true;
     }
-    return config;
+    return config as K8sAdapterConfig;
   }
 
   // A user may paste a URL ("https://App.Example.com/path") where a hostname is expected;
@@ -1490,17 +1504,15 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         );
       }
 
-      // Regenerate the Helm chart and optional build outputs from a clean slate. Chart files
-      // are named per pool/build; without wiping, a removed pool's Deployment/Service or a
-      // stale optional artifact from a prior build (composition-plan.json, extension-chains.json,
-      // retained-build-inventory.json, build-metadata.json, stale strategy dirs) survives and
-      // can mislead deploy/emit or get re-applied by `helm upgrade`. Removing build-metadata.json
-      // up front and writing it last ensures a failed build never advertises partial outputs.
+      // Invalidate the completion marker FIRST before any destructive output cleanup so a
+      // partial delete or mid-build failure can never leave stale build-metadata.json
+      // advertising an incomplete chart or stale optional outputs.
       const absOutputDir = path.join(projectDir, OUTPUT_DIR());
+      await rm(path.join(absOutputDir, "build-metadata.json"), { force: true });
+
       const chartDir = path.join(absOutputDir, "chart");
       if (existsSync(chartDir)) await rm(chartDir, { recursive: true, force: true });
       for (const staleFile of [
-        "build-metadata.json",
         "composition-plan.json",
         "extension-chains.json",
         "retained-build-inventory.json",
@@ -2189,15 +2201,144 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           return true;
         };
         const sharedNodeModulesDest = path.join(absSharedStageDirFull, "node_modules");
-        const nodeModulesSources: string[] = [];
-        if (repoRoot !== projectDir) {
-          const repoNodeModules = path.join(repoRoot, "node_modules");
-          if (existsSync(repoNodeModules)) nodeModulesSources.push(repoNodeModules);
-        }
+        const repoNodeModules =
+          repoRoot !== projectDir ? path.join(repoRoot, "node_modules") : undefined;
+        const hasRepoNodeModules = repoNodeModules !== undefined && existsSync(repoNodeModules);
         const projectNodeModules = path.join(projectDir, "node_modules");
-        if (existsSync(projectNodeModules)) nodeModulesSources.push(projectNodeModules);
-        for (const nmSrc of nodeModulesSources) {
-          await cp(nmSrc, sharedNodeModulesDest, {
+        const hasProjectNodeModules = existsSync(projectNodeModules);
+
+        const listTopLevelPackages = async (
+          nmDir: string,
+        ): Promise<Array<{ name: string; src: string; isSymlink: boolean }>> => {
+          const found: Array<{ name: string; src: string; isSymlink: boolean }> = [];
+          for (const entry of await readdir(nmDir)) {
+            if (entry === ".bin" || entry === ".cache") continue;
+            const entryPath = path.join(nmDir, entry);
+            if (!sharedNodeModulesFilter(entryPath)) continue;
+            if (entry.startsWith("@")) {
+              let isDir = false;
+              try {
+                isDir = statSync(entryPath).isDirectory();
+              } catch {
+                continue;
+              }
+              if (!isDir) continue;
+              for (const sub of await readdir(entryPath)) {
+                const subPath = path.join(entryPath, sub);
+                if (!sharedNodeModulesFilter(subPath)) continue;
+                let st: ReturnType<typeof lstatSync>;
+                try {
+                  st = lstatSync(subPath);
+                } catch {
+                  continue;
+                }
+                found.push({
+                  name: `${entry}/${sub}`,
+                  src: subPath,
+                  isSymlink: st.isSymbolicLink(),
+                });
+              }
+            } else {
+              let st: ReturnType<typeof lstatSync>;
+              try {
+                st = lstatSync(entryPath);
+              } catch {
+                continue;
+              }
+              found.push({ name: entry, src: entryPath, isSymlink: st.isSymbolicLink() });
+            }
+          }
+          return found;
+        };
+
+        if (hasRepoNodeModules && hasProjectNodeModules) {
+          // Preserve Node's two-level monorepo resolution without flattening conflicting
+          // versions together:
+          //   1. Copy hoisted repoRoot/node_modules into shared-context/node_modules.
+          //   2. For packages shadowed by projectDir/node_modules (different versions between
+          //      root and app), preserve the root version inside nested node_modules/ of any
+          //      symlinked workspace package or hoisted package whose dependencies reference
+          //      the shadowed package — so workspace packages still resolve root dep@1 while
+          //      the app resolves projectDir dep@2.
+          //   3. Remove each shadowed package directory before copying projectDir/node_modules
+          //      so stale files from the root version never mix into the app-local version.
+          await cp(repoNodeModules, sharedNodeModulesDest, {
+            recursive: true,
+            dereference: true,
+            mode: constants.COPYFILE_FICLONE,
+            filter: sharedNodeModulesFilter,
+          });
+          const repoPkgs = await listTopLevelPackages(repoNodeModules);
+          const projectPkgs = await listTopLevelPackages(projectNodeModules);
+          const repoPkgMap = new Map(repoPkgs.map((p) => [p.name, p]));
+          const projectPkgNames = new Set(projectPkgs.map((p) => p.name));
+          const shadowedNames = new Set(
+            [...projectPkgNames].filter((name) => repoPkgMap.has(name)),
+          );
+          if (shadowedNames.size > 0) {
+            for (const repoPkg of repoPkgs) {
+              if (projectPkgNames.has(repoPkg.name)) continue;
+              const stagedPkgDir = path.join(sharedNodeModulesDest, ...repoPkg.name.split("/"));
+              if (!existsSync(stagedPkgDir)) continue;
+              let declaredDeps = new Set<string>();
+              const pkgJsonPath = path.join(stagedPkgDir, "package.json");
+              if (existsSync(pkgJsonPath)) {
+                try {
+                  const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as {
+                    dependencies?: Record<string, unknown>;
+                    optionalDependencies?: Record<string, unknown>;
+                    peerDependencies?: Record<string, unknown>;
+                  };
+                  declaredDeps = new Set([
+                    ...Object.keys(parsed.dependencies ?? {}),
+                    ...Object.keys(parsed.optionalDependencies ?? {}),
+                    ...Object.keys(parsed.peerDependencies ?? {}),
+                  ]);
+                } catch {
+                  // Unreadable package.json — treat as no declared deps.
+                }
+              }
+              // Symlinked workspace packages may require root-hoisted shadowed deps even
+              // without listing every transitive dep in their own package.json; regular
+              // hoisted packages preserve shadowed deps they declare.
+              const depsToPreserve = repoPkg.isSymlink
+                ? [...shadowedNames]
+                : [...shadowedNames].filter((dep) => declaredDeps.has(dep));
+              for (const dep of depsToPreserve) {
+                const nestedDest = path.join(stagedPkgDir, "node_modules", ...dep.split("/"));
+                if (existsSync(nestedDest)) continue;
+                const rootDepSrc = repoPkgMap.get(dep)!.src;
+                await mkdir(path.dirname(nestedDest), { recursive: true });
+                await cp(rootDepSrc, nestedDest, {
+                  recursive: true,
+                  dereference: true,
+                  mode: constants.COPYFILE_FICLONE,
+                  filter: sharedNodeModulesFilter,
+                });
+              }
+            }
+            for (const shadowed of shadowedNames) {
+              await rm(path.join(sharedNodeModulesDest, ...shadowed.split("/")), {
+                recursive: true,
+                force: true,
+              });
+            }
+          }
+          await cp(projectNodeModules, sharedNodeModulesDest, {
+            recursive: true,
+            dereference: true,
+            mode: constants.COPYFILE_FICLONE,
+            filter: sharedNodeModulesFilter,
+          });
+        } else if (hasRepoNodeModules) {
+          await cp(repoNodeModules, sharedNodeModulesDest, {
+            recursive: true,
+            dereference: true,
+            mode: constants.COPYFILE_FICLONE,
+            filter: sharedNodeModulesFilter,
+          });
+        } else if (hasProjectNodeModules) {
+          await cp(projectNodeModules, sharedNodeModulesDest, {
             recursive: true,
             dereference: true,
             mode: constants.COPYFILE_FICLONE,

@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { createK8sAdapter } from "../src/adapter.js";
 import { validateConfig } from "../src/config.js";
 import { parseCompositionPlan, fingerprintCompositionPlan } from "../src/composition-plan/index.js";
@@ -860,5 +861,205 @@ describe("Wave 5: writeOutputFile tightens mode on existing secret chart templat
       nextVersion: "16.3.8",
     } as never);
     expect(statSync(secretTemplate).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe("Wave 5 Codex review fixes", () => {
+  it("P1: rejects ConfigMapList and any list-shaped manifest body with top-level items", () => {
+    const compiled = compileTarget(
+      defineTarget({
+        cluster: kubernetesCluster(),
+        exposure: gatewayApiExposure({
+          className: "eg",
+          hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+          ingressSources: { cidrs: ["10.0.0.0/8"], podSelectors: [] },
+        }),
+      }),
+      {
+        releaseName: "demo",
+        namespace: "apps",
+        buildId: "b1",
+        imageRegistry: "ghcr.io/org/app",
+        pools: ["web"],
+        defaultPool: "web",
+        failurePolicy: "closed",
+      },
+    );
+
+    const cmList = structuredClone(compiled.plan) as unknown as Record<string, any>;
+    cmList.operations.resources.objects[0].kind = "ConfigMapList";
+    expect(() => parseCompositionPlan(cmList)).toThrow(/cannot emit ConfigMapList/);
+
+    const wrappedSecret = structuredClone(compiled.plan) as unknown as Record<string, any>;
+    wrappedSecret.operations.resources.objects[0].apiVersion = "v1";
+    wrappedSecret.operations.resources.objects[0].kind = "ConfigMap";
+    wrappedSecret.operations.resources.objects[0].resource = "configmaps";
+    wrappedSecret.operations.resources.objects[0].body = {
+      items: [
+        {
+          apiVersion: "v1",
+          kind: "Secret",
+          metadata: { name: "smuggled", namespace: "other-ns" },
+          stringData: { k: "v" },
+        },
+      ],
+    };
+    expect(() => parseCompositionPlan(wrappedSecret)).toThrow(/list-shaped manifest bodies/i);
+  });
+
+  it("P2: rejects falsy wrapped config exports instead of falling back to GKE defaults", async () => {
+    for (const badValue of ["false", "0", '""', "null", "[]"]) {
+      const dir = makeTempDir("wave5-falsy-cfg-");
+      writeRel(dir, "adapter.config.mjs", `export default { config: ${badValue} };`);
+      await expect(
+        createK8sAdapter().modifyConfig!(
+          {} as never,
+          {
+            projectDir: dir,
+            nextVersion: "16.3.8",
+          } as never,
+        ),
+      ).rejects.toThrow(/invalid config value/i);
+    }
+  });
+
+  it("P2: preserves monorepo root vs app-local dependency resolution and avoids mixed files in shared-image", async () => {
+    const repoRoot = makeTempDir("wave5-mono-ver-");
+    const projectDir = path.join(repoRoot, "apps/web");
+    const siblingDir = path.join(repoRoot, "packages/ui");
+    const bundleDir = makeTempDir("wave5-bundles-");
+    process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
+
+    mkdirSync(projectDir, { recursive: true });
+    writeRel(
+      siblingDir,
+      "package.json",
+      JSON.stringify({ name: "@acme/ui", main: "index.js", dependencies: { dep: "1.0.0" } }),
+    );
+    writeRel(siblingDir, "index.js", `module.exports = require("dep");`);
+
+    const { handler } = seedBuildProject(projectDir, bundleDir);
+    // Root has dep@1 (with an extra v1-only file); app has dep@2.
+    writeRel(
+      repoRoot,
+      "node_modules/dep/package.json",
+      '{"name":"dep","version":"1.0.0","main":"index.js"}',
+    );
+    writeRel(repoRoot, "node_modules/dep/index.js", 'module.exports = "v1";');
+    writeRel(repoRoot, "node_modules/dep/v1-only.js", 'module.exports = "stale";');
+    writeRel(
+      projectDir,
+      "node_modules/dep/package.json",
+      '{"name":"dep","version":"2.0.0","main":"index.js"}',
+    );
+    writeRel(projectDir, "node_modules/dep/index.js", 'module.exports = "v2";');
+    mkdirSync(path.join(repoRoot, "node_modules/@acme"), { recursive: true });
+    symlinkSync(siblingDir, path.join(repoRoot, "node_modules/@acme/ui"));
+
+    const cfg: K8sAdapterConfig = {
+      containerStrategy: "shared-image",
+      pools: { web: { routes: ["appPages"] } },
+      provider: {
+        generic: {
+          gateway: { hosts: [{ hostname: "app.example.com", tls: { enabled: false } }] },
+        },
+      },
+    };
+    await createK8sAdapter(cfg).onBuildComplete!({
+      routing: mockRouting(),
+      outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/", filePath: handler })] }),
+      projectDir,
+      distDir: path.join(projectDir, ".next"),
+      repoRoot,
+      config: { basePath: "", trailingSlash: false } as never,
+      buildId: "b20261129g",
+      nextVersion: "16.3.8",
+    } as never);
+
+    const sharedCtx = path.join(projectDir, ".k8s-adapter/output/shared-context");
+    const appReq = createRequire(path.join(sharedCtx, "package.json"));
+    // App resolves app-local dep@2, sibling workspace resolves root dep@1!
+    expect(appReq("dep")).toBe("v2");
+    expect(appReq("@acme/ui")).toBe("v1");
+    // Root v1-only file did not bleed into the app's dep@2 directory.
+    expect(existsSync(path.join(sharedCtx, "node_modules/dep/v1-only.js"))).toBe(false);
+  });
+
+  it("P2: removes stale build-metadata.json before chart cleanup so partial failures leave no completion marker", async () => {
+    const projectDir = makeTempDir("wave5-meta-order-");
+    const bundleDir = makeTempDir("wave5-bundles-");
+    process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
+    process.env.ADAPTER_K8S_SKIP_STAGING = "1";
+    const { handler } = seedBuildProject(projectDir, bundleDir);
+
+    const outputDir = path.join(projectDir, ".k8s-adapter/output");
+    writeRel(outputDir, "build-metadata.json", JSON.stringify({ buildId: "stale" }));
+    const lockedDir = path.join(outputDir, "chart/locked");
+    writeRel(lockedDir, "keep.yaml", "stale: true");
+    // Make lockedDir non-writable so removing chart/ fails mid-cleanup (when not running as root).
+    chmodSync(lockedDir, 0o555);
+    const cfg: K8sAdapterConfig = {
+      pools: { web: { routes: ["appPages"] } },
+      provider: {
+        generic: {
+          gateway: { hosts: [{ hostname: "app.example.com", tls: { enabled: false } }] },
+        },
+      },
+    };
+    try {
+      if (process.getuid?.() !== 0) {
+        await expect(
+          createK8sAdapter(cfg).onBuildComplete!({
+            routing: mockRouting(),
+            outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/", filePath: handler })] }),
+            projectDir,
+            distDir: path.join(projectDir, ".next"),
+            repoRoot: projectDir,
+            config: { basePath: "", trailingSlash: false } as never,
+            buildId: "b20261129h",
+            nextVersion: "16.3.8",
+          } as never),
+        ).rejects.toThrow();
+        expect(existsSync(path.join(outputDir, "build-metadata.json"))).toBe(false);
+      }
+    } finally {
+      chmodSync(lockedDir, 0o755);
+    }
+  });
+
+  it("P2: supports routingService.requestTimeoutMs: 0 end-to-end on legacy generic builds", async () => {
+    const projectDir = makeTempDir("wave5-timeout0-");
+    const bundleDir = makeTempDir("wave5-bundles-");
+    process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
+    process.env.ADAPTER_K8S_SKIP_STAGING = "1";
+    const { handler } = seedBuildProject(projectDir, bundleDir);
+
+    const cfg: K8sAdapterConfig = {
+      pools: { web: { routes: ["appPages"] } },
+      routingService: { requestTimeoutMs: 0 },
+      provider: {
+        generic: {
+          gateway: { hosts: [{ hostname: "app.example.com", tls: { enabled: false } }] },
+        },
+      },
+    };
+    await createK8sAdapter(cfg).onBuildComplete!({
+      routing: mockRouting(),
+      outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/", filePath: handler })] }),
+      projectDir,
+      distDir: path.join(projectDir, ".next"),
+      repoRoot: projectDir,
+      config: { basePath: "", trailingSlash: false } as never,
+      buildId: "b20261129i",
+      nextVersion: "16.3.8",
+    } as never);
+
+    const chartDir = path.join(projectDir, ".k8s-adapter/output/chart/templates");
+    expect(readFileSync(path.join(chartDir, "routing-service-deployment.yaml"), "utf8")).toContain(
+      'name: ROUTING_REQUEST_TIMEOUT_MS\n              value: "0"',
+    );
+    expect(readFileSync(path.join(chartDir, "envoy-extension-policy.yaml"), "utf8")).toContain(
+      "messageTimeout: 4s",
+    );
   });
 });

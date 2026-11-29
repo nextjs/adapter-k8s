@@ -89,9 +89,12 @@ export const genericProvider: ProviderAdapter = {
       "templates/envoy-extension-policy.yaml": renderEnvoyExtensionPolicy({
         releaseName,
         // Mirror the routing server's own policy: the filter and the server must not disagree
-        // about whether a failed callout blocks the request.
+        // about whether a failed callout blocks the request. requestTimeoutMs: 0 disables the
+        // server's handler deadline, so leave Envoy's messageTimeout at its default (positive).
         ...(routingFailOpen !== undefined ? { failOpen: routingFailOpen } : {}),
-        ...(requestTimeoutMs !== undefined ? { messageTimeoutMs: requestTimeoutMs } : {}),
+        ...(requestTimeoutMs !== undefined && requestTimeoutMs > 0
+          ? { messageTimeoutMs: requestTimeoutMs }
+          : {}),
         // Attaches to the HTTPRoute emitted above, so the callout covers exactly the traffic
         // this release serves rather than everything the shared Gateway carries. The name comes
         // from the emitter — a hand-written copy drifted once already and failed silently.
