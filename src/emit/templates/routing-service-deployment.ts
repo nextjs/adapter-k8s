@@ -235,6 +235,7 @@ ${pullSecretsBlock}      nodeSelector:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
@@ -314,6 +315,7 @@ ${retention ? retentionEnv : ""}${internalSecretEnv}${deploymentIdEnv}${provider
           volumeMounts:
 ${retention ? retentionMount : ""}            - name: routing-manifest
               mountPath: /config
+              readOnly: true
             # readOnlyRootFilesystem makes / read-only; the runtime TLS cert
             # generation writes under /tmp/tls, backed by this emptyDir. NOT in-memory
             # (that needs \`medium: Memory\`) — node disk, bounded by the sizeLimit below.
@@ -349,9 +351,11 @@ ${retention ? retentionMount : ""}            - name: routing-manifest
             requests:
               cpu: "${cpuReq}"
               memory: "${memReq}"
+              ephemeral-storage: "64Mi"
             limits:
               cpu: "${cpuLim}"
               memory: "${memLim}"
+              ephemeral-storage: "128Mi"
       volumes:
 ${retention ? retentionVolume(releaseName) : ""}        - name: routing-manifest
           configMap:
@@ -377,6 +381,7 @@ spec:
   # the eviction API at once. With middleware present the callout is fail-closed, so that
   # is a total 500 for the release — the one tier where "degraded" is not an option.
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: "${releaseName}"

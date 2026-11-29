@@ -665,12 +665,74 @@ export async function discoverClusterPodCidr({
       region,
       "--project",
       projectId,
-      "--format=value(clusterIpv4Cidr)",
+      "--format=value[separator=|](clusterIpv4Cidr,ipAllocationPolicy.stackType,ipAllocationPolicy.subnetIpv6CidrBlock)",
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  const discovered = cidrResult.exitCode === 0 ? cidrResult.stdout.trim() : "";
-  if (CIDR_LIST_RE.test(discovered)) return discovered;
+  const raw = cidrResult.exitCode === 0 ? cidrResult.stdout.trim() : "";
+  const [ipv4Raw = "", stackTypeRaw = "", ipv6Raw = ""] = raw.split("|");
+  const discoveredIpv4 = ipv4Raw.trim();
+  const stackType = stackTypeRaw.trim();
+  const discoveredIpv6 = ipv6Raw.trim();
+
+  const validIpv4 = CIDR_LIST_RE.test(discoveredIpv4);
+  if (validIpv4 && stackType !== "IPV4_IPV6") {
+    return discoveredIpv4;
+  }
+
+  if (validIpv4 && stackType === "IPV4_IPV6") {
+    const ipv6Cidrs: string[] = [];
+    if (discoveredIpv6) {
+      for (const candidate of discoveredIpv6
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        const [addr, prefix, extra] = candidate.split("/");
+        const bits = Number(prefix);
+        if (
+          extra === undefined &&
+          addr &&
+          isIP(addr) === 6 &&
+          Number.isInteger(bits) &&
+          bits >= 0 &&
+          bits <= 128
+        ) {
+          if (!ipv6Cidrs.includes(candidate)) ipv6Cidrs.push(candidate);
+        } else {
+          // Malformed IPv6 range from gcloud — treat as discovery failure below.
+          ipv6Cidrs.length = 0;
+          break;
+        }
+      }
+    }
+    if (ipv6Cidrs.length === 0) {
+      // Fallback for dual-stack GKE clusters where IPv6 pod CIDRs live on Node.spec.podCIDRs.
+      const nodePodCidrs = await discoverPodCidrsFromCluster();
+      if (nodePodCidrs) {
+        for (const candidate of nodePodCidrs.split(",")) {
+          if (candidate.includes(":") && !ipv6Cidrs.includes(candidate)) {
+            ipv6Cidrs.push(candidate);
+          }
+        }
+      }
+    }
+    if (ipv6Cidrs.length > 0) {
+      return [discoveredIpv4, ...ipv6Cidrs].join(",");
+    }
+    if (allowNoNetworkPolicy) {
+      console.warn(
+        `  ! Dual-stack cluster "${clusterName}" (IPV4_IPV6) has no discoverable IPv6 pod CIDR ` +
+          `— continuing WITHOUT NetworkPolicies (--allow-no-network-policy).`,
+      );
+      return null;
+    }
+    throw new Error(
+      `Dual-stack cluster "${clusterName}" (IPV4_IPV6) has no discoverable IPv6 pod CIDR. ` +
+        `Refusing to deploy without IPv6 pod network isolation. Ensure the cluster exposes ` +
+        `an IPv6 pod range (subnetIpv6CidrBlock or Node.spec.podCIDRs), use strict NetworkPolicy ` +
+        `mode, or pass --allow-no-network-policy to explicitly opt out.`,
+    );
+  }
 
   if (allowNoNetworkPolicy) {
     console.warn(
@@ -682,7 +744,7 @@ export async function discoverClusterPodCidr({
   }
   throw new Error(
     `Could not discover the pod CIDR for cluster "${clusterName}" ` +
-      `(gcloud exited ${cidrResult.exitCode}${discovered ? `, unexpected value ${JSON.stringify(discovered)}` : ", empty output"}). ` +
+      `(gcloud exited ${cidrResult.exitCode}${raw ? `, unexpected value ${JSON.stringify(raw)}` : ", empty output"}). ` +
       `The chart's NetworkPolicies require it; refusing to deploy without network isolation. ` +
       `Fix cluster access, or pass --allow-no-network-policy to explicitly deploy without them.`,
   );
@@ -748,14 +810,28 @@ export async function discoverPodCidrsFromCluster(): Promise<string | null> {
     timeoutMs: EXEC_TIMEOUTS.kubectl,
   }).catch(() => null);
   if (!result || result.exitCode !== 0) return null;
-  let object: { items?: Array<{ spec?: { podCIDR?: unknown; podCIDRs?: unknown } }> };
+  let object: {
+    items?: Array<{
+      spec?: { podCIDR?: unknown; podCIDRs?: unknown };
+      status?: { addresses?: Array<{ type?: unknown; address?: unknown }> };
+    }>;
+  };
   try {
     object = JSON.parse(result.stdout);
   } catch {
     return null;
   }
   const cidrs: string[] = [];
+  let hasIpv6Node = false;
   for (const node of object.items ?? []) {
+    if (
+      Array.isArray(node.status?.addresses) &&
+      node.status.addresses.some(
+        (a) => a?.type === "InternalIP" && typeof a.address === "string" && isIP(a.address) === 6,
+      )
+    ) {
+      hasIpv6Node = true;
+    }
     const candidates = Array.isArray(node.spec?.podCIDRs)
       ? node.spec.podCIDRs
       : node.spec?.podCIDR !== undefined
@@ -779,6 +855,8 @@ export async function discoverPodCidrsFromCluster(): Promise<string | null> {
       if (!cidrs.includes(candidate)) cidrs.push(candidate);
     }
   }
+  // Dual-stack cluster: fail closed if nodes carry IPv6 addresses but no IPv6 pod CIDR was found.
+  if (hasIpv6Node && !cidrs.some((c) => c.includes(":"))) return null;
   return cidrs.length > 0 ? cidrs.join(",") : null;
 }
 

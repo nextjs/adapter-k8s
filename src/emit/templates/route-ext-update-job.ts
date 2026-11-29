@@ -88,7 +88,14 @@ spec:
   {{- else if not (and .Values.cutover (eq .Values.cutover.mode "job")) }}
   ttlSecondsAfterFinished: 3600
   {{- end }}
+  # Bound total Job wall-clock time so a wedged gcloud call cannot linger indefinitely,
+  # while staying generous enough for multi-zone NEG discovery + sequential attaches.
+  activeDeadlineSeconds: 1200
   template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: "${releaseName}"
+        app.kubernetes.io/component: route-ext-job
     spec:
       serviceAccountName: ${releaseName}-deploy-sa
 ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image index on amd64 and arm64. Keep
@@ -101,6 +108,7 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
+        runAsGroup: 65534
         fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
@@ -314,14 +322,25 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
           volumeMounts:
             - name: config
               mountPath: /config
+              readOnly: true
             - name: tmp
               mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 256Mi
       volumes:
         - name: config
           configMap:
             name: ${releaseName}-route-ext-config
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 128Mi
       restartPolicy: Never
   backoffLimit: 3
 `;

@@ -179,8 +179,8 @@ describe("renderNetworkPolicies — default (broad) posture", () => {
     expect(routingDoc).toContain("except:");
     expect(routingDoc).toContain('- "10.8.0.0/14"');
     expect(routingDoc).toContain('- "10.12.0.0/14"');
-    expect(routingDoc).toContain('cidr: "::/0"');
-    expect(routingDoc).not.toMatch(/cidr: "::\/0"\n\s+except:/);
+    // Fail closed for IPv6 when no IPv6 pod CIDR is supplied (never emit an un-excepted ::/0).
+    expect(routingDoc).not.toContain('cidr: "::/0"');
     // Only the ports the routing service serves: gRPC 8443 + health 8081.
     expect(routingDoc).toContain("port: 8443");
     expect(routingDoc).toContain("port: 8081");
@@ -228,15 +228,8 @@ describe("renderNetworkPolicies — default (broad) posture", () => {
     const template = renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] });
     const yaml = helmRender(template, { podCidrs: ["10.8.0.0/14"] });
     for (const cidr of STRICT_INGRESS_CIDRS) expect(yaml).not.toContain(cidr);
-    // Exactly the pod CIDR subtraction, nothing else.
-    expect(cidrsOf(yaml)).toEqual([
-      "0.0.0.0/0",
-      "10.8.0.0/14",
-      "::/0",
-      "0.0.0.0/0",
-      "10.8.0.0/14",
-      "::/0",
-    ]);
+    // Exactly the IPv4 pod CIDR subtraction (no un-excepted ::/0 when no IPv6 pod CIDR is given).
+    expect(cidrsOf(yaml)).toEqual(["0.0.0.0/0", "10.8.0.0/14", "0.0.0.0/0", "10.8.0.0/14"]);
   });
 
   it("keeps IPv4 and IPv6 pod exclusions inside same-family broad blocks", () => {
@@ -251,12 +244,12 @@ describe("renderNetworkPolicies — default (broad) posture", () => {
     );
   });
 
-  it("renders an IPv6-only broad policy without a null IPv4 exclusion", () => {
+  it("renders an IPv6-only broad policy without an un-excepted IPv4 block", () => {
     const yaml = helmRender(renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] }), {
       podCidrs: ["fd00:10::/64"],
     });
     const routingDoc = yaml.slice(0, yaml.indexOf("---"));
-    expect(routingDoc).toMatch(/cidr: 0\.0\.0\.0\/0\n\s+- ipBlock:/);
+    expect(routingDoc).not.toContain("cidr: 0.0.0.0/0");
     expect(routingDoc).toMatch(/cidr: "::\/0"\n\s+except:\n\s+- "fd00:10::\/64"/);
     expect(routingDoc).not.toContain("except: null");
   });

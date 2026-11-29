@@ -7,6 +7,7 @@ import {
   generatePoolDockerfile,
   generateRoutingServiceDockerfile,
   DEFAULT_EMITTED_NODE_VERSION,
+  GO_BUILDER_DIGEST_ENV,
 } from "../../src/emit/dockerfiles.js";
 
 describe("emitted base image", () => {
@@ -28,6 +29,25 @@ describe("emitted base image", () => {
       "middle-cache",
     );
   });
+  it("supports optional ADAPTER_K8S_GO_BUILDER_DIGEST and rejects malformed digests", () => {
+    const prev = process.env[GO_BUILDER_DIGEST_ENV];
+    try {
+      const digest = `sha256:${"a".repeat(64)}`;
+      process.env[GO_BUILDER_DIGEST_ENV] = digest;
+      expect(
+        generatePoolDockerfile({ buildId: "abc123", poolName: "ssr", middleCache: true }),
+      ).toContain(`FROM golang:1.26-bookworm@${digest} AS middle-cache-build`);
+
+      process.env[GO_BUILDER_DIGEST_ENV] = "latest";
+      expect(() =>
+        generatePoolDockerfile({ buildId: "abc123", poolName: "ssr", middleCache: true }),
+      ).toThrow(/Invalid ADAPTER_K8S_GO_BUILDER_DIGEST/);
+    } finally {
+      if (prev === undefined) delete process.env[GO_BUILDER_DIGEST_ENV];
+      else process.env[GO_BUILDER_DIGEST_ENV] = prev;
+    }
+  });
+
   it("pins the default emitted base image to node:24", () => {
     expect(DEFAULT_EMITTED_NODE_VERSION).toBe("24");
   });
@@ -62,22 +82,25 @@ describe("generateDockerfile", () => {
   // holds the BUILD HOST's @img/* platform packages — not linux-x64 — so it needs the same
   // in-image sharp install escape hatch the pool Dockerfile has. Without it, /_next/image
   // 503s ("sharp is unavailable") from a shared image built on a non-linux-x64 host.
-  it("emits a pinned in-image sharp install when installSharpVersion is set", () => {
+  it("emits a pinned cached multi-stage sharp install owned by node:node when installSharpVersion is set", () => {
     const result = generateDockerfile({
       containerStrategy: "shared-image",
       buildId: "abc123",
       installSharpVersion: "0.34.5",
     });
+    expect(result).toContain("FROM node:24-slim AS sharp-install");
     expect(result).toContain(
       "RUN npm install --prefix /tmp/adapter-k8s-sharp --no-save --no-audit --no-fund",
     );
     expect(result).toContain("--os=linux --cpu=x64 --libc=glibc sharp@0.34.5");
-    expect(result).toContain("cp -R /tmp/adapter-k8s-sharp/node_modules/. /app/node_modules/");
+    expect(result).toContain(
+      "COPY --from=sharp-install --chown=node:node /tmp/adapter-k8s-sharp/node_modules/ /app/node_modules/",
+    );
     expect(result).not.toContain("RUN npm install --no-save");
     expect(result.indexOf("COPY --chown=node:node . .")).toBeLessThan(
-      result.indexOf("RUN npm install"),
+      result.indexOf("COPY --from=sharp-install"),
     );
-    expect(result.indexOf("RUN npm install")).toBeLessThan(result.indexOf("USER node"));
+    expect(result.indexOf("COPY --from=sharp-install")).toBeLessThan(result.indexOf("USER node"));
   });
 
   it("rejects an unsafe sharp version (Dockerfile RUN injection)", () => {
@@ -121,24 +144,26 @@ describe("generatePoolDockerfile", () => {
   // requires the native binding at runtime (@img/sharp-linux-x64) — the traced-assets
   // image shipped no @img/* packages and every /_next/image 503'd. When the build host
   // cannot stage the linux-x64 pair, the Dockerfile must install sharp in-image.
-  it("emits a pinned in-image sharp install when installSharpVersion is set", () => {
+  it("emits a pinned cached multi-stage sharp install owned by node:node when installSharpVersion is set", () => {
     const result = generatePoolDockerfile({
       poolName: "ssr",
       buildId: "abc123",
       installSharpVersion: "0.34.5",
     });
+    expect(result).toContain("FROM node:24-slim AS sharp-install");
     expect(result).toContain(
       "RUN npm install --prefix /tmp/adapter-k8s-sharp --no-save --no-audit --no-fund",
     );
     expect(result).toContain("--os=linux --cpu=x64 --libc=glibc sharp@0.34.5");
-    expect(result).toContain("cp -R /tmp/adapter-k8s-sharp/node_modules/. /app/node_modules/");
-    expect(result).not.toContain("RUN npm install --no-save");
-    // Must run after the context is copied (needs /app) and before dropping to the
-    // non-root user (npm writes node_modules as root at build time).
-    expect(result.indexOf("COPY --chown=node:node context/ .")).toBeLessThan(
-      result.indexOf("RUN npm install"),
+    expect(result).toContain(
+      "COPY --from=sharp-install --chown=node:node /tmp/adapter-k8s-sharp/node_modules/ /app/node_modules/",
     );
-    expect(result.indexOf("RUN npm install")).toBeLessThan(result.indexOf("USER node"));
+    expect(result).not.toContain("RUN npm install --no-save");
+    // Must overlay after context/ is copied and before dropping to USER node, with node:node ownership.
+    expect(result.indexOf("COPY --chown=node:node context/ .")).toBeLessThan(
+      result.indexOf("COPY --from=sharp-install"),
+    );
+    expect(result.indexOf("COPY --from=sharp-install")).toBeLessThan(result.indexOf("USER node"));
   });
 
   it("installs the arm64 binding when the arm64 pair could not be staged", () => {
@@ -179,8 +204,10 @@ describe("shared pool image layers", () => {
     expect(result).toContain("COPY --chown=node:node dependencies/ .");
     expect(result).toContain("COPY --chown=node:node content/ .");
     expect(result).toContain("COPY --chown=node:node fetch-cache/ .");
-    expect(result.indexOf("dependencies/ .")).toBeLessThan(result.indexOf("RUN npm install"));
-    expect(result.indexOf("RUN npm install")).toBeLessThan(result.indexOf("content/ ."));
+    expect(result.indexOf("dependencies/ .")).toBeLessThan(
+      result.indexOf("COPY --from=sharp-install"),
+    );
+    expect(result.indexOf("COPY --from=sharp-install")).toBeLessThan(result.indexOf("content/ ."));
     expect(result.indexOf("content/ .")).toBeLessThan(result.indexOf("fetch-cache/ ."));
     expect(result).not.toContain("POOL_NAME");
     expect(result).toContain('CMD ["node", "pool-server.cjs"]');

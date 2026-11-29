@@ -166,8 +166,11 @@ describe("renderRoutingServiceDeployment — review findings", () => {
     // cluster type, and the old 256Mi request was silently rewritten by GKE.
     const yaml = renderRoutingServiceDeployment(base);
     expect(yaml).toMatch(
-      /resources:\n\s+requests:\n\s+cpu: "500m"\n\s+memory: "512Mi"\n\s+limits:\n\s+cpu: "500m"\n\s+memory: "512Mi"/,
+      /resources:\n\s+requests:\n\s+cpu: "500m"\n\s+memory: "512Mi"\n\s+ephemeral-storage: "64Mi"\n\s+limits:\n\s+cpu: "500m"\n\s+memory: "512Mi"\n\s+ephemeral-storage: "128Mi"/,
     );
+    expect(yaml).toContain("runAsGroup: 1000");
+    expect(yaml).toMatch(/mountPath: \/config\n\s+readOnly: true/);
+    expect(yaml).toContain("unhealthyPodEvictionPolicy: AlwaysAllow");
     // memory:CPU must stay within 1:1 .. 1:6.5 GiB-per-vCPU — 0.5 vCPU + 0.5 GiB is 1:1.
     expect(yaml).not.toContain('memory: "256Mi"');
     // The stale claim is gone.

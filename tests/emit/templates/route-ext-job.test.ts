@@ -134,22 +134,30 @@ describe("renderRouteExtUpdateJob", () => {
       projectId: "my-project",
       buildId: "abc123",
     });
-    // Finished Jobs are swept after an hour.
+    // Finished Jobs are swept after an hour, and total wall-clock execution is bounded.
     expect(yaml).toContain("ttlSecondsAfterFinished: 3600");
-    // Pod runs as nobody (65534) with seccomp.
+    expect(yaml).toContain("activeDeadlineSeconds: 1200");
+    // Pod template carries app/component labels and runs as nobody (65534) with seccomp.
+    expect(yaml).toMatch(
+      /template:\n\s+metadata:\n\s+labels:\n\s+app\.kubernetes\.io\/name: "my-app"\n\s+app\.kubernetes\.io\/component: route-ext-job/,
+    );
     expect(yaml).toContain("runAsNonRoot: true");
     expect(yaml).toContain("runAsUser: 65534");
+    expect(yaml).toContain("runAsGroup: 65534");
     expect(yaml).toContain("fsGroup: 65534");
     expect(yaml).toContain("seccompProfile:");
     expect(yaml).toContain("type: RuntimeDefault");
-    // Container: no privilege escalation, read-only root FS, all caps dropped.
+    // Container: no privilege escalation, read-only root FS, read-only /config, bounded resources.
     expect(yaml).toContain("allowPrivilegeEscalation: false");
     expect(yaml).toContain("readOnlyRootFilesystem: true");
     expect(yaml).toContain('drop: ["ALL"]');
-    // gcloud needs a writable config home as non-root; /tmp is an emptyDir.
+    expect(yaml).toMatch(/mountPath: \/config\n\s+readOnly: true/);
+    expect(yaml).toContain("memory: 256Mi");
+    expect(yaml).toContain("memory: 512Mi");
+    // gcloud needs a writable config home as non-root; /tmp is a size-bounded emptyDir.
     expect(yaml).toMatch(/- name: CLOUDSDK_CONFIG\n\s+value: \/tmp\/\.config\/gcloud/);
     expect(yaml).toMatch(/volumeMounts:[\s\S]*?name: tmp\n\s+mountPath: \/tmp/);
-    expect(yaml).toMatch(/volumes:[\s\S]*?name: tmp\n\s+emptyDir: \{\}/);
+    expect(yaml).toMatch(/volumes:[\s\S]*?name: tmp\n\s+emptyDir:\n\s+sizeLimit: 128Mi/);
   });
 
   it("keeps the Workload Identity SA automounted (no automountServiceAccountToken: false)", () => {

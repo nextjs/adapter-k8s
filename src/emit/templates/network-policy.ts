@@ -226,9 +226,12 @@ export function renderNetworkPolicies({
 
   // The CIDR list is only ever expanded by helm from values the deploy CLI sets; keep
   // the `range` at column 0 so the rendered `- "cidr"` lines indent under `except:`.
-  const broadFrom = `        - ipBlock:
+  // Only emit each address family's `/0` block when `podCidrs` supplies at least one
+  // same-family pod exclusion CIDR — emitting an un-excepted `"::/0"` on a dual-stack
+  // cluster whose IPv6 pod CIDR was not supplied would allow every in-cluster pod over IPv6.
+  const broadFrom = `{{- if regexMatch "(^|,)[^,:]+/[0-9]+(,|$)" (join "," .Values.global.networkPolicy.podCidrs) }}
+        - ipBlock:
             cidr: 0.0.0.0/0
-{{- if regexMatch "(^|,)[^,:]+/[0-9]+(,|$)" (join "," .Values.global.networkPolicy.podCidrs) }}
             except:
 {{- range .Values.global.networkPolicy.podCidrs }}
 {{- if not (contains ":" .) }}
@@ -236,9 +239,9 @@ export function renderNetworkPolicies({
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if contains ":" (join "," .Values.global.networkPolicy.podCidrs) }}
         - ipBlock:
             cidr: "::/0"
-{{- if contains ":" (join "," .Values.global.networkPolicy.podCidrs) }}
             except:
 {{- range .Values.global.networkPolicy.podCidrs }}
 {{- if contains ":" . }}

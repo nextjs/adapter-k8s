@@ -12,7 +12,8 @@
 # the bundle values. A digest pin is what makes the promotion reproducible (the same
 # discipline emit applies to every other image).
 #
-FROM node:22-slim AS kubectl-download
+ARG NODE_BASE_DIGEST=""
+FROM node:24-slim${NODE_BASE_DIGEST} AS kubectl-download
 ARG TARGETARCH=amd64
 # No universal default can be correct: kubectl is supported only within one minor of the
 # apiserver, and this package targets multiple Kubernetes minors. Make the operator name the
@@ -28,7 +29,7 @@ RUN apt-get update \
 
 # glibc base, NOT alpine: the dl.k8s.io kubectl release binaries are glibc-linked and
 # fail to exec on musl. The downloader's curl/apt state never reaches the runtime image.
-FROM node:22-slim
+FROM node:24-slim${NODE_BASE_DIGEST}
 COPY --from=kubectl-download /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY dist/cutover-job.cjs /cutover-job.cjs
 # The Job template mounts an emptyDir at /tmp and runs readOnlyRootFilesystem; pointing

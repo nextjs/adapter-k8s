@@ -469,6 +469,7 @@ ${podLabels}
 ${pullSecretsBlock}${nodeSelector}      securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault

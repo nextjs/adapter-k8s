@@ -1,0 +1,4 @@
+# BuildKit context filter for docker/cutover-job.Dockerfile:
+# only the compiled cutover Job bundle is needed from the build context.
+*
+!dist/cutover-job.cjs

@@ -299,6 +299,7 @@ spec:
   # minAvailable: 1 on a 1-replica pool is the documented "unhealthyPodEvictionPolicy"
   # trade-off we accept — it delays a drain rather than dropping the pool to zero.
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: "${releaseName}"

@@ -80,8 +80,15 @@ describe("published package consumer surface", () => {
     );
     expect(dockerfile).toContain("ARG KUBECTL_VERSION\n");
     expect(dockerfile).not.toMatch(/ARG KUBECTL_VERSION=/);
+    expect(dockerfile).toContain("FROM node:24-slim${NODE_BASE_DIGEST}");
+    expect(dockerfile).not.toContain("node:22");
     expect(dockerfile).toContain("kubectl.sha256");
     expect(dockerfile).toContain("sha256sum --check");
+    const dockerignore = readFileSync(
+      path.join(repoRoot, "docker", "cutover-job.Dockerfile.dockerignore"),
+      "utf8",
+    );
+    expect(dockerignore).toContain("!dist/cutover-job.cjs");
   });
 
   it("documents a target namespace for namespace-less SOPS manifests", () => {
