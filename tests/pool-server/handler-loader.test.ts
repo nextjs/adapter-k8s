@@ -282,7 +282,7 @@ describe("createHandlerLoader", () => {
       }
     }
     const routeModule = {
-      getResponseCache: () => {
+      getResponseCache: (_req?: unknown) => {
         throw new Error("original latch should have been replaced");
       },
     };
@@ -322,7 +322,7 @@ describe("createHandlerLoader", () => {
         return generator({ forceStaticRender: false });
       }
     }
-    const routeModule = { getResponseCache: () => undefined };
+    const routeModule = { getResponseCache: (_req?: unknown) => undefined };
     const loader = createHandlerLoader(
       {
         buildId: "test123",
@@ -388,7 +388,7 @@ describe("createHandlerLoader", () => {
 
   it("refuses a ResponseCache runtime without the required revalidation seam", async () => {
     class IncompatibleResponseCache {}
-    const routeModule = { getResponseCache: () => undefined };
+    const routeModule = { getResponseCache: (_req?: unknown) => undefined };
     const loader = createHandlerLoader(
       {
         buildId: "test123",
@@ -411,7 +411,7 @@ describe("createHandlerLoader", () => {
         return null;
       }
     }
-    const routeModule = { getResponseCache: () => undefined };
+    const routeModule = { getResponseCache: (_req?: unknown) => undefined };
     const handler = () => undefined;
     const loadModule = vi.fn().mockResolvedValue({ handler, routeModule });
     const loader = createHandlerLoader(
@@ -435,7 +435,7 @@ describe("createHandlerLoader", () => {
   it("persists normal and prefetch PPR misses through Next's real minimal ResponseCache", async () => {
     const routeModule = {
       cacheOwner: { kind: "APP_PAGE", sourceRoute: "/page" },
-      getResponseCache: () => {
+      getResponseCache: (_req?: unknown) => {
         throw new Error("original latch should have been replaced");
       },
     };

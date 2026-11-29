@@ -272,11 +272,12 @@ describe("buildWindowsCmdInvocation", () => {
 
     const plan = buildWindowsCmdInvocation("C:\\tools\\npx.cmd", ["exec", evil]);
     const line = plan.args[3];
+    expect(line).toBeDefined();
     // Every chaining/redirect metacharacter must carry a ^ escape — an unescaped one
     // would let cmd.exe split the line into multiple commands.
     expect(line).not.toMatch(/(^|[^^])[&|<>]/);
     // And every double quote other than the /s outer pair must be ^-escaped.
-    expect(line.slice(1, -1)).not.toMatch(/(^|[^^\\])"/);
+    expect(line!.slice(1, -1)).not.toMatch(/(^|[^^\\])"/);
   });
 });
 

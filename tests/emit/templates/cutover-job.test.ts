@@ -408,7 +408,11 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
   });
 
   it("rejects readiness outside the namespace-scoped Job's authority", () => {
-    const condition = READINESS[0]!;
+    const condition = READINESS[0];
+    if (!condition || condition.kind !== "kubernetes-condition") {
+      throw new Error("expected kubernetes-condition readiness entry");
+    }
+    const { apiVersion, resource, name } = condition.object;
     expect(() =>
       renderCutoverRbac({
         releaseName: RELEASE,
@@ -420,7 +424,7 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
       renderCutoverRbac({
         releaseName: RELEASE,
         namespace: NAMESPACE,
-        readiness: [{ ...condition, object: { ...condition.object, namespace: undefined } }],
+        readiness: [{ ...condition, object: { apiVersion, resource, name } }],
       }),
     ).toThrow(/has no namespace.*cluster-scoped/i);
   });

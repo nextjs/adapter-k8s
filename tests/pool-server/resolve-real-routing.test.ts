@@ -4,7 +4,7 @@ import { createLocalResolver } from "../../src/pool-server/resolve.js";
 import { createRequestHandler } from "../../src/routing-service/handler.js";
 import type { RoutingManifest } from "../../src/types.js";
 
-const rsc = {
+const rsc: RoutingManifest["routeGraph"]["rsc"] = {
   header: "rsc",
   varyHeader: "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch",
   prefetchHeader: "next-router-prefetch",
@@ -15,6 +15,7 @@ const rsc = {
   prefetchSegmentSuffix: ".segment.rsc",
   prefetchSegmentDirSuffix: ".segments",
   clientParamParsing: false,
+  clientParamParsingOrigins: undefined,
   dynamicRSCPrerender: false,
 };
 
@@ -33,7 +34,7 @@ describe("createLocalResolver with real @next/routing", () => {
         beforeFiles: [],
         afterFiles: [
           {
-            source: "/:nextInternalLocale(en|nl\\-NL)",
+            // source: "/:nextInternalLocale(en|nl\\-NL)"
             // The adapter scopes case folding to custom routes so dynamic routes remain
             // case-sensitive through every ordered @next/routing resolution stage.
             sourceRegex: "(?i:^(?:\\/(en|nl\\-NL))(?:\\/)?$)",
@@ -42,7 +43,7 @@ describe("createLocalResolver with real @next/routing", () => {
         ],
         dynamicRoutes: [
           {
-            source: "/[...slug]",
+            // source: "/[...slug]"
             sourceRegex: "^[/]?(?<nextLocale>[^/]{1,})/(?<nxtPslug>.+?)(?:/)?$",
             destination: "/$nextLocale/[...slug]?nxtPslug=$nxtPslug",
           },
@@ -55,6 +56,7 @@ describe("createLocalResolver with real @next/routing", () => {
       pathnames: ["/[...slug]", "/en/company/about-us", "/nl-NL/company/about-us"],
       i18n: { locales: ["en", "nl-NL"], defaultLocale: "en" },
       buildId: "build-id",
+      builtAt: "2026-01-01T00:00:00.000Z",
       basePath: "",
       middleware: null,
       poolAssignments: {
@@ -96,7 +98,6 @@ describe("createLocalResolver with real @next/routing", () => {
         afterFiles: [],
         dynamicRoutes: [
           {
-            source: template,
             sourceRegex: "^/(?<nxtPlocale>[^/]+?)(?:/(?<nxtPslug>.+?))?(?:/)?$",
             destination: "/[locale]/[[...slug]]?nxtPlocale=$nxtPlocale&nxtPslug=$nxtPslug",
           },
@@ -107,9 +108,11 @@ describe("createLocalResolver with real @next/routing", () => {
         rsc,
       },
       pathnames: [template],
+      i18n: null,
       poolAssignments: { [template]: "default" },
       middleware: null,
       buildId: "test",
+      builtAt: "2026-01-01T00:00:00.000Z",
       basePath: "",
       pprRoutes: {},
       nextVersion: "16.3.8",
@@ -134,14 +137,12 @@ describe("createLocalResolver with real @next/routing", () => {
         beforeFiles: [],
         afterFiles: [
           {
-            source: "/rewrite",
             sourceRegex: "(?i:^\\/rewrite(?:\\/)?$)",
             destination: "/blog/rewritten",
           },
         ],
         dynamicRoutes: [
           {
-            source: "/blog/[slug]",
             sourceRegex: "^\\/blog\\/([^/]+?)(?:\\/)?$",
             destination: "/blog/[slug]?slug=$1",
           },
@@ -154,6 +155,7 @@ describe("createLocalResolver with real @next/routing", () => {
       pathnames: ["/blog/[slug]"],
       i18n: null,
       buildId: "build-id",
+      builtAt: "2026-01-01T00:00:00.000Z",
       basePath: "",
       middleware: null,
       poolAssignments: { "/blog/[slug]": "default" },
@@ -189,7 +191,6 @@ describe("createLocalResolver with real @next/routing", () => {
         ...manifest.routeGraph,
         afterFiles: [
           {
-            source: "/rewrite",
             sourceRegex: "^\\/rewrite(?:\\/)?$",
             destination: "/blog/rewritten",
           },
@@ -232,6 +233,7 @@ describe("createLocalResolver with real @next/routing", () => {
       pathnames: ["/blog/[slug]"],
       i18n: null,
       buildId: "build-id",
+      builtAt: "2026-01-01T00:00:00.000Z",
       basePath: "",
       middleware: null,
       poolAssignments: { "/blog/[slug]": "default" },
@@ -270,9 +272,11 @@ describe("middleware rewrite status with real routing", () => {
           rsc,
         },
         pathnames: ["/"],
+        i18n: null,
         poolAssignments: { "/": "default" },
         middleware: { filePath: "middleware.js" },
         buildId: "test",
+        builtAt: "2026-01-01T00:00:00.000Z",
         basePath: "",
         pprRoutes: {},
         nextVersion: "16.3.8",

@@ -1,7 +1,14 @@
 // The env-diff that lets the cluster topology forward a suite's `nextTestSetup({ env })` into
 // the pod without also forwarding the build host's credentials. See the module header.
 import { describe, it, expect } from "vitest";
-import { harnessInjectedEnv } from "../scripts/e2e-cluster-env.mjs";
+
+const moduleUrl = new URL("../scripts/e2e-cluster-env.mjs", import.meta.url).href;
+const { harnessInjectedEnv } = (await import(moduleUrl)) as {
+  harnessInjectedEnv: (
+    current: Record<string, string | undefined>,
+    baseline: readonly string[],
+  ) => { env: Record<string, string>; skipped: string[] };
+};
 
 const baseline = ["PATH", "HOME", "GOOGLE_APPLICATION_CREDENTIALS", "AWS_SECRET_ACCESS_KEY"];
 

@@ -180,7 +180,7 @@ function startTlsValkey(name: string, dir: string, certName: string, extraArgs: 
     "",
     ...extraArgs,
   ]);
-  return Number(docker(["port", name, "6379/tcp"]).split("\n")[0].split(":").pop());
+  return Number(docker(["port", name, "6379/tcp"]).split("\n")[0]!.split(":").pop());
 }
 
 /**

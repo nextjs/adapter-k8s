@@ -236,7 +236,7 @@ describe.skipIf(!helm || !kubeconform)("generated chart Kubernetes schemas", () 
             className: "gke-l7-global-external-managed",
             hosts: [{ hostname: "app.example.com", tls: { enabled: true, managedCert: true } }],
           },
-          cdn: { enabled: true },
+          cdn: { enabled: true, bucket: "" },
         },
       },
     } as K8sAdapterConfig;

@@ -299,7 +299,7 @@ describe("renderRouteExtConfigMap", () => {
     const match = yaml.match(/^ +celExpression: '((?:[^']|'')*)'$/m);
     expect(match).not.toBeNull();
     // Un-doubling the YAML escape must yield the exact CEL text (round-trip).
-    expect(match![1].replace(/''/g, "'")).toBe(celExpression);
+    expect(match![1]!.replace(/''/g, "'")).toBe(celExpression);
     // And the raw CEL quote sequence must not appear un-doubled.
     expect(yaml).not.toContain(`celExpression: "${celExpression}"`);
   });

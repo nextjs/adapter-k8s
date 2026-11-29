@@ -188,7 +188,7 @@ describe("createRoutingServer", () => {
     frame.writeUInt32BE(payload.length, 1);
     payload.copy(frame, 5);
     const chunks: Buffer[] = [];
-    call.on("data", (chunk) => chunks.push(chunk));
+    call.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     const ended = eventOnce(call, "end");
     call.end(frame);
     await started;

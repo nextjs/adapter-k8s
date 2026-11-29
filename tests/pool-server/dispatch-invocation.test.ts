@@ -601,7 +601,7 @@ describe("public request URL vs rewrite invocation target", () => {
   // The destination must therefore stay OUT of the loopback URL for Pages/App PAGE
   // entries; it travels through requestMeta.query / .params / .resolvedPathname.
   function captureInvocation(type: string) {
-    const seen: { innerUrl?: string; initURL?: string; meta?: any } = {};
+    const seen: { innerUrl?: string | undefined; initURL?: string | undefined; meta?: any } = {};
     const handler: NodeHandler = (req, res, ctx) => {
       seen.innerUrl = req.url;
       seen.initURL = ctx.requestMeta.initURL;
@@ -1246,7 +1246,7 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
             fallbackFilePath: shellFile,
             revalidate: 1,
           },
-        },
+        } as NonNullable<Parameters<typeof createDispatcher>[0]["pprRoutes"]>,
         incrementalCacheShared: true,
         builtAt: new Date(Date.now() - 60_000).toISOString(),
         localHandlerInvoker: invoker as any,

@@ -27,7 +27,7 @@ import { compositionPlanConfigMapName } from "../../src/emit/templates/compositi
 const RELEASE = "test-app";
 const NAMESPACE = "test-app";
 const BUILD = "build-123";
-const TARGET_FINGERPRINT = `sha256:${"a".repeat(64)}`;
+const TARGET_FINGERPRINT: `sha256:${string}` = `sha256:${"a".repeat(64)}`;
 
 function plan(
   overrides: {

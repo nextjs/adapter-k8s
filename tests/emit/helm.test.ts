@@ -62,7 +62,7 @@ const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 const chartVersion = (chart: Record<string, string>): string =>
-  chart["Chart.yaml"].match(/^version: (.*)$/m)![1];
+  chart["Chart.yaml"]!.match(/^version: (.*)$/m)![1]!;
 
 const minimalPools = () =>
   new Map<string, PoolDefinition>([
@@ -252,7 +252,7 @@ describe("generateHelmChart", () => {
     expect(result["templates/origin-service.yaml"]).toContain(".Values.previousDefaultPool");
     expect(Object.keys(result)).toContain("templates/composition-plan.yaml");
     expect(
-      JSON.parse(result["values.yaml"].slice(result["values.yaml"].indexOf("{"))),
+      JSON.parse(result["values.yaml"]!.slice(result["values.yaml"]!.indexOf("{"))),
     ).toMatchObject({ activeDefaultPool: "ssr" });
     expect(Object.values(result).some((body) => body.includes('"kind": "Gateway"'))).toBe(true);
     expect(Object.values(result).some((body) => body.includes('"kind": "HTTPRoute"'))).toBe(true);
@@ -352,7 +352,7 @@ describe("generateHelmChart", () => {
         });
       const result = generate();
       expect(result["templates/origin-service.yaml"]).toContain("kind: HealthCheckPolicy");
-      expect(result["templates/origin-service.yaml"].includes("kind: GCPBackendPolicy")).toBe(
+      expect(result["templates/origin-service.yaml"]!.includes("kind: GCPBackendPolicy")).toBe(
         serviceName !== "site-origin",
       );
       expect(Object.values(result).join("\n")).toContain("custom-chat-policy");
@@ -485,7 +485,7 @@ describe("generateHelmChart", () => {
       routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
-    const values = JSON.parse(result["values.yaml"].slice(result["values.yaml"].indexOf("{")));
+    const values = JSON.parse(result["values.yaml"]!.slice(result["values.yaml"]!.indexOf("{")));
 
     expect(values.pools.ssr.resources).toEqual({
       requests: { cpu: "500m", memory: "768Mi" },
@@ -562,7 +562,13 @@ describe("generateHelmChart", () => {
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         provider: {
-          gke: { gateway: { type: "gateway-api", hosts: [{ hostname: "app.example.com" }] } },
+          gke: {
+            gateway: {
+              type: "gateway-api",
+              className: "gke-l7-global-external-managed",
+              hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+            },
+          },
         },
       } as K8sAdapterConfig,
       imageRegistry: "gcr.io/my-project",
@@ -874,7 +880,7 @@ describe("generateHelmChart", () => {
     expect(filter).toContain("kind: GCPHTTPFilter");
     expect(filter).toContain("cacheMode: USE_ORIGIN_HEADERS");
 
-    const httpRoute = result["templates/http-route.yaml"];
+    const httpRoute = result["templates/http-route.yaml"]!;
     expect(httpRoute).toContain("type: ExtensionRef");
     expect(httpRoute).toContain("name: nextjs-cdn");
     // every rule carries the filter
@@ -924,7 +930,7 @@ describe("generateHelmChart", () => {
     // cdn.enabled: false is byte-identical to cdn absent, excluding the generated timestamp.
     const withoutTimestamp = (chart: Record<string, string>) => ({
       ...chart,
-      "values.yaml": chart["values.yaml"].replace(/^# Generated: .*$/m, "# Generated: <time>"),
+      "values.yaml": chart["values.yaml"]!.replace(/^# Generated: .*$/m, "# Generated: <time>"),
     });
     expect(withoutTimestamp(disabled)).toEqual(withoutTimestamp(absent));
   });
@@ -985,7 +991,7 @@ describe("generateHelmChart", () => {
     // routing-service:8443. The raw secret stays off the wire, but the reachable service is a
     // signing oracle: it returns a pool-trusted proof for a request of the caller's choosing.
     // Pod-level isolation alone never closed that trust boundary.
-    const values = JSON.parse(result["values.yaml"].slice(result["values.yaml"].indexOf("{")));
+    const values = JSON.parse(result["values.yaml"]!.slice(result["values.yaml"]!.indexOf("{")));
     expect(values.global.networkPolicy).toEqual({ podCidrs: [], nodeCidrs: [], strict: true });
   });
 

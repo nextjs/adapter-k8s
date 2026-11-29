@@ -130,7 +130,7 @@ function loadedComposition(buildId: string, digest: `sha256:${string}`): LoadedC
         buildId,
       },
       target: { fingerprint: TARGET_FINGERPRINT },
-    } as LoadedCompositionPlan["plan"],
+    } as unknown as LoadedCompositionPlan["plan"],
   };
 }
 
@@ -1560,7 +1560,7 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
 describe("retainLiveRoutingManifest — snapshot overwrite protection", () => {
   const REGISTRY = "us-central1-docker.pkg.dev/proj/nextjs";
 
-  function retainCapture(opts: { existingSnapshotAnnotation?: string | null }) {
+  function retainCapture(opts: { existingSnapshotAnnotation?: string | null | undefined }) {
     // null → snapshot exists WITHOUT the annotation (legacy); undefined → no snapshot.
     return vi.fn(async (_cmd: string, args: string[]) => {
       const j = args.join(" ");

@@ -69,7 +69,13 @@ const MINIMAL_CHAIN_JSON = JSON.stringify([
 const config = {
   pools: { ssr: { routes: ["appPages"] } },
   provider: {
-    gke: { gateway: { type: "gateway-api", hosts: [{ hostname: "app.example.com" }] } },
+    gke: {
+      gateway: {
+        type: "gateway-api",
+        className: "gke-l7-global-external-managed",
+        hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+      },
+    },
   },
 } as K8sAdapterConfig;
 

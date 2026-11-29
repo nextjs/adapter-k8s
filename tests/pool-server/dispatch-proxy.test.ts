@@ -128,7 +128,11 @@ describe("external-rewrite proxy hardening", () => {
   });
 
   it("restates content-length from the actual buffered body and drops transfer-encoding", async () => {
-    let seen: { contentLength?: string; transferEncoding?: string; body: string } = { body: "" };
+    let seen: {
+      contentLength?: string | undefined;
+      transferEncoding?: string | undefined;
+      body: string;
+    } = { body: "" };
     const upstream = await track(
       startServer((req, res) => {
         seen.contentLength = req.headers["content-length"];
@@ -1068,6 +1072,7 @@ describe("cross-pool proxy hardening", () => {
           pool: "api",
           matchedPathname: "/api/thing",
           routeMatches: null,
+          resolvedHeaders: undefined,
           // Middleware's final request-header set, with the dispatch vocabulary re-added
           // (including optional fields like x-route-matches / x-invoke-path that this hop
           // deliberately omits for a static route).

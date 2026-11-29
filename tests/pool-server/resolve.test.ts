@@ -36,6 +36,7 @@ function makeManifest(overrides: Partial<RoutingManifest> = {}): RoutingManifest
     pathnames: ["/", "/about", "/api/hello", "/old-page"],
     i18n: null,
     buildId: "test123",
+    builtAt: "2026-01-01T00:00:00.000Z",
     basePath: "",
     middleware: null,
     poolAssignments: { "/": "ssr", "/about": "ssr", "/api/hello": "api" },

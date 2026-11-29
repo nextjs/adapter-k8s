@@ -65,9 +65,10 @@ function startFakeValkey(
     sockets.add(socket);
     socket.on("error", () => undefined);
     socket.on("close", () => sockets.delete(socket));
-    let buf = Buffer.alloc(0);
+    let buf: Buffer = Buffer.alloc(0);
     socket.on("data", (chunk) => {
-      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      buf = buf.length ? Buffer.concat([buf, chunkBuf]) : chunkBuf;
       for (;;) {
         const parsed = parseCommand(buf);
         if (!parsed) break;

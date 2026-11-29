@@ -403,7 +403,11 @@ describe("applyDefaults", () => {
     };
     const result = applyDefaults(config);
     expect(result.containerStrategy).toBe("traced-assets");
-    expect(result.provider.gke.cdn?.enabled).toBe(false);
+    expect(result.provider).toBeDefined();
+    expect("gke" in result.provider!).toBe(true);
+    if (result.provider && "gke" in result.provider) {
+      expect(result.provider.gke.cdn?.enabled).toBe(false);
+    }
     expect(result.cache?.enabled).toBe(false);
   });
 });

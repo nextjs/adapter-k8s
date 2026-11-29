@@ -11,6 +11,7 @@ import {
   TAG_MANIFEST_TTL_SECONDS,
   UPDATE_TAGS_SCRIPT,
 } from "../../../src/pool-server/valkey-cache/tag-manifest.js";
+import type { ValkeyClient } from "../../../src/pool-server/valkey-cache/client.js";
 import type { CacheEntry } from "../../../src/pool-server/valkey-cache/types.js";
 import { ValkeyCacheHandler } from "../../../src/pool-server/valkey-cache/use-cache-handler.js";
 
@@ -84,10 +85,10 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
   let url = "";
   const clients: Redis[] = [];
 
-  const newClient = () => {
+  const newClient = (): ValkeyClient & Pick<Redis, "hget" | "exists"> => {
     const c = new Redis(url, { lazyConnect: true, maxRetriesPerRequest: 2 });
     clients.push(c);
-    return c;
+    return c as unknown as ValkeyClient & Pick<Redis, "hget" | "exists">;
   };
 
   beforeAll(async () => {
@@ -101,7 +102,7 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
       "127.0.0.1::6379",
       "valkey/valkey:8-alpine",
     ]);
-    const portLine = docker(["port", containerName, "6379/tcp"]).split("\n")[0];
+    const portLine = docker(["port", containerName, "6379/tcp"]).split("\n")[0]!;
     const port = Number(portLine.split(":").pop());
     url = `redis://127.0.0.1:${port}`;
     // wait for readiness

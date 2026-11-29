@@ -5,7 +5,13 @@
 // module-private), so every case drives createDispatcher over an actual HTTP server, in the
 // style of tests/pool-server/server.test.ts.
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { createServer, get as httpGet, type IncomingMessage, type Server } from "node:http";
+import {
+  createServer,
+  get as httpGet,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -103,9 +109,11 @@ describe("handler request trust boundary", () => {
       req.headers["x-output-id"] = "/🎉";
       void invokeLocalHandlerOverHttp({
         handler: (innerReq, innerRes) => {
-          seenOutputId = innerReq.headers["x-output-id"];
-          innerRes.writeHead(200);
-          innerRes.end("ok");
+          const reqObj = innerReq as IncomingMessage;
+          const resObj = innerRes as ServerResponse;
+          seenOutputId = reqObj.headers["x-output-id"];
+          resObj.writeHead(200);
+          resObj.end("ok");
         },
         req,
         res,

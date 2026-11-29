@@ -748,7 +748,7 @@ describe("N31: an oversize write to an asset URL is refused without buffering it
         );
         // Deliberately send NO body: a 405 that had to buffer first would hang here.
       });
-      socket.on("data", (c) => chunks.push(c));
+      socket.on("data", (c) => chunks.push(Buffer.from(c)));
       socket.on("end", () => {
         clearTimeout(timer);
         resolve(Buffer.concat(chunks).toString());

@@ -200,7 +200,7 @@ function rawRequest(port: number, raw: string): Promise<string> {
       reject(new Error("raw request timed out"));
     }, 5000);
     socket.on("connect", () => socket.write(raw));
-    socket.on("data", (c) => chunks.push(c));
+    socket.on("data", (c) => chunks.push(Buffer.from(c)));
     socket.on("end", () => {
       clearTimeout(timer);
       resolve(Buffer.concat(chunks).toString());

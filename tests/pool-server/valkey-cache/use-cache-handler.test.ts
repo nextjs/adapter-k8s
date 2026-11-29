@@ -859,7 +859,7 @@ describe("L10: a hung set does not block a concurrent same-key get forever", () 
 
 describe("N5/N79: the stored tag list is bounded exactly like the incremental handler's", () => {
   const storedMetaTags = (client: FakeValkeyClient, key: string): string[] =>
-    (JSON.parse(client.hashes.get(key)!.m.toString("utf8")) as { tags: string[] }).tags;
+    (JSON.parse(client.hashes.get(key)!.m!.toString("utf8")) as { tags: string[] }).tags;
 
   it("drops an over-long EXPLICIT tag but keeps a long implicit one, and keeps every _N_RP_", async () => {
     const client = new FakeValkeyClient();
@@ -1079,7 +1079,7 @@ describe("N78: watermarks are rebased onto the Valkey server clock", () => {
         }),
       ),
     );
-    const meta = JSON.parse(client.hashes.get("k8s:clock-entry:entry:k")!.m.toString("utf8")) as {
+    const meta = JSON.parse(client.hashes.get("k8s:clock-entry:entry:k")!.m!.toString("utf8")) as {
       timestamp: number;
     };
     expect(meta.timestamp).toBe(server.t - 90_000);

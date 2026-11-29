@@ -121,10 +121,11 @@ describe("ssrf address classification & policies", () => {
       { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
     ] as any);
 
-    const v6 = await new Promise<{ addr: unknown; family?: number }>((resolve, reject) =>
-      lookup("dual.example", { family: 6 }, (err, addr, family) =>
-        err ? reject(err) : resolve({ addr, family }),
-      ),
+    const v6 = await new Promise<{ addr: unknown; family?: number | undefined }>(
+      (resolve, reject) =>
+        lookup("dual.example", { family: 6 }, (err, addr, family) =>
+          err ? reject(err) : resolve({ addr, family }),
+        ),
     );
     expect(v6).toEqual({ addr: "2606:2800:220:1:248:1893:25c8:1946", family: 6 });
 
@@ -135,10 +136,11 @@ describe("ssrf address classification & policies", () => {
     );
     expect(allV4).toEqual([{ address: "93.184.216.34", family: 4 }]);
 
-    const stringV6 = await new Promise<{ addr: unknown; family?: number }>((resolve, reject) =>
-      lookup("dual.example", { family: "IPv6" as unknown as number }, (err, addr, family) =>
-        err ? reject(err) : resolve({ addr, family }),
-      ),
+    const stringV6 = await new Promise<{ addr: unknown; family?: number | undefined }>(
+      (resolve, reject) =>
+        lookup("dual.example", { family: "IPv6" as unknown as number }, (err, addr, family) =>
+          err ? reject(err) : resolve({ addr, family }),
+        ),
     );
     expect(stringV6).toEqual({ addr: "2606:2800:220:1:248:1893:25c8:1946", family: 6 });
   });

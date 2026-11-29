@@ -101,6 +101,7 @@ done
       encoding: "utf8",
       timeout: 5_000,
       env: {
+        NODE_ENV: "test",
         PATH: bin + path.delimiter + process.env.PATH,
         FRS: "https://www.googleapis.com/compute/v1/projects/p-123456/global/forwardingRules/my-app-https",
         PROJECTION_SWAP: swap,
@@ -202,6 +203,7 @@ if (args[1] === 'backend-services' && args[2] === 'describe') console.log(proces
       encoding: "utf8",
       timeout: 5000,
       env: {
+        NODE_ENV: "test",
         PATH: dir + path.delimiter + process.env.PATH,
         CALL_LOG: log,
         HEALTH_STATE: health,

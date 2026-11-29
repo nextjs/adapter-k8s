@@ -11,6 +11,7 @@ export function mockAppPage(
     sourcePage: overrides.sourcePage ?? "/page",
     runtime: overrides.runtime ?? "nodejs",
     assets: overrides.assets ?? {},
+    assetsHashes: overrides.assetsHashes ?? {},
     type: 4 as any, // AdapterOutputType.APP_PAGE
     config: overrides.config ?? {},
   };
@@ -26,6 +27,7 @@ export function mockAppRoute(
     sourcePage: overrides.sourcePage ?? "/api/hello",
     runtime: overrides.runtime ?? "nodejs",
     assets: overrides.assets ?? {},
+    assetsHashes: overrides.assetsHashes ?? {},
     type: 5 as any, // AdapterOutputType.APP_ROUTE
     config: overrides.config ?? {},
   };
@@ -64,12 +66,16 @@ export function mockStaticFile(
     id: overrides.id ?? `static:${overrides.pathname ?? "/_next/static/chunk.js"}`,
     filePath: overrides.filePath ?? `/dist${overrides.pathname ?? "/_next/static/chunk.js"}`,
     pathname: overrides.pathname ?? "/_next/static/chunk.js",
+    immutableHash: overrides.immutableHash,
     type: 7 as any, // AdapterOutputType.STATIC_FILE
   };
 }
 
 export function mockPrerender(
-  overrides: Partial<AdapterOutput["PRERENDER"]> = {},
+  overrides: Partial<AdapterOutput["PRERENDER"]> & {
+    filePath?: string;
+    sourcePage?: string;
+  } = {},
 ): AdapterOutput["PRERENDER"] {
   return {
     id: overrides.id ?? `prerender:${overrides.pathname ?? "/blog/post"}`,
@@ -78,13 +84,10 @@ export function mockPrerender(
     sourcePage: overrides.sourcePage ?? "/blog/[slug]",
     type: 6 as any, // AdapterOutputType.PRERENDER
     config: overrides.config ?? {},
-    // @ts-ignore
     fallback: overrides.fallback,
-    // @ts-ignore
     parentOutputId: overrides.parentOutputId ?? `/app${overrides.sourcePage ?? "/blog/[slug]"}`,
-    // @ts-ignore
     groupId: overrides.groupId ?? overrides.sourcePage ?? "/blog/[slug]",
-  };
+  } as unknown as AdapterOutput["PRERENDER"];
 }
 
 export function mockOutputs(overrides: Partial<AdapterOutputs> = {}): AdapterOutputs {
@@ -95,7 +98,7 @@ export function mockOutputs(overrides: Partial<AdapterOutputs> = {}): AdapterOut
     pagesApi: overrides.pagesApi ?? [],
     prerenders: overrides.prerenders ?? [],
     staticFiles: overrides.staticFiles ?? [],
-    middleware: overrides.middleware ?? undefined,
+    ...(overrides.middleware !== undefined ? { middleware: overrides.middleware } : {}),
   };
 }
 
@@ -104,19 +107,22 @@ export function mockRouting(
 ): BuildCompleteContext["routing"] {
   return {
     beforeMiddleware: overrides.beforeMiddleware ?? [],
+    middlewareMatchers: overrides.middlewareMatchers ?? [],
     beforeFiles: overrides.beforeFiles ?? [],
     afterFiles: overrides.afterFiles ?? [],
     dynamicRoutes: overrides.dynamicRoutes ?? [],
     onMatch: overrides.onMatch ?? [],
     fallback: overrides.fallback ?? [],
     shouldNormalizeNextData: overrides.shouldNormalizeNextData ?? false,
-    rsc: overrides.rsc ?? {
-      header: "RSC",
-      varyHeader: "RSC, Next-Router-State-Tree, Next-Router-Prefetch",
-      contentType: "text/x-component",
-      suffix: ".rsc",
-      prefetchHeader: "Next-Router-Prefetch",
-      didPostponeHeader: "x-nextjs-postponed",
-    },
+    rsc:
+      overrides.rsc ??
+      ({
+        header: "RSC",
+        varyHeader: "RSC, Next-Router-State-Tree, Next-Router-Prefetch",
+        contentType: "text/x-component",
+        suffix: ".rsc",
+        prefetchHeader: "Next-Router-Prefetch",
+        didPostponeHeader: "x-nextjs-postponed",
+      } as unknown as BuildCompleteContext["routing"]["rsc"]),
   };
 }

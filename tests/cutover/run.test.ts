@@ -10,7 +10,7 @@
 // The named cases: the exact-version rollout wait (the 12-char-prefix false pass), the N64
 // capacity gate, the generation-guarded EnvoyExtensionPolicy poll (stale Accepted=True),
 // and the poison pill (design §8 risk 4).
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -34,7 +34,11 @@ vi.mock("../../src/cli/state.js", async (importOriginal) => {
 
 import { runCutover } from "../../src/cutover/run.js";
 import { jobMain } from "../../src/cutover/job-main.js";
-import { CutoverExitError, type CutoverInputs } from "../../src/cutover/inputs.js";
+import {
+  CutoverExitError,
+  type CutoverDeps,
+  type CutoverInputs,
+} from "../../src/cutover/inputs.js";
 import { execCapture, execCaptureStdin } from "../../src/cli/exec.js";
 import { inventorySignature, signRetention } from "../../src/retention.js";
 import { retentionName } from "../../src/emit/templates/retention.js";
@@ -70,8 +74,8 @@ const REGISTRY = "us-central1-docker.pkg.dev/proj/nextjs";
 
 let events: string[];
 let deps: {
-  restoreEdgeToPreviousBuild: ReturnType<typeof vi.fn>;
-  edgeStatusLines: ReturnType<typeof vi.fn>;
+  restoreEdgeToPreviousBuild: Mock<CutoverDeps["restoreEdgeToPreviousBuild"]>;
+  edgeStatusLines: Mock<CutoverDeps["edgeStatusLines"]>;
 };
 
 function inputs(overrides: Partial<CutoverInputs> = {}): CutoverInputs {
@@ -1160,12 +1164,13 @@ describe("jobMain — the poison pill", () => {
     writeMetadata();
   }
 
-  const env = (extra: Record<string, string> = {}) => ({
-    EMIT_METADATA_PATH: path.join(metadataDir, "emit-metadata.json"),
-    RELEASE_NAME: RELEASE,
-    NAMESPACE: NS,
-    ...extra,
-  });
+  const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
+    ({
+      EMIT_METADATA_PATH: path.join(metadataDir, "emit-metadata.json"),
+      RELEASE_NAME: RELEASE,
+      NAMESPACE: NS,
+      ...extra,
+    }) as unknown as NodeJS.ProcessEnv;
 
   beforeEach(() => {
     mountMetadata();
@@ -1400,11 +1405,11 @@ describe("jobMain — the poison pill", () => {
 
   it("a clear failure is NON-FATAL — the promotion is already committed", async () => {
     const base = cluster();
-    vi.mocked(execCapture).mockImplementation(((cmd: string, args: string[], opts: unknown) => {
+    vi.mocked(execCapture).mockImplementation(((cmd: string, args: string[]) => {
       if (args[0] === "annotate") {
         return Promise.resolve({ exitCode: 1, stdout: "", stderr: "denied" });
       }
-      return base(cmd, args, opts as never);
+      return base(cmd, args);
     }) as never);
 
     expect(await jobMain(env())).toBe(0);

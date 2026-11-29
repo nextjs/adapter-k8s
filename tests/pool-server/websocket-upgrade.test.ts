@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { handleWebSocketUpgrade } from "../../src/pool-server/websocket-upgrade.js";
@@ -19,9 +19,13 @@ function captureSocket() {
 class NetworkLikeSocket extends Duplex {
   readonly writes: Buffer[] = [];
 
-  _read() {}
+  override _read() {}
 
-  _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+  override _write(
+    chunk: Buffer,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ) {
     this.writes.push(Buffer.from(chunk));
     callback();
   }
@@ -98,7 +102,12 @@ function dependencies(
 
 describe("handleWebSocketUpgrade", () => {
   it("invokes Next's generated entrypoint once with raw primitives and request metadata", async () => {
-    const upgradeHandler = vi.fn(async () => ({ upgraded: true, statusCode: 101 }));
+    const upgradeHandler = vi.fn(
+      async (_context: { requestMeta: Record<string, unknown> }, _transport: unknown) => ({
+        upgraded: true,
+        statusCode: 101,
+      }),
+    );
     const { deps } = dependencies({ upgradeHandler });
     const req = request(undefined, { "x-forwarded-proto": "https" });
     const { socket } = captureSocket();
@@ -500,7 +509,7 @@ describe("handleWebSocketUpgrade", () => {
     ],
   ] as const)(
     "same-origin authority for x-forwarded-proto %j (encrypted=%s, Origin %s) allows=%s",
-    async (forwardedProto, encrypted, origin, allowed) => {
+    async (forwardedProto, encrypted, origin, allowed, _why) => {
       const { deps, resolve } = dependencies({
         upgradeHandler: async () => ({ upgraded: true, statusCode: 101 }),
       });

@@ -292,6 +292,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
@@ -323,6 +324,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       caseSensitive: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
@@ -355,6 +357,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       caseSensitive: true,
       nextVersion: "16.2.0",
       projectDir: "/app",
@@ -409,10 +412,11 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
-    const rg = manifest.routeGraph as Record<string, Array<{ sourceRegex?: string }>>;
+    const rg = manifest.routeGraph as unknown as Record<string, Array<{ sourceRegex?: string }>>;
     const allRegexes = [
       ...["beforeMiddleware", "beforeFiles", "afterFiles", "fallback", "onMatch", "dynamicRoutes"]
         .flatMap((bucket) => rg[bucket] ?? [])
@@ -436,6 +440,7 @@ describe("buildRoutingManifest", () => {
         buildId: "test123",
         basePath: "",
         i18n: null,
+        trailingSlash: false,
         nextVersion: "16.2.0",
         projectDir,
       });
@@ -499,6 +504,7 @@ describe("buildRoutingManifest", () => {
           buildId: "test123",
           basePath: "",
           i18n: null,
+          trailingSlash: false,
           nextVersion: "16.2.0",
           projectDir,
           distDir,
@@ -523,6 +529,7 @@ describe("buildRoutingManifest", () => {
           buildId: "test123",
           basePath: "",
           i18n: null,
+          trailingSlash: false,
           nextVersion: "16.2.0",
           projectDir: "/app",
         }),
@@ -557,6 +564,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
@@ -590,6 +598,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
@@ -630,6 +639,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
@@ -670,6 +680,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
@@ -762,6 +773,7 @@ describe("buildRoutingManifest", () => {
         buildId: "test123",
         basePath: "",
         i18n: null,
+        trailingSlash: false,
         nextVersion: "16.2.0",
         projectDir: dir,
       });
@@ -873,6 +885,7 @@ describe("buildRoutingManifest", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });
@@ -911,6 +924,7 @@ describe("allowQuery on PPR manifest entries (matrix key registry)", () => {
       buildId: "test123",
       basePath: "",
       i18n: null,
+      trailingSlash: false,
       nextVersion: "16.2.0",
       projectDir: "/app",
     });

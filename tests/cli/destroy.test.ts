@@ -1,5 +1,5 @@
 // tests/cli/destroy.test.ts
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from "vitest";
 import {
   buildExternalCleanupCommand,
   buildReleaseScopedGcpResources,
@@ -168,8 +168,8 @@ describe("composition-plan cleanup", () => {
 
 describe("runDestroy — composition-plan trust boundary", () => {
   let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<(...data: unknown[]) => void>;
+  let warnSpy: MockInstance<(...data: unknown[]) => void>;
 
   const targetFingerprint = (plan: CompositionPlan) => plan.target.fingerprint;
 
@@ -477,8 +477,8 @@ describe("runDestroy — composition-plan trust boundary", () => {
 
 describe("runDestroy — confirmation gate (L12)", () => {
   let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<(...data: unknown[]) => void>;
+  let warnSpy: MockInstance<(...data: unknown[]) => void>;
 
   const INFRA = {
     projectId: "deploy-project",
@@ -801,7 +801,7 @@ describe("runDestroy — confirmation gate (L12)", () => {
 
 describe("runDestroy — kubectl context pinning", () => {
   let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<(...data: unknown[]) => void>;
 
   const INFRA = { projectId: "deploy-project", region: "us-central1" };
 
@@ -874,8 +874,8 @@ describe("runDestroy — kubectl context pinning", () => {
 
 describe("runDestroy — adapter state ConfigMap cleanup", () => {
   let tmpDir: string;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-  let logSpy: ReturnType<typeof vi.spyOn>;
+  let warnSpy: MockInstance<(...data: unknown[]) => void>;
+  let logSpy: MockInstance<(...data: unknown[]) => void>;
 
   const INFRA = { projectId: "deploy-project", region: "us-central1" };
 
@@ -1004,8 +1004,8 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
 
 describe("runDestroy — unpinnable kubectl context (C1)", () => {
   let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<(...data: unknown[]) => void>;
+  let warnSpy: MockInstance<(...data: unknown[]) => void>;
 
   // No region → context pinning is impossible.
   const INFRA_NO_REGION = { projectId: "deploy-project" };
@@ -1204,8 +1204,8 @@ describe("destroy: retained internal-dispatch Secrets", () => {
 
 describe("destroy: retained rollout resources", () => {
   let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<(...data: unknown[]) => void>;
+  let errorSpy: MockInstance<(...data: unknown[]) => void>;
 
   beforeEach(() => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-rollout-"));

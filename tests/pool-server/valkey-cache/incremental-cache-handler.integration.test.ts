@@ -25,7 +25,7 @@ try {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // A representative APP_PAGE (PPR shell) entry: html + rscData Buffer + tags header + segmentData Map.
-function appPageEntry(html: string, tag: string) {
+function appPageEntry(html: string, tag?: string) {
   return {
     kind: "APP_PAGE",
     html,
@@ -59,7 +59,7 @@ describe.skipIf(!dockerAvailable)("ValkeyIncrementalCacheHandler (integration)",
       "valkey/valkey:8-alpine",
     ]);
     const port = Number(
-      docker(["port", containerName, "6379/tcp"]).split("\n")[0].split(":").pop(),
+      docker(["port", containerName, "6379/tcp"]).split("\n")[0]!.split(":").pop(),
     );
     url = `redis://127.0.0.1:${port}`;
     for (let i = 0; i < 60; i++) {

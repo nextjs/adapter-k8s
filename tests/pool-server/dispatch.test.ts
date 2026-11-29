@@ -127,6 +127,7 @@ describe("createDispatcher", () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const handlerLoader = {
       load: vi.fn().mockResolvedValue(handler),
+      loadUpgrade: vi.fn().mockResolvedValue(undefined),
       has: vi.fn().mockReturnValue(true),
       get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
     };
@@ -899,6 +900,7 @@ describe("createDispatcher", () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const handlerLoader = {
       load: vi.fn().mockResolvedValue(handler),
+      loadUpgrade: vi.fn().mockResolvedValue(undefined),
       has: vi.fn().mockReturnValue(true),
       get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
     };
@@ -1063,7 +1065,7 @@ describe("createDispatcher", () => {
 
       const revalidated = mockRes();
       await dispatcher.dispatch(
-        mockReq(resolution.matchedPathname, { "if-none-match": first._headers.etag }),
+        mockReq(resolution.matchedPathname, { "if-none-match": first._headers.etag! }),
         revalidated,
         resolution,
       );
@@ -2115,7 +2117,9 @@ describe("createDispatcher", () => {
           poolName: "ssr",
           buildId: "test123",
           staticAssets: [],
-          localHandlerInvoker,
+          localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+            Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+          >,
           strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
           prerenderedPaths: new Set(["/blog/first"]),
           buildIdForData: "test123",
@@ -2296,7 +2300,9 @@ describe("createDispatcher", () => {
           poolName: "ssr",
           buildId: "test123",
           staticAssets: [],
-          localHandlerInvoker,
+          localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+            Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+          >,
           strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
           prerenderedPaths: new Set(["/blog/first"]),
           buildIdForData: "test123",
@@ -3383,7 +3389,7 @@ describe("createDispatcher", () => {
       });
 
       expect(localHandlerInvoker).toHaveBeenCalledOnce();
-      expect(localHandlerInvoker.mock.calls[0][0].matchedPathname).toBe("/page");
+      expect(localHandlerInvoker.mock.calls[0]![0].matchedPathname).toBe("/page");
     });
 
     it("strips the .rsc suffix before deriving route params for a concrete prerender variant", async () => {
@@ -3420,7 +3426,7 @@ describe("createDispatcher", () => {
       });
 
       expect(localHandlerInvoker).toHaveBeenCalledOnce();
-      expect(localHandlerInvoker.mock.calls[0][0].routeParamPathname).toBe("/prerendered");
+      expect(localHandlerInvoker.mock.calls[0]![0].routeParamPathname).toBe("/prerendered");
     });
 
     it("forwards middleware redirect response headers (NextResponse.redirect with headers)", async () => {
@@ -3604,6 +3610,7 @@ describe("createDispatcher", () => {
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
       const handlerLoader = {
         load: vi.fn().mockResolvedValue(handler),
+        loadUpgrade: vi.fn().mockResolvedValue(undefined),
         has: vi.fn().mockReturnValue(true),
         get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
       };
@@ -3710,7 +3717,6 @@ describe("PR 2b dispatch parity, stale ISR, basePath strictDynamicRoutes, edge h
           {
             pathname: "/post",
             filePath: seedFile,
-            contentType: "text/html; charset=utf-8",
             cacheControl: "public, max-age=0, must-revalidate",
             prerender: true,
           },
@@ -3795,8 +3801,8 @@ describe("PR 2b dispatch parity, stale ISR, basePath strictDynamicRoutes, edge h
       buildId: "b1",
       staticAssets: [],
       edgeRouteRunner: async (params) => {
-        seenUrl = params.request.url;
-        return { response: new Response("ok", { status: 200 }) };
+        seenUrl = String(params.request.url);
+        return { response: new Response("ok", { status: 200 }), waitUntil: Promise.resolve() };
       },
     });
 
@@ -3833,7 +3839,6 @@ describe("PR 2b dispatch parity, stale ISR, basePath strictDynamicRoutes, edge h
           {
             pathname: "/about",
             filePath: seedFile,
-            contentType: "text/html; charset=utf-8",
             cacheControl: "public, max-age=0, must-revalidate",
             prerender: true,
           },

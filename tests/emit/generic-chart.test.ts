@@ -65,7 +65,8 @@ function genericChart(
 describe("target platform wiring", () => {
   it("pins both adapter-built workload tiers to arm64", () => {
     const files = genericChart({}, "linux/arm64");
-    const values = JSON.parse(files["values.yaml"].slice(files["values.yaml"].indexOf("{")));
+    const valuesYaml = files["values.yaml"]!;
+    const values = JSON.parse(valuesYaml.slice(valuesYaml.indexOf("{")));
     expect(values.global.targetArchitecture).toBe("arm64");
     expect(files["templates/default-deployment.yaml"]).toContain('kubernetes.io/arch: "arm64"');
     expect(files["templates/routing-service-deployment.yaml"]).toContain(

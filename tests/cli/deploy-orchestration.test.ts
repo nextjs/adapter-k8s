@@ -1493,7 +1493,6 @@ describe("runDeploy — guards and teardown", () => {
     vi.mocked(execOrThrow).mockImplementation(async (cmd, args) => {
       if (cmd === "helm") events.push("helm");
       if (args.includes("get-credentials")) events.push("get-credentials");
-      return { exitCode: 0, stdout: "", stderr: "" };
     });
     vi.mocked(provisionMemorystore).mockImplementation(async () => {
       events.push("provision-cache");
@@ -2801,7 +2800,8 @@ describe("runDeploy — N29: an unpinnable kubectl context is confirmed, not sil
         runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true }),
       ).rejects.toThrow(/Refusing to deploy against an unpinned kubectl context/);
     } finally {
-      stdin.isTTY = previous;
+      if (previous === undefined) delete stdin.isTTY;
+      else stdin.isTTY = previous;
     }
     expect(events).not.toContain("helm");
     expect(events).not.toContain("get-credentials");
