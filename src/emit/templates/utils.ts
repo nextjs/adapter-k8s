@@ -490,6 +490,22 @@ export function assertSafeAnnotationName(name: unknown): asserts name is string 
   }
 }
 
+/** Validate a Kubernetes label value (empty or <=63 chars, alphanumeric ends, [-A-Za-z0-9_.]). */
+export function assertSafeLabelValue(
+  value: unknown,
+  field = "label value",
+): asserts value is string {
+  if (
+    typeof value !== "string" ||
+    value.length > 63 ||
+    (value.length > 0 && !/^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(value))
+  ) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(value)}: expected a Kubernetes label value.`,
+    );
+  }
+}
+
 /** Parse an IPv4/IPv6 CIDR and enforce canonical non-leading-zero prefix bounds. */
 export function assertSafeCidr(cidr: unknown, where = "CIDR"): asserts cidr is string {
   if (typeof cidr !== "string" || cidr.includes("%")) {

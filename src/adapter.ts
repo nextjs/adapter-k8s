@@ -1,303 +1,67 @@
-import { renderRetentionInventory } from "./emit/templates/retention.js";
 // src/adapter.ts
-import {
-  writeFile,
-  mkdir,
-  copyFile,
-  cp,
-  rm,
-  realpath,
-  readdir,
-  lstat,
-  chmod,
-} from "node:fs/promises";
-import {
-  constants,
-  existsSync,
-  lstatSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  appendFileSync,
-  writeFileSync,
-} from "node:fs";
+import { writeFile, mkdir, copyFile, cp, rm, realpath, readdir } from "node:fs/promises";
+import { constants, existsSync, statSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { createRequire } from "node:module";
-import { createHash, createHmac, randomBytes } from "node:crypto";
-import type {
-  NextAdapter,
-  K8sAdapterConfig,
-  BuildCompleteContext,
-  PoolDefinition,
-} from "./types.js";
+import { randomBytes } from "node:crypto";
+import type { NextAdapter, K8sAdapterConfig, BuildCompleteContext } from "./types.js";
 import { genericConfigOf, gkeConfigOf, providerGatewayHosts } from "./types.js";
 import { resolveProvider } from "./providers/index.js";
 import { compileTarget } from "./target/index.js";
 import { resolveConfiguredTarget } from "./target/legacy.js";
 import { fingerprintCompositionPlan } from "./composition-plan/index.js";
 import { assertSupportedNextVersion } from "./next-runtime/version.js";
-import {
-  infrastructurePath,
-  outputDirName,
-  stateFileName,
-} from "./cli/infrastructure-validation.js";
+import { stateFileName } from "./cli/infrastructure-validation.js";
 import { targetPlatform, type TargetPlatform } from "./target-platform.js";
-import {
-  assertStagedNativeArtifactsTargetPlatform,
-  pruneForeignSharpPackages,
-} from "./native-artifacts.js";
-import {
-  factorSharedPoolFiles,
-  SHARED_POOL_IMAGE_LAYOUT,
-  type PoolImageLayout,
-} from "./pool-image-layout.js";
-import { pruneNextRuntimePackage, pruneRuntimeSourceMaps } from "./runtime-image-prune.js";
-
-// Get current directory in a way that works in ESM and CJS bundle
-const _dirname =
-  typeof import.meta !== "undefined" && import.meta.url
-    ? path.dirname(fileURLToPath(import.meta.url))
-    : typeof __dirname !== "undefined"
-      ? __dirname
-      : process.cwd();
-
-// Resolve a dependency's directory. The preferred resolution root depends on who OWNS the
-// dep:
-//   - "adapter" (default): deps the adapter declares (e.g. @next/routing). Strict package
-//     managers (pnpm) do not expose the adapter's transitive deps from the app root, so
-//     app-first resolution turns a valid install into "cannot find module". App-root is
-//     kept as a fallback for hoisted layouts (npm) and for a symlinked adapter checkout.
-//   - "app": deps the APP declares (e.g. next). The app's copy is the version its build
-//     output requires at runtime; with a symlinked adapter checkout, adapter-first would
-//     silently stage the ADAPTER repo's copy — a version skew between build and image.
-//     Adapter-root is kept as a fallback for layouts where the app root cannot resolve it.
-function resolveDepDir(
-  dep: string,
-  projectDir: string,
-  owner: "adapter" | "app" = "adapter",
-): string | undefined {
-  const adapterRoot = path.join(_dirname, "index.js"); // adapter package (dist/)
-  const appRoot = path.join(projectDir, "package.json"); // app root
-  const fromFiles = owner === "app" ? [appRoot, adapterRoot] : [adapterRoot, appRoot];
-  for (const fromFile of fromFiles) {
-    try {
-      return path.dirname(createRequire(fromFile).resolve(`${dep}/package.json`));
-    } catch {
-      // try the next resolution root
-    }
-  }
-  return undefined;
-}
-
-import { validateConfig, applyDefaults } from "./config.js";
 import { classifyIntoPools } from "./classify.js";
 import { buildRoutingManifest } from "./manifest.js";
 import { generateHelmChart, SECRET_CHART_FILES } from "./emit/helm.js";
 import {
   assertProbePathsUnowned,
   assertSafeBuildId,
-  assertSafeImageRegistry,
-  assertSafeNamespace,
-  assertSafeProjectId,
-  assertSafeRegion,
   findBuildIdNameCollision,
   findEmittedNameCollision,
-  K8S_NAMESPACE,
 } from "./emit/templates/utils.js";
-import {
-  generateDockerfile,
-  generateLayeredPoolDockerfile,
-  generatePoolBaseDockerfile,
-  generatePoolDockerfile,
-  generateRoutingServiceDockerfile,
-} from "./emit/dockerfiles.js";
+import { renderRetentionInventory } from "./emit/templates/retention.js";
 import { generateBuildMetadata } from "./emit/metadata.js";
-import { generateDockerignore } from "./emit/dockerignore.js";
 import { buildStaticManifest } from "./emit/static-assets.js";
 import { collectPublicPathnames } from "./pool-server/public-files.js";
 import { generateCelExpression } from "./cel.js";
 import { generateExtensionChain, determineFailureMode } from "./extension-chain.js";
+import {
+  OUTPUT_DIR,
+  adapterBundlePath,
+  assertDockerTagSafeBuildId,
+  createAdapterConfigLoader,
+  deriveReleaseName,
+  effectiveBuildId,
+  normalizeDeploymentHost,
+  readJsonFile,
+  readValidatedBuildInfrastructure,
+  writeOutputFile,
+} from "./build/config-loader.js";
+import { deriveInternalSecret, ensureStateDirGitignored } from "./build/secrets.js";
+import {
+  SHARP_RUNTIME_PACKAGES,
+  resolveAndCopyExternals,
+  resolveSharpDepDir,
+  stageExternalsDependenciesWith,
+  stageNextRuntimeDependenciesWith,
+  stageSharpRuntimePackagesWith,
+} from "./build/dep-staging.js";
+import {
+  finalizeRuntimeContexts,
+  stagePoolContexts,
+  stageRoutingServiceContext,
+} from "./build/contexts.js";
 
-// Output directory matches §18.3 in the design doc
-// Variant-scoped: see outputDirName(). A chart is only valid for the target it was emitted for,
-// because the routing tier's registry is baked in at build time.
-const OUTPUT_DIR = (): string => `.k8s-adapter/${outputDirName()}`;
-
-// Where the adapter's esbuild bundles (pool-server.cjs, routing-service.cjs,
-// cache-handler.cjs) live — next to this module in the published package's dist/.
-// ADAPTER_K8S_BUNDLE_DIR overrides it for tests and for running the adapter straight from
-// a source checkout, where the bundles sit in dist/ rather than beside adapter.ts.
-function bundleDir(): string {
-  return process.env.ADAPTER_K8S_BUNDLE_DIR || _dirname;
-}
-
-// N50 (review #29). These three bundles used to be read through
-// `existsSync(src) ? readFileSync(src) : ""` followed by `if (content) write`. A missing
-// bundle (a partial `npm run build`, a renamed esbuild output, a botched package) therefore
-// staged a build context whose Dockerfile still `CMD`s the missing file: the image built and
-// pushed cleanly and then CrashLoopBackOff'd, with ZERO build-time signal. For the cache
-// handler it was worse — `next.config.cacheHandler` was silently dropped, so ISR/PPR-shell
-// revalidation stopped being cross-replica while build-metadata still claimed the cache was
-// enabled. Lines further down (@next/routing) show this class was already decided: throw.
-function adapterBundlePath(name: string): string {
-  const src = path.join(bundleDir(), name);
-  if (!existsSync(src)) {
-    throw new Error(
-      `[adapter-k8s] Missing adapter runtime bundle: ${src}. The emitted image's ` +
-        `Dockerfile runs it, so a build without it would push an image that ` +
-        `CrashLoopBackOffs with "Cannot find module". Run \`npm run build\` in the adapter ` +
-        `package (or reinstall @next-community/adapter-k8s) and rebuild.`,
-    );
-  }
-  return src;
-}
-
-function readAdapterBundle(name: string): string {
-  return readFileSync(adapterBundlePath(name), "utf-8");
-}
-
-// A Docker tag must match `[\w][\w.-]*` — BUILD_ID_RE (assertSafeBuildId) permits
-// `[A-Za-z0-9._-]`, i.e. it accepts ids starting with `.` or `-`, which `docker build -t`
-// rejects with "invalid reference format" AFTER a full build. N50 (review #22): with the
-// dead build-id generator, ~1 nanoid in 64 started with `-`. Assert the tag charset at the
-// same place the build id is validated, so the failure is a build-time message rather than a
-// docker error at push time.
-// Next pins the BUILD ID to this literal whenever `config.deploymentId` is set (getBuildId,
-// next/src/build/index.ts) — "skew protection is enabled and the deployment id will be used
-// instead". Every one of the adapter's identities (blue/green resource names, image tags,
-// CDN cutover cache-tag, `k8s:<buildId>:` Valkey namespace) derives from the build id, so
-// consecutive builds would collide wholesale. Substitute the deploymentId itself: skew
-// protection's own contract is that it is unique per deploy.
-const NEXT_PINNED_BUILD_ID = "build-TfctsWXpff2fKS";
-export function effectiveBuildId(buildId: string, deploymentId: string | undefined): string {
-  if (buildId !== NEXT_PINNED_BUILD_ID) return buildId;
-  if (!deploymentId) {
-    throw new Error(
-      `[adapter-k8s] Next pinned the build id to its deploymentId constant but no ` +
-        `deploymentId is visible to the adapter. Set next.config \`deploymentId\` (or ` +
-        `NEXT_DEPLOYMENT_ID) to a value that is unique per deploy.`,
-    );
-  }
-  // Verbatim when already safe for every sink (docker tag ∩ BUILD_ID_RE, bounded length).
-  if (/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(deploymentId) && deploymentId.length <= 63) {
-    return deploymentId;
-  }
-  // Otherwise sanitize deterministically and disambiguate with a content hash — two
-  // deploymentIds that sanitize identically must still produce distinct build ids.
-  const sanitized = deploymentId.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "");
-  const hash = createHash("sha256").update(deploymentId).digest("hex").slice(0, 8);
-  return `dpl-${sanitized.slice(0, 40)}-${hash}`.replace(/-+/g, "-");
-}
-
-function assertDockerTagSafeBuildId(buildId: string): void {
-  if (!/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(buildId)) {
-    throw new Error(
-      `[adapter-k8s] buildId "${buildId}" cannot be used as a Docker image tag: a tag must ` +
-        `match [A-Za-z0-9_][A-Za-z0-9._-]* (it may not start with "." or "-"). The build id ` +
-        `is the image tag for every pool image and the routing service. Set generateBuildId ` +
-        `in next.config to something that starts with a letter, digit or underscore.`,
-    );
-  }
-}
-
-// N50 (review, Medium): three call sites used a bare `JSON.parse(readFileSync(...))` on
-// operator-editable JSON (.k8s-adapter/infrastructure.json, state.json). A hand-edited
-// trailing comma surfaced as `SyntaxError: Unexpected token } in JSON at position 214` with
-// no filename — and a comment in ensureConfig claimed "onBuildComplete reads the same file
-// and surfaces the parse error with context", which it did not do. It does now.
-function readJsonFile(filePath: string, label: string): Record<string, unknown> {
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, "utf-8");
-  } catch (err) {
-    throw new Error(
-      `[adapter-k8s] Could not read ${label} (${filePath}): ${(err as Error).message}`,
-    );
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("expected a JSON object");
-    }
-    return parsed as Record<string, unknown>;
-  } catch (err) {
-    throw new Error(
-      `[adapter-k8s] ${label} is not valid JSON (${filePath}): ${(err as Error).message}. ` +
-        `Fix the file, or delete it to regenerate (\`npx adapter-k8s init\` for ` +
-        `infrastructure.json).`,
-    );
-  }
-}
-
-async function writeOutputFile(
-  projectDir: string,
-  relativePath: string,
-  content: string,
-  baseDir: string = OUTPUT_DIR(),
-  mode?: number,
-): Promise<void> {
-  const fullPath = path.join(projectDir, baseDir, relativePath);
-  await mkdir(path.dirname(fullPath), { recursive: true });
-  await writeFile(fullPath, content, mode === undefined ? "utf-8" : { encoding: "utf-8", mode });
-  // writeFile's mode applies at creation only; tighten explicitly when overwriting an existing file.
-  if (mode !== undefined) {
-    await chmod(fullPath, mode);
-  }
-}
-
-// Resolve and copy .next/node_modules/ — Turbopack creates symlinks to
-// real node_modules packages. Docker COPY doesn't follow symlinks outside
-// the build context, so we resolve each symlink and copy the real content.
-export async function resolveAndCopyExternals(src: string, dest: string): Promise<void> {
-  if (!existsSync(src)) return;
-  // Always rebuild — previous builds may have left stale symlinks
-  if (existsSync(dest)) await rm(dest, { recursive: true, force: true });
-  await mkdir(dest, { recursive: true });
-
-  const entries = await readdir(src);
-
-  for (const entry of entries) {
-    const srcEntry = path.join(src, entry);
-    const destEntry = path.join(dest, entry);
-    const stat = await lstat(srcEntry);
-
-    if (stat.isSymbolicLink()) {
-      // Resolve the symlink to its real target and copy the content.
-      // N50 (review, Medium): this was a bare `await realpath(...)`, which REJECTS for a
-      // dangling link — so a stale `.next/node_modules` entry (a package removed from
-      // node_modules after the last build, or a pruned pnpm store) aborted `next build`
-      // with an unattributed `ENOENT: no such file or directory, realpath '...'`, and the
-      // `existsSync(realTarget)` guard below it was dead code (unreachable). Catch, then
-      // fail with the entry name and the fix.
-      const realTarget = await realpath(srcEntry).catch(() => null);
-      if (realTarget === null || !existsSync(realTarget)) {
-        throw new Error(
-          `[adapter-k8s] Dangling symlink in the Turbopack externals directory: ` +
-            `${srcEntry} does not resolve to an existing target. This usually means ` +
-            `node_modules changed after the last build (a removed/upgraded package, a ` +
-            `pruned pnpm store, or a switched branch) and ${path.dirname(src)} is stale. ` +
-            `Delete the dist directory and re-run \`next build\`.`,
-        );
-      }
-      const targetStat = statSync(realTarget);
-      if (targetStat.isDirectory()) {
-        await cp(realTarget, destEntry, {
-          recursive: true,
-          dereference: true,
-          mode: constants.COPYFILE_FICLONE,
-        });
-      } else {
-        await copyFile(realTarget, destEntry, constants.COPYFILE_FICLONE);
-      }
-    } else if (stat.isDirectory()) {
-      // Recurse into scoped package directories (e.g., @opentelemetry/)
-      await resolveAndCopyExternals(srcEntry, destEntry);
-    } else {
-      await copyFile(srcEntry, destEntry, constants.COPYFILE_FICLONE);
-    }
-  }
-}
+export {
+  SHARP_RUNTIME_PACKAGES,
+  deriveInternalSecret,
+  effectiveBuildId,
+  ensureStateDirGitignored,
+  resolveAndCopyExternals,
+  resolveSharpDepDir,
+};
 
 // Traced-asset keys are relative to ctx.repoRoot (the tracing root), which differs from
 // ctx.projectDir in a monorepo/workspace. Entrypoints are staged relative to projectDir,
@@ -519,146 +283,6 @@ export async function stageFile(
   }
 }
 
-// Sharp's native runtime packages for the emitted pool container platform. The base image is
-// Linux/glibc, while its architecture is selected per build. pool-server.cjs externalizes
-// sharp, so the staged JS package loads the matching @img binding and libvips packages at
-// runtime. Build XchOtaGFu6GdFrcdujVc0 shipped without the amd64 pair
-// — every containerized /_next/image failed the sharp load (503 "sharp is
-// unavailable") while local runs resolved the binding by walking up to the repo's own
-// node_modules, which masked the gap.
-const SHARP_RUNTIME_PACKAGES_BY_PLATFORM: Record<TargetPlatform, readonly [string, string]> = {
-  "linux/amd64": ["@img/sharp-linux-x64", "@img/sharp-libvips-linux-x64"],
-  "linux/arm64": ["@img/sharp-linux-arm64", "@img/sharp-libvips-linux-arm64"],
-};
-
-/** Backward-compatible default pair for callers/tests targeting the default amd64 platform. */
-export const SHARP_RUNTIME_PACKAGES = SHARP_RUNTIME_PACKAGES_BY_PLATFORM["linux/amd64"];
-
-function sharpRuntimePackagesForPlatform(platform: TargetPlatform): readonly [string, string] {
-  return SHARP_RUNTIME_PACKAGES_BY_PLATFORM[platform];
-}
-
-// Resolver for sharp and its platform packages. Three resolution shapes must all work
-// (they have all shipped): legacy sharp@0.34 has NO exports map (`package.json` resolves),
-// the @img/* packages export "./package" but NOT "./package.json", and sharp@0.35 gained
-// an exports map with NEITHER subpath — for that one, resolve the package ENTRY and walk
-// up to its package.json. APP-FIRST (canary.97 image-cluster post-mortem): the pool
-// bundle no longer inlines sharp's JS, so the version that matters is the one the APP's
-// next install brought — resolving adapter-first staged a different generation's
-// binaries than the app's sharp JS expects and 503'd every /_next/image.
-function resolvePackageDirFromFiles(dep: string, fromFiles: string[]): string | undefined {
-  for (const fromFile of fromFiles) {
-    const req = createRequire(fromFile);
-    for (const subpath of [`${dep}/package`, `${dep}/package.json`]) {
-      try {
-        return path.dirname(req.resolve(subpath));
-      } catch {
-        // exports map blocks this subpath — try the next shape
-      }
-    }
-    try {
-      // Exports map without any package.json subpath (sharp@0.35): resolve the entry and
-      // walk up to the directory whose package.json names this dep.
-      let dir = path.dirname(req.resolve(dep));
-      for (let i = 0; i < 6; i++) {
-        const pkgJson = path.join(dir, "package.json");
-        if (existsSync(pkgJson)) {
-          try {
-            if ((JSON.parse(readFileSync(pkgJson, "utf-8")) as { name?: string }).name === dep) {
-              return dir;
-            }
-          } catch {
-            // unreadable package.json — keep walking
-          }
-        }
-        const parent = path.dirname(dir);
-        if (parent === dir) break;
-        dir = parent;
-      }
-    } catch {
-      // not resolvable from this root at all
-    }
-  }
-  return undefined;
-}
-
-export function resolveSharpDepDir(dep: string, projectDir: string): string | undefined {
-  const fromFiles = [
-    path.join(projectDir, "package.json"), // app root (authoritative version)
-    path.join(_dirname, "index.js"), // adapter package (dist/) fallback
-  ];
-  const resolved = resolvePackageDirFromFiles(dep, fromFiles);
-  if (resolved) return resolved;
-  if (dep !== "sharp") {
-    // Check the sibling of EVERY resolvable sharp copy — one root's copy may simply not
-    // have this platform package installed while another root's does.
-    for (const fromFile of fromFiles) {
-      try {
-        const sharpDir = resolvePackageDirFromFiles("sharp", [fromFile]);
-        if (!sharpDir) continue;
-        const sibling = path.join(sharpDir, "..", ...dep.split("/"));
-        if (existsSync(path.join(sibling, "package.json"))) return sibling;
-      } catch {
-        // try the next resolution root
-      }
-    }
-  }
-  return undefined;
-}
-
-/**
- * Stage a JS package and its transitive PRODUCTION dependency tree into the pool context
- * (BFS over `dependencies`; `optionalDependencies` — the platform-specific @img binaries —
- * are staged separately and platform-filtered). Written for sharp (canary.97 image-cluster
- * post-mortem): the pool bundle marks sharp external, so the container must carry the
- * APP's own sharp JS and everything it requires at runtime.
- */
-async function stagePackageTree(
-  projectDir: string,
-  rootName: string,
-  rootDir: string,
-  poolName: string,
-  isShared: boolean,
-  stageDirOverride?: string,
-): Promise<void> {
-  const queue: Array<[string, string]> = [[rootName, rootDir]];
-  const seen = new Set<string>([rootName]);
-  while (queue.length > 0) {
-    const [name, dir] = queue.shift()!;
-    await stageFile(projectDir, dir, `node_modules/${name}`, poolName, isShared, stageDirOverride);
-    let deps: string[] = [];
-    try {
-      const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf-8")) as {
-        dependencies?: Record<string, string>;
-      };
-      deps = Object.keys(pkg.dependencies ?? {});
-    } catch {
-      continue;
-    }
-    for (const dep of deps) {
-      if (seen.has(dep)) continue;
-      seen.add(dep);
-      // Resolve the dep relative to its dependent first (nested installs), then the app.
-      let depDir = resolvePackageDirFromFiles(dep, [path.join(dir, "package.json")]);
-      depDir ??= resolveSharpDepDir(dep, projectDir);
-      if (depDir) queue.push([dep, depDir]);
-      else {
-        console.warn(
-          `[adapter-k8s] could not resolve "${dep}" (dependency of "${name}") while staging ` +
-            `the sharp runtime tree — /_next/image may fail to load sharp in the container.`,
-        );
-      }
-    }
-  }
-}
-
-// Turbopack's externals (`.next/node_modules/<name>-<hash>`) are COPIES of resolved
-// packages, but at runtime they still require their OWN dependencies by bare specifier,
-// resolved from /app/node_modules — which staging never shipped. An instrumentation hook's
-// require-in-the-middle could not find `debug`, register() rejected, and the pool sat
-// NOT READY forever (full-run v4, cache-components-allow-otel-spans; same class as
-// @swc/helpers and scheduler, one layer deeper). Read each external's declared
-// dependencies and stage their trees app-first.
 export async function stageExternalsDependencies(
   projectDir: string,
   externalsDir: string,
@@ -666,78 +290,16 @@ export async function stageExternalsDependencies(
   isShared: boolean = false,
   stageDirOverride?: string,
 ): Promise<{ staged: string[]; unresolved: string[] }> {
-  const staged: string[] = [];
-  const unresolved: string[] = [];
-  if (!existsSync(externalsDir)) return { staged, unresolved };
-
-  const fromApp = (dep: string): string | undefined => {
-    return resolvePackageDirFromFiles(dep, [path.join(projectDir, "package.json")]);
-  };
-
-  const packageDirs: string[] = [];
-  for (const entry of await readdir(externalsDir)) {
-    const abs = path.join(externalsDir, entry);
-    if (!statSync(abs).isDirectory()) continue;
-    if (entry.startsWith("@")) {
-      for (const sub of await readdir(abs)) {
-        const subAbs = path.join(abs, sub);
-        if (statSync(subAbs).isDirectory()) packageDirs.push(subAbs);
-      }
-    } else {
-      packageDirs.push(abs);
-    }
-  }
-
-  const seen = new Set<string>();
-  for (const dir of packageDirs) {
-    let deps: string[];
-    try {
-      const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf-8")) as {
-        dependencies?: Record<string, string>;
-      };
-      deps = Object.keys(pkg.dependencies ?? {});
-    } catch {
-      continue;
-    }
-    for (const dep of deps) {
-      if (seen.has(dep)) continue;
-      seen.add(dep);
-      const depDir = fromApp(dep);
-      if (!depDir || !existsSync(depDir)) {
-        console.warn(
-          `[adapter-k8s] Could not resolve "${dep}" (a dependency of the Turbopack external ` +
-            `at ${path.basename(dir)}) from ${projectDir}. The "${poolName}" container may ` +
-            `fail at runtime with a module-not-found error.`,
-        );
-        unresolved.push(dep);
-        continue;
-      }
-      await stagePackageTree(projectDir, dep, depDir, poolName, isShared, stageDirOverride);
-      staged.push(dep);
-    }
-  }
-  return { staged, unresolved };
+  return stageExternalsDependenciesWith(
+    stageFile,
+    projectDir,
+    externalsDir,
+    poolName,
+    isShared,
+    stageDirOverride,
+  );
 }
 
-// Stage `next`'s OWN declared runtime dependencies beside `next` in the traced context.
-//
-// Next resolves several packages at RUNTIME rather than bundling them, through mechanisms no
-// tracer can follow: the pool's `appReq("next/dist/server/web/sandbox")`, and turbopack's
-// externalRequire inside next-server's compiled runtimes. Two CrashLoops on GKE from the same
-// gap, found by the cluster topology with upstream's middleware-responses fixture:
-//
-//   Cannot find module '@swc/helpers/_/_interop_require_default'
-//     <- next/dist/shared/lib/constants.js <- next/dist/server/web/sandbox/context.js
-//   Cannot find module 'styled-jsx'
-//     <- next/dist/compiled/next-server/pages-turbo.runtime.prod.js  (route /_error)
-//
-// The traced image shipped 8 top-level packages. Naming victims one CrashLoop at a time does
-// not converge, so mirror the declaration instead: whatever the app's installed `next` lists
-// as a dependency is what Next expects to resolve at runtime. Reading it from the installed
-// package (not a hardcoded list) is what stops this rotting as Next's deps move between
-// releases. Cost is a few MB against a several-hundred-MB image.
-//
-// Resolves app-first: these must match the app's own next install, not the adapter's.
 export async function stageNextRuntimeDependencies(
   projectDir: string,
   poolName: string,
@@ -745,65 +307,16 @@ export async function stageNextRuntimeDependencies(
   resolveDep?: (dep: string, projectDir: string) => string | undefined,
   options?: { stageDir?: string },
 ): Promise<{ staged: string[]; unresolved: string[] }> {
-  // App-ONLY, deliberately: resolveDepDir's adapter fallback would stage the ADAPTER's next
-  // (and its deps) into an app that has none — a version pairing guaranteed not to match the
-  // build output. An app without a resolvable next is not buildable anyway.
-  const fromDir = (dep: string, dir: string): string | undefined => {
-    return resolvePackageDirFromFiles(dep, [path.join(dir, "package.json")]);
-  };
-  const nextDir = (resolveDep ?? fromDir)("next", projectDir);
-  const staged: string[] = [];
-  const unresolved: string[] = [];
-  if (!nextDir || !existsSync(nextDir)) return { staged, unresolved };
-
-  let deps: string[];
-  try {
-    const pkg = JSON.parse(readFileSync(path.join(nextDir, "package.json"), "utf-8")) as {
-      dependencies?: Record<string, string>;
-    };
-    deps = Object.keys(pkg.dependencies ?? {});
-  } catch {
-    // Unreadable next/package.json — the build would already be failing elsewhere.
-    return { staged, unresolved };
-  }
-
-  // Resolve each dep from next's OWN location first (pnpm nests them there), then the app
-  // root (npm/yarn hoist them). That is the same order next itself would resolve them in.
-  const resolveRuntimeDep =
-    resolveDep ?? ((dep: string, dir: string) => fromDir(dep, nextDir) ?? fromDir(dep, dir));
-
-  // react and react-dom ride along with next's own list: they are next's PEER deps, resolved
-  // from the APP at runtime by pages-router externals — and staging react-dom without its
-  // dependency tree shipped an image whose /_error could not load react-dom/client ("Cannot
-  // find module 'scheduler'", pool never Ready; Phase-2 pilot, app-tree). stagePackageTree
-  // below walks each package's dependencies, which is what pulls scheduler in.
-  for (const dep of [...deps, "react", "react-dom"]) {
-    const dir = resolveRuntimeDep(dep, projectDir);
-    if (!dir || !existsSync(dir)) {
-      // Warn rather than throw. A pnpm/monorepo layout can hide one, and refusing to build
-      // over a package the app may never load would be worse than the CrashLoop it prevents.
-      // When it does matter, the pool now fails at startup naming the real missing module.
-      console.warn(
-        `[adapter-k8s] Could not resolve "${dep}" (a declared dependency of next) from ` +
-          `${projectDir}. Next resolves some of these at runtime, so the "${poolName}" pool ` +
-          `container may fail to start with a module-not-found error.`,
-      );
-      unresolved.push(dep);
-      continue;
-    }
-    await stagePackageTree(projectDir, dep, dir, poolName, isShared, options?.stageDir);
-    staged.push(dep);
-  }
-  return { staged, unresolved };
+  return stageNextRuntimeDependenciesWith(
+    stageFile,
+    projectDir,
+    poolName,
+    isShared,
+    resolveDep,
+    options,
+  );
 }
 
-// Stage sharp's target-platform native packages into the pool's traced-assets context.
-// npm installs platform-specific optional packages for the BUILD host only, so a
-// build host often won't have the requested pair at all — in that case fall back to
-// reporting the app's resolved sharp version so the caller can emit an npm-install
-// step into the pool Dockerfile (running inside the image resolves the correct
-// platform packages natively). `staged: false` with no version means sharp is not
-// resolvable at all; image optimization will be unavailable in the container.
 export async function stageSharpRuntimePackages(
   projectDir: string,
   poolName: string,
@@ -811,277 +324,20 @@ export async function stageSharpRuntimePackages(
   isShared: boolean = false,
   platform: TargetPlatform = targetPlatform(),
 ): Promise<{ staged: boolean; sharpVersion?: string }> {
-  const runtimePackages = sharpRuntimePackagesForPlatform(platform);
-  const resolved = runtimePackages.map((pkg) => ({ pkg, dir: resolveDep(pkg, projectDir) }));
-  const sharpJsDir = resolveDep("sharp", projectDir);
-  if (
-    resolved.every(({ dir }) => dir !== undefined && existsSync(dir)) &&
-    sharpJsDir !== undefined &&
-    existsSync(sharpJsDir)
-  ) {
-    for (const { pkg, dir } of resolved) {
-      await stageFile(projectDir, dir!, `node_modules/${pkg}`, poolName, isShared);
-    }
-    // The version-skew killer (canary.97): stage the APP's sharp JS + its runtime dep tree
-    // next to the binaries it was installed with. pool-server.cjs marks sharp external.
-    await stagePackageTree(projectDir, "sharp", sharpJsDir, poolName, isShared);
-    return { staged: true };
-  }
-  const sharpPkgJson = sharpJsDir ? path.join(sharpJsDir, "package.json") : undefined;
-  if (sharpPkgJson && existsSync(sharpPkgJson)) {
-    try {
-      const version = (JSON.parse(readFileSync(sharpPkgJson, "utf-8")) as { version?: unknown })
-        .version;
-      if (typeof version === "string" && version.length > 0) {
-        return { staged: false, sharpVersion: version };
-      }
-    } catch {
-      // Unreadable/corrupt sharp package.json — fall through to the warning below.
-    }
-  }
-  console.warn(
-    `[adapter-k8s] Could not resolve sharp's ${platform} runtime packages ` +
-      `(${runtimePackages.join(", ")}) or a local sharp install — ` +
-      `/_next/image optimization will be UNAVAILABLE (503) in the "${poolName}" pool container.`,
+  return stageSharpRuntimePackagesWith(
+    stageFile,
+    projectDir,
+    poolName,
+    resolveDep,
+    isShared,
+    platform,
   );
-  return { staged: false };
-}
-
-// releaseName comes from infrastructure.json (written by init, so it matches the gcloud
-// resource names — IP, gateway, etc.) with a project-dir-basename fallback. The fallback
-// is capped at 40 chars to mirror assertSafeReleaseName's limit — an over-long directory
-// basename otherwise flows into template rendering and fails there with a far less
-// actionable error. An all-symbols basename sanitizes to "" — fall back to "nextjs"
-// (the `??` on infra.releaseName used to be dead: .replace() never yields null/undefined).
-function deriveReleaseName(projectDir: string): string {
-  const infraPath = infrastructurePath(projectDir);
-  const infra = existsSync(infraPath)
-    ? (readJsonFile(infraPath, "infrastructure.json") as { releaseName?: string })
-    : {};
-  if (infra.releaseName) return infra.releaseName;
-  const rawBase = path.basename(projectDir);
-  let derived =
-    rawBase
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "-")
-      // Cap BEFORE stripping edge hyphens — the slice can land on one.
-      .slice(0, 40)
-      .replace(/^-+|-+$/g, "") || "nextjs";
-  // Kubernetes Services (DNS-1035) and GCP global resources require a leading letter.
-  if (!/^[a-z]/.test(derived)) {
-    const prefixed = `app-${derived}`.slice(0, 40).replace(/-+$/, "");
-    console.warn(
-      `[adapter-k8s] Derived releaseName "${derived}" from directory "${rawBase}" starts with a digit; ` +
-        `prefixing to "${prefixed}" so Kubernetes Services and GCP resources stay valid. ` +
-        `Set an explicit releaseName via \`adapter-k8s init\` or infrastructure.json to override.`,
-    );
-    derived = prefixed;
-  }
-  return derived;
-}
-
-// Internal dispatch secret (routing service ↔ pools). N50 (review #20): emit.helm.ts used
-// to mint `randomBytes(32)` on every render because nothing passed a value, so re-emitting
-// the chart for an unchanged build rotated the secret. That is not cosmetic: the new Secret
-// applies immediately while the CURRENTLY-SERVING pods keep the old value, so for the whole
-// rollout window they reject the routing service's dispatch headers and fall back to local
-// resolution — middleware runs TWICE per request (rate limits, analytics). It also made
-// invariant 5 unauditable (you cannot diff a regenerated chart against what was applied).
-//
-// Derivation: HMAC-SHA256(operatorKey, "<releaseName>\0<buildId>"). Same build ⇒ same
-// secret, forever; different builds ⇒ unrelated secrets; and the value is never guessable
-// from public inputs, because the key is operator-held:
-//   1. ADAPTER_K8S_INTERNAL_SECRET_KEY (CI: keep it in the CI secret store), else
-//   2. .k8s-adapter/internal-secret.key — created here on first build with 32 random bytes,
-//      mode 0600, in the state dir the build itself keeps gitignored
-//      (ensureStateDirGitignored — "already-gitignored" used to be an assumption, and it was
-//      false on the build-before-init GitOps flow).
-// A build cannot read the cluster (the other option the review floated), so the key file is
-// what makes the derivation stable across re-emits on the same machine/checkout.
-// M4b, enforced at BUILD time (init's step 6 is the other writer): `.k8s-adapter/` holds
-// generated secrets — the internal-secret HMAC key (deriveInternalSecret) and the rendered
-// `internal-secret.yaml` carrying the dispatch secret inline — and the documented GitOps
-// flow (docs/gitops.md) builds the application PR BEFORE `init` ever ran. Without this,
-// that first build's `git add -A` commits the operator key and every per-build secret
-// derivable from it (HMAC(key, "release\0buildId") is deterministic and documented in the
-// emitted bundle README). Idempotent and append-only; silent when the rule is present.
-export function ensureStateDirGitignored(projectDir: string): void {
-  const gitignorePath = path.join(projectDir, ".gitignore");
-  const ignoreLine = ".k8s-adapter/";
-  try {
-    const existing = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf-8") : null;
-    const alreadyIgnored =
-      existing !== null && existing.split("\n").some((l) => l.trim() === ignoreLine);
-    if (alreadyIgnored) return;
-    if (existing === null) {
-      writeFileSync(gitignorePath, `${ignoreLine}\n`);
-    } else {
-      const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-      appendFileSync(gitignorePath, `${prefix}${ignoreLine}\n`);
-    }
-    console.warn(
-      `[adapter-k8s] Added "${ignoreLine}" to .gitignore — the directory holds generated ` +
-        `secrets and deploy state and must never be committed.`,
-    );
-  } catch (err) {
-    // Fail before deriveInternalSecret or chart emission writes anything under the state
-    // directory. A warning is not enough here: a writable state directory beside an
-    // unwritable .gitignore is exactly the partial-permission state that lets `git add -A`
-    // commit both the operator key and the rendered Secret manifest.
-    throw new Error(
-      `[adapter-k8s] Could not add "${ignoreLine}" to .gitignore ` +
-        `(${err instanceof Error ? err.message : String(err)}). Refusing to generate secret ` +
-        `material until the directory is ignored.`,
-    );
-  }
-}
-
-// Exported for unit tests (key-file mode discipline and derivation stability are pinned there).
-export async function deriveInternalSecret(
-  projectDir: string,
-  releaseName: string,
-  buildId: string,
-): Promise<string> {
-  const envKey = process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
-  let key: string | undefined = envKey && envKey.length > 0 ? envKey : undefined;
-  if (key === undefined) {
-    const keyPath = path.join(projectDir, ".k8s-adapter", "internal-secret.key");
-    if (existsSync(keyPath)) {
-      key = readFileSync(keyPath, "utf-8").trim();
-    }
-    if (key === undefined || key.length === 0) {
-      key = randomBytes(32).toString("hex");
-      await mkdir(path.dirname(keyPath), { recursive: true });
-      await writeFile(keyPath, key, { encoding: "utf-8", mode: 0o600 });
-    }
-    // writeFile's mode applies at CREATION only — a pre-existing key file (restored from a
-    // loose backup, extracted from a tarball that dropped modes, hand-created empty) keeps
-    // its mode, and the key then sits readable by every local user for the lifetime of
-    // every deploy. Tighten unconditionally; deploy.ts's valkey-secret write pairs
-    // writeFileSync+chmodSync for the same reason.
-    await chmod(keyPath, 0o600);
-  }
-  return createHmac("sha256", key).update(`${releaseName}\0${buildId}`).digest("hex");
 }
 
 export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
-  const userConfigProvided = userConfig !== undefined;
-  let config: K8sAdapterConfig | undefined = userConfig;
-  let configNormalized = false;
-
-  async function ensureConfig(projectDir: string): Promise<K8sAdapterConfig> {
-    if (!userConfigProvided && config === undefined) {
-      // ADAPTER_K8S_CONFIG selects a VARIANT, so one project can carry several targets side by
-      // side — `adapter.config.scaleway.mjs` next to `adapter.config.mjs` — instead of swapping
-      // one file back and forth. Swapping is how a GKE deploy ends up pushing to the wrong
-      // registry: the file that decides the target is mutable global state, and forgetting to
-      // restore it is silent until something deploys somewhere unintended.
-      //
-      // The value is a bare variant NAME (`scaleway`), not a path: it is interpolated into a
-      // filename, so a path would let it escape the project directory.
-      const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
-      if (variant !== undefined && !/^[a-z0-9][-a-z0-9_]*$/i.test(variant)) {
-        throw new Error(
-          `[adapter-k8s] ADAPTER_K8S_CONFIG=${JSON.stringify(variant)} is not a valid variant ` +
-            `name. Use a bare name like "scaleway" (loads adapter.config.scaleway.mjs), not a path.`,
-        );
-      }
-      const suffixes = variant ? [`.${variant}`, ""] : [""];
-      // Try to load from project root, preferring the requested variant.
-      const configPaths = suffixes.flatMap((s) => [
-        path.join(projectDir, `adapter.config${s}.mjs`),
-        path.join(projectDir, `adapter.config${s}.ts`),
-        path.join(projectDir, `adapter.config${s}.js`),
-      ]);
-
-      let loadedFromFile = false;
-      for (const p of configPaths) {
-        if (existsSync(p)) {
-          let mod: { default?: unknown };
-          try {
-            mod = (await import(pathToFileURL(p).href)) as { default?: unknown };
-          } catch (err) {
-            throw new Error(
-              `[adapter-k8s] Failed to load adapter config from ${p}: ` +
-                `${err instanceof Error ? err.message : String(err)}`,
-              { cause: err },
-            );
-          }
-          const exported = mod.default;
-          if (!exported || typeof exported !== "object" || Array.isArray(exported)) {
-            throw new Error(
-              `[adapter-k8s] ${p} loaded but has no usable default export ` +
-                `(expected a config object or a createK8sAdapter() instance).`,
-            );
-          }
-          // Check `Object.hasOwn(exported, "config")` explicitly so wrapped falsy values
-          // like `{ config: false }`, `{ config: 0 }`, or `{ config: "" }` fail closed
-          // instead of falling through to defaults.
-          const candidate: unknown = Object.hasOwn(exported, "config")
-            ? (exported as { config?: unknown }).config
-            : exported;
-          if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-            throw new Error(
-              `[adapter-k8s] ${p} default export has an invalid config value ` +
-                `(expected a plain config object).`,
-            );
-          }
-          config = candidate as K8sAdapterConfig;
-          loadedFromFile = true;
-          break;
-        }
-      }
-
-      if (!loadedFromFile) {
-        console.log("[adapter-k8s] No adapter config found, using defaults");
-        config = {
-          pools: {
-            default: { routes: ["appPages", "appRoutes", "pagesApi", "pages"] },
-          },
-          provider: {
-            gke: {
-              gateway: {
-                type: "gateway-api",
-                className: "gke-l7-global-external-managed",
-                hosts: [{ hostname: "localhost", tls: { enabled: false } }],
-              },
-            },
-          },
-        };
-      }
-    }
-
-    if (!configNormalized) {
-      // Pass the release name (when derivable) so validateConfig can enforce the
-      // COMBINED release+pool length budget — the per-field 40-char caps alone
-      // permit composed resource names whose build id truncates away entirely.
-      let releaseNameForBudget: string | undefined;
-      try {
-        releaseNameForBudget = deriveReleaseName(projectDir);
-      } catch {
-        // Corrupt infrastructure.json — skip the combined check here. onBuildComplete reads
-        // the same file through readJsonFile, which names the file and the fix (N50: the
-        // comment used to claim that and both readers were bare `JSON.parse`).
-      }
-      validateConfig(config, releaseNameForBudget);
-      config = applyDefaults(config as K8sAdapterConfig);
-      configNormalized = true;
-    }
-    return config as K8sAdapterConfig;
-  }
-
-  // A user may paste a URL ("https://App.Example.com/path") where a hostname is expected;
-  // Next's allowedOrigins matches host[:port] values (globs allowed — gateway wildcards like
-  // `*.example.com` pass through). Scheme and path are stripped, the host lowercased.
-  function normalizeDeploymentHost(value: string | undefined): string | undefined {
-    if (!value) return undefined;
-    const host = value
-      .trim()
-      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-      .split("/", 1)[0]
-      ?.toLowerCase();
-    return host || undefined;
-  }
+  const configLoader = createAdapterConfigLoader(userConfig);
+  const ensureConfig = (projectDir: string): Promise<K8sAdapterConfig> =>
+    configLoader.ensureConfig(projectDir);
 
   const adapter: NextAdapter = {
     name: "k8s",
@@ -1640,18 +896,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // releaseName was derived up top (deriveReleaseName — infrastructure.json with a
       // capped basename fallback); infrastructure.json also carries namespace/registry/
       // project values consumed below.
-      const infraPath = infrastructurePath(projectDir);
-      // N50 (review, Medium): readJsonFile names the file and the remedy — this was a bare
-      // JSON.parse whose SyntaxError reached the operator with only a character offset.
-      const infra = (
-        existsSync(infraPath) ? readJsonFile(infraPath, "infrastructure.json") : {}
-      ) as {
-        releaseName?: string;
-        namespace?: string;
-        containerRegistry?: string;
-        projectId?: string;
-        region?: string;
-      };
+      const { infra, namespace, imageRegistry } = readValidatedBuildInfrastructure(projectDir);
 
       // Phase 2 artifacts (Route Extension) — computed before Helm chart so extensionChain is available
       const celExpression = generateCelExpression({
@@ -1671,54 +916,6 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       const failureModeAllow = determineFailureMode(outputs, cfg.routingService?.failureMode);
 
       const gkeProvider = gkeConfigOf(cfg);
-
-      // infrastructure.json is operator/CI-managed state, but a tampered or hand-edited
-      // value here flows into helm --set, resource names, and chart YAML — validate at
-      // the point of consumption and fail the build rather than emit an unsafe chart.
-      const namespace = infra.namespace ?? K8S_NAMESPACE;
-      try {
-        assertSafeNamespace(namespace);
-      } catch (err) {
-        throw new Error(
-          `[adapter-k8s] Unsafe namespace in .k8s-adapter/infrastructure.json: ${(err as Error).message}`,
-        );
-      }
-      const configuredRegistry = infra.containerRegistry ?? process.env.IMAGE_REGISTRY;
-      if (configuredRegistry !== undefined) {
-        try {
-          assertSafeImageRegistry(configuredRegistry);
-        } catch (err) {
-          throw new Error(
-            `[adapter-k8s] Unsafe image registry from ` +
-              `${infra.containerRegistry ? "infrastructure.json containerRegistry" : "the IMAGE_REGISTRY env var"}: ` +
-              `${(err as Error).message}`,
-          );
-        }
-      }
-      const imageRegistry = configuredRegistry ?? "REGISTRY";
-
-      // projectId/region flow into the extension-chain JSON, which the route-ext
-      // ConfigMap template re-interpolates into quoted YAML scalars (service,
-      // authority) — validate at the source so a tampered infrastructure.json
-      // fails the build instead of injecting into the chart downstream.
-      if (infra.projectId !== undefined) {
-        try {
-          assertSafeProjectId(infra.projectId);
-        } catch (err) {
-          throw new Error(
-            `[adapter-k8s] Unsafe projectId in .k8s-adapter/infrastructure.json: ${(err as Error).message}`,
-          );
-        }
-      }
-      if (infra.region !== undefined) {
-        try {
-          assertSafeRegion(infra.region);
-        } catch (err) {
-          throw new Error(
-            `[adapter-k8s] Unsafe region in .k8s-adapter/infrastructure.json: ${(err as Error).message}`,
-          );
-        }
-      }
 
       const configuredDefaultPool = cfg.defaultPool ?? [...pools.keys()][0]!;
       const resolvedTarget = resolveConfiguredTarget(cfg);
@@ -1898,19 +1095,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // applyDefaults (config.ts) guarantees this; the local keeps the branch below and the
       // emitted build-metadata in agreement instead of re-defaulting in two places.
       const containerStrategy = cfg.containerStrategy ?? "traced-assets";
-      let poolImageLayout: PoolImageLayout | undefined;
-      let prunedSharpPackages = 0;
-      let prunedSharpBytes = 0;
-      let prunedNextFiles = 0;
-      let prunedNextBytes = 0;
-      let prunedServerSourceMapFiles = 0;
-      let prunedServerSourceMapBytes = 0;
       const keepRuntimeSourceMaps = process.env.ADAPTER_K8S_KEEP_RUNTIME_SOURCE_MAPS === "1";
-      const pruneSharpContext = async (context: string): Promise<void> => {
-        const pruned = await pruneForeignSharpPackages(context, imageTargetPlatform);
-        prunedSharpPackages += pruned.packages;
-        prunedSharpBytes += pruned.bytes;
-      };
 
       // N50 (review #33): every staging site is guarded by `existsSync`, which is correct for
       // the individually-optional subtrees (`server/chunks`, `node_modules`) but turned a
@@ -1959,36 +1144,6 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // one up. Local emulate is unaffected: it runs the servers with
       // cwd=projectDir, so loadEnvConfig reads the real project `.env` directly.
 
-      // ONE pool-manifest shape for all three branches. N50 (review, Medium): the
-      // SKIP_STAGING branch built a different one (`o.id ?? o.pathname`, `runtime ?? "nodejs"`,
-      // and no `filter(o => !!o.filePath)`), so `path.relative(projectDir, undefined)` threw a
-      // bare TypeError for any pool output without a filePath — a case the other two branches
-      // defend against — and local emulation validated a manifest shape production never sees.
-      const poolManifestJson = (poolName: string, pool: PoolDefinition): string =>
-        JSON.stringify(
-          {
-            buildId,
-            poolName,
-            outputs: Object.fromEntries(
-              pool.outputs
-                .filter((o) => !!o.filePath)
-                .map((o) => [
-                  o.pathname,
-                  {
-                    id: o.id,
-                    filePath: path.relative(projectDir, o.filePath),
-                    pathname: o.pathname,
-                    type: o.type,
-                    runtime:
-                      "runtime" in o && typeof o.runtime === "string" ? o.runtime : undefined,
-                  },
-                ]),
-            ),
-          },
-          null,
-          2,
-        );
-
       // Stage an output's traced assets AND its wasmAssets. N50 (review #31): Next emits
       // WASM for edge functions in a SEPARATE field (`output.wasmAssets`, build-complete.ts)
       // and staging only ever read `assets`/`outputs`. Because ext_proc fails CLOSED whenever
@@ -2013,69 +1168,6 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             await stageFile(projectDir, absAsset, relDest, poolName, isShared, stageDirOverride);
           }
         }
-      };
-
-      // Files EVERY emitted app image needs, whatever the container strategy. N50
-      // (review #30): the shared-image branch omitted all of these while writing a
-      // static-assets.json into the same context that references every public file by
-      // `public/<name>` — so every public asset 404'd from a shared image, and the
-      // `@next/routing` / sharp gaps were the same crash-at-runtime shapes the traced-assets
-      // branch already guarded against.
-      const stageCommonRuntimeFiles = async (poolName: string, isShared: boolean) => {
-        // @next/routing (the pool server's local route resolution — the fail-safe path).
-        // Resolve adapter-first (it is the adapter's own dependency); a silent skip ships an
-        // image that crashes with "Cannot find module '@next/routing'".
-        const nextRoutingDir = resolveDepDir("@next/routing", projectDir);
-        if (!nextRoutingDir || !existsSync(nextRoutingDir)) {
-          throw new Error(
-            `[adapter-k8s] Could not resolve @next/routing from ${projectDir}. It is required ` +
-              `at runtime by the pool server. Ensure @next/routing is installed and resolvable ` +
-              `from your app (it is a dependency of @next-community/adapter-k8s).`,
-          );
-        }
-        await stageFile(
-          projectDir,
-          nextRoutingDir,
-          "node_modules/@next/routing",
-          poolName,
-          isShared,
-        );
-
-        // The registered incremental cache handler. Next resolves `next.config.cacheHandler`
-        // at runtime relative to the app root, so the image must carry it at the same
-        // project-relative path or the pool crashes with module-not-found on startup.
-        if (incrementalCacheHandler) {
-          if (!existsSync(adapterCacheHandlerPath)) {
-            throw new Error(
-              `[adapter-k8s] next.config.cacheHandler points at ${adapterCacheHandlerPath}, ` +
-                `which does not exist — the emitted image would crash on startup with ` +
-                `"Cannot find module". Re-run the build (the adapter writes it in ` +
-                `modifyConfig) and do not delete .k8s-adapter/ mid-build.`,
-            );
-          }
-          await stageFile(
-            projectDir,
-            adapterCacheHandlerPath,
-            ".k8s-adapter/cache-handler.cjs",
-            poolName,
-            isShared,
-          );
-        }
-
-        // next's declared runtime dependencies (see stageNextRuntimeDependencies) — the ones
-        // Next resolves rather than bundles. Without them pools CrashLoop on edge middleware
-        // and on the Pages Router server runtime.
-        await stageNextRuntimeDependencies(projectDir, poolName, isShared);
-
-        // sharp's native target-platform packages (see stageSharpRuntimePackages) — the
-        // externalized JS package requires its matching platform binding at runtime.
-        return stageSharpRuntimePackages(
-          projectDir,
-          poolName,
-          resolveSharpDepDir,
-          isShared,
-          imageTargetPlatform,
-        );
       };
 
       // Build-emitted static files and prerenders are route-independent content. They must be
@@ -2113,628 +1205,28 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         }
       };
 
-      if (skipStaging) {
-        // Only write pool manifests — skip Docker context staging (saves thousands of inodes)
-        for (const [poolName, pool] of pools) {
-          await writeOutputFile(
-            projectDir,
-            `pool-manifest-${poolName}.json`,
-            poolManifestJson(poolName, pool),
-          );
-        }
-      } else if (containerStrategy === "shared-image") {
-        // Remove stale traced-assets strategy outputs (preserving routing-service/).
-        await rm(path.join(absOutputDir, "pools"), { recursive: true, force: true });
-        await rm(path.join(absOutputDir, "pool-base"), { recursive: true, force: true });
-
-        const sharedStageDir = "shared-context";
-        const absSharedStageDir = path.join(OUTPUT_DIR(), sharedStageDir);
-        const absSharedStageDirFull = path.join(projectDir, absSharedStageDir);
-
-        // Wipe the context first — see the N50 note in the traced-assets branch: `cp` MERGES,
-        // so without this a file deleted from the source keeps shipping inside the image.
-        await rm(absSharedStageDirFull, { recursive: true, force: true });
-
-        // Stage everything for shared image. `<distDir>/cache` is excluded from the dist
-        // copy: the build caches (webpack/turbopack, images) are pure layer bloat. The
-        // `cache/fetch-cache` subtree is NOT bloat — it is `next start`'s warm-start
-        // content and the FETCH seed layer reads it (build-seed-index.ts fetchCacheSeed);
-        // without it a post-revalidateTag FETCH read is a MISS, patch-fetch re-fetches
-        // under the prerender's abort signal, and the cache-components background
-        // revalidation dies under load (rdc stale-forever, traced 2026-08-04). It is
-        // staged separately below at `.k8s-adapter/fetch-cache-seed` because the pod
-        // mounts a writable emptyDir over `/app/.next/cache` that would shadow it at its
-        // runtime location; the pool server restores it at boot
-        // (pool-server/fetch-cache-seed.ts).
-        const distCacheDir = path.join(distDir, "cache");
-        await cp(distDir, path.join(absSharedStageDirFull, distDirRel), {
-          recursive: true,
-          dereference: true,
-          mode: constants.COPYFILE_FICLONE,
-          filter: (src) => src !== distCacheDir && !src.startsWith(distCacheDir + path.sep),
-        });
-        const sharedFetchCacheDir = path.join(distCacheDir, "fetch-cache");
-        if (existsSync(sharedFetchCacheDir)) {
-          await cp(
-            sharedFetchCacheDir,
-            path.join(absSharedStageDirFull, ".k8s-adapter", "fetch-cache-seed"),
-            { recursive: true, dereference: true, mode: constants.COPYFILE_FICLONE },
-          );
-        }
-
-        // Copy runtime node_modules. In hoisted monorepos, packages may live in
-        // repoRoot/node_modules as well as projectDir/node_modules (project-local overlaid
-        // last so local versions win). Filter out workspace self-symlinks (pointing at
-        // projectDir or an ancestor containing the staging dir — dereferencing those either
-        // fails with ERR_FS_CP_EINVAL or pulls the whole app + secrets into node_modules)
-        // and secret/state directories (.k8s-adapter, .env*, .git), while preserving
-        // legitimate sibling workspace dependencies.
-        const realProjectDir = await realpath(projectDir).catch(() => projectDir);
-        const realStageDir = path.join(realProjectDir, absSharedStageDir);
-        const sharedNodeModulesFilter = (src: string): boolean => {
-          const base = path.basename(src);
-          if (base === ".k8s-adapter" || base === ".git" || /^\.env(?:\.|$)/.test(base)) {
-            return false;
-          }
-          let entryStat: ReturnType<typeof lstatSync>;
-          try {
-            entryStat = lstatSync(src);
-          } catch {
-            return false;
-          }
-          if (entryStat.isSymbolicLink()) {
-            let realTarget: string;
-            try {
-              realTarget = realpathSync(src);
-            } catch {
-              // Skip dangling symlinks inside node_modules (e.g. removed workspace package).
-              return false;
-            }
-            if (
-              realTarget === realProjectDir ||
-              realStageDir === realTarget ||
-              realStageDir.startsWith(realTarget + path.sep)
-            ) {
-              return false;
-            }
-          }
-          return true;
-        };
-        const sharedNodeModulesDest = path.join(absSharedStageDirFull, "node_modules");
-        const repoNodeModules =
-          repoRoot !== projectDir ? path.join(repoRoot, "node_modules") : undefined;
-        const hasRepoNodeModules = repoNodeModules !== undefined && existsSync(repoNodeModules);
-        const projectNodeModules = path.join(projectDir, "node_modules");
-        const hasProjectNodeModules = existsSync(projectNodeModules);
-
-        const listTopLevelPackages = async (
-          nmDir: string,
-        ): Promise<Array<{ name: string; src: string; isSymlink: boolean }>> => {
-          const found: Array<{ name: string; src: string; isSymlink: boolean }> = [];
-          for (const entry of await readdir(nmDir)) {
-            if (entry === ".bin" || entry === ".cache") continue;
-            const entryPath = path.join(nmDir, entry);
-            if (!sharedNodeModulesFilter(entryPath)) continue;
-            if (entry.startsWith("@")) {
-              let isDir = false;
-              try {
-                isDir = statSync(entryPath).isDirectory();
-              } catch {
-                continue;
-              }
-              if (!isDir) continue;
-              for (const sub of await readdir(entryPath)) {
-                const subPath = path.join(entryPath, sub);
-                if (!sharedNodeModulesFilter(subPath)) continue;
-                let st: ReturnType<typeof lstatSync>;
-                try {
-                  st = lstatSync(subPath);
-                } catch {
-                  continue;
-                }
-                found.push({
-                  name: `${entry}/${sub}`,
-                  src: subPath,
-                  isSymlink: st.isSymbolicLink(),
-                });
-              }
-            } else {
-              let st: ReturnType<typeof lstatSync>;
-              try {
-                st = lstatSync(entryPath);
-              } catch {
-                continue;
-              }
-              found.push({ name: entry, src: entryPath, isSymlink: st.isSymbolicLink() });
-            }
-          }
-          return found;
-        };
-
-        if (hasRepoNodeModules && hasProjectNodeModules) {
-          // Preserve Node's two-level monorepo resolution without flattening conflicting
-          // versions together:
-          //   1. Copy hoisted repoRoot/node_modules into shared-context/node_modules.
-          //   2. For packages shadowed by projectDir/node_modules (different versions between
-          //      root and app), preserve the root version inside nested node_modules/ of any
-          //      symlinked workspace package or hoisted package whose dependencies reference
-          //      the shadowed package — so workspace packages still resolve root dep@1 while
-          //      the app resolves projectDir dep@2.
-          //   3. Remove each shadowed package directory before copying projectDir/node_modules
-          //      so stale files from the root version never mix into the app-local version.
-          await cp(repoNodeModules, sharedNodeModulesDest, {
-            recursive: true,
-            dereference: true,
-            mode: constants.COPYFILE_FICLONE,
-            filter: sharedNodeModulesFilter,
-          });
-          const repoPkgs = await listTopLevelPackages(repoNodeModules);
-          const projectPkgs = await listTopLevelPackages(projectNodeModules);
-          const repoPkgMap = new Map(repoPkgs.map((p) => [p.name, p]));
-          const projectPkgNames = new Set(projectPkgs.map((p) => p.name));
-          const shadowedNames = new Set(
-            [...projectPkgNames].filter((name) => repoPkgMap.has(name)),
-          );
-          if (shadowedNames.size > 0) {
-            for (const repoPkg of repoPkgs) {
-              if (projectPkgNames.has(repoPkg.name)) continue;
-              const stagedPkgDir = path.join(sharedNodeModulesDest, ...repoPkg.name.split("/"));
-              if (!existsSync(stagedPkgDir)) continue;
-              let declaredDeps = new Set<string>();
-              const pkgJsonPath = path.join(stagedPkgDir, "package.json");
-              if (existsSync(pkgJsonPath)) {
-                try {
-                  const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as {
-                    dependencies?: Record<string, unknown>;
-                    optionalDependencies?: Record<string, unknown>;
-                    peerDependencies?: Record<string, unknown>;
-                  };
-                  declaredDeps = new Set([
-                    ...Object.keys(parsed.dependencies ?? {}),
-                    ...Object.keys(parsed.optionalDependencies ?? {}),
-                    ...Object.keys(parsed.peerDependencies ?? {}),
-                  ]);
-                } catch {
-                  // Unreadable package.json — treat as no declared deps.
-                }
-              }
-              // Symlinked workspace packages may require root-hoisted shadowed deps even
-              // without listing every transitive dep in their own package.json; regular
-              // hoisted packages preserve shadowed deps they declare.
-              const depsToPreserve = repoPkg.isSymlink
-                ? [...shadowedNames]
-                : [...shadowedNames].filter((dep) => declaredDeps.has(dep));
-              for (const dep of depsToPreserve) {
-                const nestedDest = path.join(stagedPkgDir, "node_modules", ...dep.split("/"));
-                if (existsSync(nestedDest)) continue;
-                const rootDepSrc = repoPkgMap.get(dep)!.src;
-                await mkdir(path.dirname(nestedDest), { recursive: true });
-                await cp(rootDepSrc, nestedDest, {
-                  recursive: true,
-                  dereference: true,
-                  mode: constants.COPYFILE_FICLONE,
-                  filter: sharedNodeModulesFilter,
-                });
-              }
-            }
-            for (const shadowed of shadowedNames) {
-              await rm(path.join(sharedNodeModulesDest, ...shadowed.split("/")), {
-                recursive: true,
-                force: true,
-              });
-            }
-          }
-          await cp(projectNodeModules, sharedNodeModulesDest, {
-            recursive: true,
-            dereference: true,
-            mode: constants.COPYFILE_FICLONE,
-            filter: sharedNodeModulesFilter,
-          });
-        } else if (hasRepoNodeModules) {
-          await cp(repoNodeModules, sharedNodeModulesDest, {
-            recursive: true,
-            dereference: true,
-            mode: constants.COPYFILE_FICLONE,
-            filter: sharedNodeModulesFilter,
-          });
-        } else if (hasProjectNodeModules) {
-          await cp(projectNodeModules, sharedNodeModulesDest, {
-            recursive: true,
-            dereference: true,
-            mode: constants.COPYFILE_FICLONE,
-            filter: sharedNodeModulesFilter,
-          });
-        }
-        const sharedNextDir = path.join(sharedNodeModulesDest, "next");
-        if (!existsSync(sharedNextDir)) {
-          const nextPkgDir = resolveDepDir("next", projectDir, "app");
-          if (!nextPkgDir || !existsSync(nextPkgDir)) {
-            throw new Error(
-              `[adapter-k8s] Could not resolve the "next" package from ${projectDir}. The pool ` +
-                `server requires next/dist/server/setup-node-env at runtime (AsyncLocalStorage ` +
-                `initialization). Ensure "next" is installed and resolvable from your app.`,
-            );
-          }
-          await stageFile(projectDir, nextPkgDir, "node_modules/next", "shared", true);
-        }
-        if (existsSync(sharedNextDir)) {
-          const prunedNext = await pruneNextRuntimePackage(sharedNextDir, {
-            keepSourceMaps: keepRuntimeSourceMaps,
-          });
-          prunedNextFiles += prunedNext.files;
-          prunedNextBytes += prunedNext.bytes;
-        }
-        // The app's package.json, with `type` forced to commonjs. The image executes only
-        // BUILD OUTPUT (`<dist>/server/**/*.js`, which Turbopack emits as CJS) plus
-        // pool-server.cjs — under a `"type": "module"` package.json Node would load those
-        // `.js` files as ESM and the pool could not require a single handler. The
-        // traced-assets context has always pinned `{"type":"commonjs"}` for exactly this
-        // reason (N50, review #30: shared-image copied the app's file verbatim instead).
-        const appPkgPath = path.join(projectDir, "package.json");
-        const appPkg = existsSync(appPkgPath) ? readJsonFile(appPkgPath, "package.json") : {};
-        await writeOutputFile(
-          projectDir,
-          "package.json",
-          JSON.stringify({ ...appPkg, type: "commonjs" }, null, 2),
-          absSharedStageDir,
-        );
-
-        const sharpStaging = await stageCommonRuntimeFiles("shared", true);
-        // Only the entries the wholesale distDir `cp` above did NOT place. That copy already put
-        // every distDir-resident manifest entry — `static/**`, and each prerender's `.html` /
-        // `.segments` / `.meta` — at exactly the destination stageFile computes, and stageFile
-        // overwrites a non-identical destination instead of skipping it, so staging them again
-        // copies the whole corpus twice. On the 94k-route builds this staging exists to make
-        // cheap, that is the hot path. `public/` (never inside distDir) and any out-of-dist entry
-        // still need staging; `<distDir>/cache` is excluded from the cp, so anything under it
-        // stays eligible here.
-        const distDirStagedPrefix = distDirRel + path.sep;
-        const distCacheStagedPrefix = path.join(distDirRel, "cache") + path.sep;
-        await stageStaticRuntimeFiles("shared", absSharedStageDirFull, (filePath) => {
-          const normalized = path.normalize(filePath);
-          if (!normalized.startsWith(distDirStagedPrefix)) return true;
-          return normalized.startsWith(distCacheStagedPrefix);
-        });
-        await pruneSharpContext(absSharedStageDirFull);
-
-        // Keep .env secrets out of the shared image (built from this context).
-        await writeOutputFile(
-          projectDir,
-          ".dockerignore",
-          generateDockerignore(),
-          absSharedStageDir,
-        );
-
-        await writeOutputFile(
-          projectDir,
-          "pool-server.cjs",
-          readAdapterBundle("pool-server.cjs"),
-          absSharedStageDir,
-        );
-        if (cfg.retention?.enabled) {
-          await writeOutputFile(
-            projectDir,
-            "retention-cleanup.cjs",
-            readAdapterBundle("retention-cleanup.cjs"),
-            absSharedStageDir,
-          );
-        }
-
-        await writeOutputFile(
-          projectDir,
-          "config/routing-manifest.json",
-          JSON.stringify(routingManifest, null, 2),
-          absSharedStageDir,
-        );
-        await writeOutputFile(
-          projectDir,
-          "config/static-assets.json",
-          JSON.stringify(staticManifest, null, 2),
-          absSharedStageDir,
-        );
-        if (cfg.middleCache?.enabled) {
-          await writeOutputFile(
-            projectDir,
-            "config/middle-cache.go",
-            readAdapterBundle("middle-cache.go"),
-            absSharedStageDir,
-          );
-        }
-
-        for (const [poolName, pool] of pools) {
-          await writeOutputFile(
-            projectDir,
-            `config/pool-manifest-${poolName}.json`,
-            poolManifestJson(poolName, pool),
-            absSharedStageDir,
-          );
-        }
-
-        await writeOutputFile(
-          projectDir,
-          "Dockerfile",
-          // Base image version comes from DEFAULT_EMITTED_NODE_VERSION (dockerfiles.ts). Node 24
-          // is required by the manifest's scoped regexp compatibility modifiers.
-          generateDockerfile({
-            middleCache: cfg.middleCache?.enabled === true,
-            containerStrategy: "shared-image",
-            buildId,
-            targetPlatform: imageTargetPlatform,
-            ...(!sharpStaging.staged && sharpStaging.sharpVersion
-              ? { installSharpVersion: sharpStaging.sharpVersion }
-              : {}),
-          }),
-          absSharedStageDir,
-        );
-      } else {
-        // Remove stale shared-image context and any removed pool directories (preserving
-        // routing-service/).
-        await rm(path.join(absOutputDir, "shared-context"), { recursive: true, force: true });
-        const poolsRoot = path.join(absOutputDir, "pools");
-        if (existsSync(poolsRoot)) {
-          for (const existingPool of await readdir(poolsRoot)) {
-            if (!pools.has(existingPool)) {
-              await rm(path.join(poolsRoot, existingPool), { recursive: true, force: true });
-            }
-          }
-        }
-        const poolSharpStaging: Array<{ staged: boolean; sharpVersion?: string }> = [];
-        const poolBaseDir = path.join(OUTPUT_DIR(), "pool-base");
-        await rm(path.join(projectDir, poolBaseDir), { recursive: true, force: true });
-        for (const [poolName, pool] of pools) {
-          const poolDir = path.join(OUTPUT_DIR(), "pools", poolName);
-          const poolStageDir = path.join(poolDir, "context");
-
-          // N50 (review #32, reproduced): WIPE the build context before staging. Invariant 5
-          // wiped only `output/chart`; the pool `context/` dirs persisted across builds and
-          // `stageFile` copies with `cp(..., { recursive: true })`, which MERGES. Measured
-          // consequences: a chunk deleted from the source stayed in the context (and in the
-          // image); the same for `<dist>/server/app/**` of routes that no longer exist,
-          // `node_modules/next` across a Next upgrade, and `public/` — a deleted public file
-          // kept shipping and stayed reachable by the pool's filesystem path. The
-          // routing-service branch below already did this, with a comment about exactly this
-          // hazard; the pool branch now mirrors the chart-dir invariant.
-          await rm(path.join(projectDir, poolStageDir), { recursive: true, force: true });
-
-          // Copy required files into context
-          for (const output of pool.outputs) {
-            if (!output.filePath) continue;
-            const relPath = path.relative(projectDir, output.filePath);
-            await stageFile(projectDir, output.filePath, relPath, poolName);
-            await stageOutputAssets(
-              output as Parameters<typeof stageOutputAssets>[0],
-              poolName,
-              false,
-            );
-          }
-
-          // The build's fetch-cache (`<distDir>/cache/fetch-cache`) — `next start`'s
-          // filesystem cache STARTS with these entries and the FETCH seed layer mirrors
-          // them (build-seed-index.ts fetchCacheSeed): without the files in the image, a
-          // post-revalidateTag FETCH read is a MISS, upstream patch-fetch re-fetches under
-          // the prerender's abort signal, and the cache-components background revalidation
-          // dies under load (rdc stale-forever, traced 2026-08-04). Only fetch-cache — the
-          // sibling `cache/` dirs (webpack/turbopack, images) are real bloat. Staged OUT of
-          // its runtime location because the pod mounts a writable emptyDir over
-          // `/app/.next/cache` that shadows image content; the pool server restores it at
-          // boot (pool-server/fetch-cache-seed.ts).
-          const fetchCacheDir = path.join(distDir, "cache", "fetch-cache");
-          if (existsSync(fetchCacheDir)) {
-            await stageFile(
-              projectDir,
-              fetchCacheDir,
-              path.join(".k8s-adapter", "fetch-cache-seed"),
-              poolName,
-            );
-          }
-
-          if (outputs.middleware?.filePath) {
-            const relPath = path.relative(projectDir, outputs.middleware.filePath);
-            await stageFile(projectDir, outputs.middleware.filePath, relPath, poolName);
-            // Middleware's traced assets AND its wasmAssets (see stageOutputAssets).
-            await stageOutputAssets(outputs.middleware, poolName, false);
-          }
-
-          // Stage <distDir>/server/chunks/ — required by Turbopack runtime for
-          // middleware and handler chunk loading
-          const chunksDir = path.join(distDir, "server", "chunks");
-          if (existsSync(chunksDir)) {
-            await stageFile(
-              projectDir,
-              chunksDir,
-              path.join(distDirRel, "server", "chunks"),
-              poolName,
-            );
-          }
-
-          // Stage <distDir>/node_modules/ — Turbopack's resolved external modules
-          // (hashed names like @opentelemetry/api-6ec0324a2d0bd38c)
-          // These are symlinks pointing outside the dist dir — Docker COPY can't follow them.
-          // Resolve each symlink and copy the real content.
-          const nextNodeModules = path.join(distDir, "node_modules");
-          if (existsSync(nextNodeModules)) {
-            const dest = path.join(projectDir, poolStageDir, distDirRel, "node_modules");
-            await resolveAndCopyExternals(nextNodeModules, dest);
-            // …and each external's OWN dependency tree from the app's node_modules — the
-            // copies still resolve bare specifiers at runtime (see stageExternalsDependencies).
-            await stageExternalsDependencies(projectDir, nextNodeModules, poolName);
-          }
-
-          // Stage next/setup-node-env (required for AsyncLocalStorage initialization).
-          // N50 (review, Low): `<projectDir>/node_modules/next` under an existsSync guard
-          // silently staged NOTHING in a hoisted workspace (npm/yarn put `next` at the
-          // workspace root), which is a "Cannot find module 'next/...'" crash in the pool.
-          // Resolve via createRequire like @next/routing — but app-first: `next` is the
-          // app's dependency and the app's version is the one its build output needs.
-          const nextPkgDir = resolveDepDir("next", projectDir, "app");
-          if (!nextPkgDir || !existsSync(nextPkgDir)) {
-            throw new Error(
-              `[adapter-k8s] Could not resolve the "next" package from ${projectDir}. The pool ` +
-                `server requires next/dist/server/setup-node-env at runtime (AsyncLocalStorage ` +
-                `initialization). Ensure "next" is installed and resolvable from your app.`,
-            );
-          }
-          await stageFile(projectDir, nextPkgDir, "node_modules/next", poolName);
-          const prunedNext = await pruneNextRuntimePackage(
-            path.join(projectDir, poolStageDir, "node_modules", "next"),
-            { keepSourceMaps: keepRuntimeSourceMaps },
-          );
-          prunedNextFiles += prunedNext.files;
-          prunedNextBytes += prunedNext.bytes;
-
-          const sharpStaging = await stageCommonRuntimeFiles(poolName, false);
-          poolSharpStaging.push(sharpStaging);
-          await pruneSharpContext(path.join(projectDir, poolStageDir));
-
-          // Keep .env secrets out of the pool image. The Dockerfile's
-          // `COPY context/ .` runs from this pool dir (the docker build
-          // context), so the .dockerignore lives here alongside the Dockerfile.
-          await writeOutputFile(projectDir, ".dockerignore", generateDockerignore(), poolDir);
-
-          // Shared context files
-          await writeOutputFile(
-            projectDir,
-            "package.json",
-            JSON.stringify({ type: "commonjs" }),
-            poolStageDir,
-          );
-          await writeOutputFile(
-            projectDir,
-            "pool-server.cjs",
-            readAdapterBundle("pool-server.cjs"),
-            poolStageDir,
-          );
-          if (cfg.retention?.enabled) {
-            await writeOutputFile(
-              projectDir,
-              "retention-cleanup.cjs",
-              readAdapterBundle("retention-cleanup.cjs"),
-              poolStageDir,
-            );
-          }
-
-          await writeOutputFile(
-            projectDir,
-            `config/pool-manifest-${poolName}.json`,
-            poolManifestJson(poolName, pool),
-            poolStageDir,
-          );
-          await writeOutputFile(
-            projectDir,
-            "config/routing-manifest.json",
-            JSON.stringify(routingManifest, null, 2),
-            poolStageDir,
-          );
-          await writeOutputFile(
-            projectDir,
-            "config/static-assets.json",
-            JSON.stringify(staticManifest, null, 2),
-            poolStageDir,
-          );
-          if (cfg.middleCache?.enabled) {
-            await writeOutputFile(
-              projectDir,
-              "config/middle-cache.go",
-              readAdapterBundle("middle-cache.go"),
-              poolStageDir,
-            );
-          }
-
-          await writeOutputFile(
-            projectDir,
-            `Dockerfile`,
-            generatePoolDockerfile({
-              middleCache: cfg.middleCache?.enabled === true,
-              poolName,
-              buildId,
-              targetPlatform: imageTargetPlatform,
-              // Build host lacked the target's sharp packages — install in-image instead,
-              // pinned to the app's sharp so the native ABI matches its staged JS.
-              ...(!sharpStaging.staged && sharpStaging.sharpVersion
-                ? { installSharpVersion: sharpStaging.sharpVersion }
-                : {}),
-            }),
-            poolDir,
-          );
-        }
-
-        if (pools.size === 1) {
-          const poolName = pools.keys().next().value as string;
-          await stageStaticRuntimeFiles(poolName);
-        } else if (pools.size > 1) {
-          const sharpDecisions = new Set(
-            poolSharpStaging.map((staging) =>
-              staging.staged
-                ? "staged"
-                : staging.sharpVersion
-                  ? `install:${staging.sharpVersion}`
-                  : "unavailable",
-            ),
-          );
-          if (sharpDecisions.size > 1) {
-            for (const poolName of pools.keys()) await stageStaticRuntimeFiles(poolName);
-            console.warn(
-              `[adapter-k8s] Pool staging produced different sharp requirements ` +
-                `(${[...sharpDecisions].join(", ")}); keeping standalone pool images so each ` +
-                `pool retains its own native-runtime setup.`,
-            );
-          } else {
-            const sharpDecision = [...sharpDecisions][0]!;
-            const installSharpVersion = sharpDecision.startsWith("install:")
-              ? sharpDecision.slice("install:".length)
-              : undefined;
-            const poolContexts = [...pools.keys()].map((poolName) =>
-              path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
-            );
-
-            const baseContext = path.join(projectDir, poolBaseDir);
-            const shared = await factorSharedPoolFiles(poolContexts, baseContext);
-            const sharedContentContext = path.join(baseContext, "content");
-            await stageStaticRuntimeFiles("pool-base", sharedContentContext);
-            await writeOutputFile(projectDir, ".dockerignore", generateDockerignore(), poolBaseDir);
-            await writeOutputFile(
-              projectDir,
-              "Dockerfile",
-              generatePoolBaseDockerfile({
-                middleCache: cfg.middleCache?.enabled === true,
-                buildId,
-                targetPlatform: imageTargetPlatform,
-                ...(installSharpVersion ? { installSharpVersion } : {}),
-              }),
-              poolBaseDir,
-            );
-            for (const poolName of pools.keys()) {
-              await writeOutputFile(
-                projectDir,
-                "Dockerfile",
-                generateLayeredPoolDockerfile({ poolName, buildId }),
-                path.join(OUTPUT_DIR(), "pools", poolName),
-              );
-            }
-            poolImageLayout = SHARED_POOL_IMAGE_LAYOUT;
-            const eliminatedBytes = shared.sharedBytes * (pools.size - 1);
-            console.log(
-              `[adapter-k8s] Shared ${shared.sharedFiles.toLocaleString()} identical files ` +
-                `(${(shared.sharedBytes / 1024 / 1024).toFixed(1)} MiB) across ${pools.size} ` +
-                `pool images; removed ${(eliminatedBytes / 1024 / 1024).toFixed(1)} MiB of ` +
-                `repeated build context data.`,
-            );
-          }
-        }
-      }
-
-      if (prunedSharpPackages > 0) {
-        console.log(
-          `[adapter-k8s] Removed ${prunedSharpPackages} target-incompatible Sharp package(s) ` +
-            `(${(prunedSharpBytes / 1024 / 1024).toFixed(1)} MiB) from Linux image contexts.`,
-        );
-      }
-      if (prunedNextFiles > 0) {
-        console.log(
-          `[adapter-k8s] Removed ${prunedNextFiles.toLocaleString()} build-only Next.js file(s) ` +
-            `(${(prunedNextBytes / 1024 / 1024).toFixed(1)} MiB) from runtime image contexts.`,
-        );
-      }
+      const { poolImageLayout } = await stagePoolContexts({
+        projectDir,
+        repoRoot,
+        distDir,
+        distDirRel,
+        absOutputDir,
+        buildId,
+        cfg,
+        containerStrategy,
+        imageTargetPlatform,
+        skipStaging,
+        keepRuntimeSourceMaps,
+        incrementalCacheHandler,
+        adapterCacheHandlerPath,
+        pools,
+        outputs,
+        routingManifest,
+        staticManifest,
+        stageFile,
+        stageOutputAssets,
+        stageStaticRuntimeFiles,
+      });
 
       // 6. Write final artifacts to output root for CLI visibility
       await writeOutputFile(
@@ -2765,195 +1257,27 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Routing service Dockerfile + context (skip when staging is disabled)
       if (!skipStaging) {
-        const routingServiceDir = path.join(OUTPUT_DIR(), "routing-service");
-
-        await writeOutputFile(
+        await stageRoutingServiceContext({
           projectDir,
-          "Dockerfile",
-          generateRoutingServiceDockerfile({ buildId }),
-          routingServiceDir,
-        );
-
-        const routingServiceContextDir = path.join(routingServiceDir, "context");
-        const routingServiceContextRoot = path.join(projectDir, routingServiceContextDir);
-
-        // Same wipe-before-stage rule as the pool contexts (N50, review #32): this dir
-        // persists across builds and `cp` merges.
-        await rm(routingServiceContextRoot, {
-          recursive: true,
-          force: true,
+          distDir,
+          distDirRel,
+          buildId,
+          imageTargetPlatform,
+          outputs,
+          routingManifest,
+          stageFile,
+          stageOutputAssets,
         });
 
-        // Stage runtime dependencies for routing service (externals not bundled by esbuild)
-        // connectrpc/protobuf-es and the generated Envoy protos are bundled into
-        // routing-service.cjs; only @next/routing is external.
-        const routingServiceDeps = ["@next/routing"];
-        for (const dep of routingServiceDeps) {
-          // Resolve adapter-first (@next/routing is the adapter's own dependency). A silent
-          // skip here ships a routing-service image that crashloops with "Cannot find module
-          // '@next/routing'" — exactly how it failed undetected. Fail the build loudly.
-          const depDir = resolveDepDir(dep, projectDir);
-          if (!depDir || !existsSync(depDir)) {
-            throw new Error(
-              `[adapter-k8s] Could not resolve ${dep} for the routing service from ${projectDir}. ` +
-                `It is required at runtime by the routing service (ext_proc). Ensure it is installed ` +
-                `and resolvable from your app.`,
-            );
-          }
-          await stageFile(
-            projectDir,
-            depDir,
-            `node_modules/${dep}`,
-            "routing-service",
-            false,
-            routingServiceContextRoot,
-          );
-        }
-
-        // Keep .env secrets out of the routing-service image. `docker build`
-        // uses the routing-service dir as its context, so the .dockerignore lives
-        // there alongside the Dockerfile.
-        await writeOutputFile(
+        await finalizeRuntimeContexts({
           projectDir,
-          ".dockerignore",
-          generateDockerignore(),
-          routingServiceDir,
-        );
-
-        // Stage middleware module + its chunk dependencies through the unified stageFile()
-        // helper so containment (assertStagedWithin), reserved-path protection, and staging
-        // failure reporting match the pool contexts.
-        if (outputs.middleware?.filePath && existsSync(outputs.middleware.filePath)) {
-          const mwRelPath = path.relative(projectDir, outputs.middleware.filePath);
-          await stageFile(
-            projectDir,
-            outputs.middleware.filePath,
-            mwRelPath,
-            "routing-service",
-            false,
-            routingServiceContextRoot,
-          );
-          // Stage middleware's traced assets AND its wasmAssets (files and directories).
-          // N50 (review #31): wasmAssets were never staged anywhere, and this tier is the one
-          // that runs middleware at the edge — with ext_proc failing CLOSED whenever the app
-          // has middleware, a bundle that cannot load its WASM is a 500 on every request.
-          await stageOutputAssets(
-            outputs.middleware,
-            "routing-service",
-            false,
-            routingServiceContextRoot,
-          );
-          // next's declared runtime dependencies, same rule as the pool contexts: the routing
-          // container executes middleware.js, whose externalized `next` resolves @swc/helpers
-          // (and friends) at RUNTIME — invisibly to tracing. Without them a NODE-runtime
-          // middleware CrashLooped the routing service on startup ("Cannot find module
-          // '@swc/helpers/_/_interop_require_default'"), which timed out EVERY deploy of such
-          // an app at the rollout gate — the full run's node-middleware cluster (~10 suites).
-          await stageNextRuntimeDependencies(projectDir, "routing-service", false, undefined, {
-            stageDir: routingServiceContextRoot,
-          });
-
-          // Stage <distDir>/node_modules/ — Turbopack's resolved external modules
-          const nextNodeModules = path.join(distDir, "node_modules");
-          const nextNodeModulesDest = path.join(
-            routingServiceContextRoot,
-            distDirRel,
-            "node_modules",
-          );
-          if (existsSync(nextNodeModules)) {
-            await resolveAndCopyExternals(nextNodeModules, nextNodeModulesDest);
-            // Same externals-dependency rule as the pool contexts (node middleware may pull
-            // in instrumentation-adjacent externals through its bundle).
-            await stageExternalsDependencies(
-              projectDir,
-              nextNodeModules,
-              "routing-service",
-              false,
-              routingServiceContextRoot,
-            );
-          }
-          // Stage <distDir>/server/chunks/ for Turbopack runtime chunk loading
-          const chunksDir = path.join(distDir, "server", "chunks");
-          if (existsSync(chunksDir)) {
-            await stageFile(
-              projectDir,
-              chunksDir,
-              path.join(distDirRel, "server", "chunks"),
-              "routing-service",
-              false,
-              routingServiceContextRoot,
-            );
-          }
-        }
-
-        // Prune target-incompatible Sharp packages from routing-service context as well so
-        // every runtime context is pruned before assertStagedNativeArtifactsTargetPlatform.
-        await pruneSharpContext(routingServiceContextRoot);
-
-        // Write adapter-owned runtime files AFTER mwAssets so traced middleware assets can
-        // never clobber package.json (must stay CJS for compiled middleware), the runtime
-        // bundle, or config/routing-manifest.json.
-        await writeOutputFile(
-          projectDir,
-          "package.json",
-          JSON.stringify({ type: "commonjs" }),
-          routingServiceContextDir,
-        );
-        await writeOutputFile(
-          projectDir,
-          "routing-service.cjs",
-          readAdapterBundle("routing-service.cjs"),
-          routingServiceContextDir,
-        );
-        await writeOutputFile(
-          projectDir,
-          "config/routing-manifest.json",
-          JSON.stringify(routingManifest, null, 2),
-          routingServiceContextDir,
-        );
-      } // end if (!skipStaging)
-
-      if (!skipStaging) {
-        const runtimeContexts =
-          containerStrategy === "shared-image"
-            ? [path.join(projectDir, OUTPUT_DIR(), "shared-context")]
-            : [
-                ...(poolImageLayout === SHARED_POOL_IMAGE_LAYOUT
-                  ? [path.join(projectDir, OUTPUT_DIR(), "pool-base")]
-                  : []),
-                ...[...pools.keys()].map((poolName) =>
-                  path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
-                ),
-              ];
-        const routingContext = path.join(projectDir, OUTPUT_DIR(), "routing-service", "context");
-        if (existsSync(routingContext)) runtimeContexts.push(routingContext);
-        if (!keepRuntimeSourceMaps) {
-          for (const context of runtimeContexts) {
-            // pool-base is a layered Docker context whose content/ directory is copied to /app;
-            // the other layouts stage the runtime tree directly at their context root.
-            const serverDirectories = [
-              path.join(context, distDirRel, "server"),
-              path.join(context, "content", distDirRel, "server"),
-            ];
-            for (const serverDirectory of serverDirectories) {
-              if (!existsSync(serverDirectory)) continue;
-              const pruned = await pruneRuntimeSourceMaps(serverDirectory);
-              prunedServerSourceMapFiles += pruned.files;
-              prunedServerSourceMapBytes += pruned.bytes;
-            }
-          }
-        }
-        if (prunedServerSourceMapFiles > 0) {
-          console.log(
-            `[adapter-k8s] Removed ${prunedServerSourceMapFiles.toLocaleString()} server source ` +
-              `map file(s) (${(prunedServerSourceMapBytes / 1024 / 1024).toFixed(1)} MiB) from ` +
-              `runtime image contexts. Set ADAPTER_K8S_KEEP_RUNTIME_SOURCE_MAPS=1 to retain them.`,
-          );
-        }
-        // next build traces bytes produced for the BUILD host. Docker's --platform flag does
-        // not rewrite a Prisma engine or arbitrary .node addon already copied into the context,
-        // so reject detectable foreign binaries before an image can reach the cluster.
-        await assertStagedNativeArtifactsTargetPlatform(runtimeContexts, imageTargetPlatform);
+          distDirRel,
+          containerStrategy,
+          poolImageLayout,
+          poolNames: [...pools.keys()],
+          keepRuntimeSourceMaps,
+          imageTargetPlatform,
+        });
       }
 
       // Every staging failure collected during this build (N50, review Medium): fail BEFORE
@@ -3045,7 +1369,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
   // Expose config for ensureConfig to find when it imports an existing adapter instance
   Object.defineProperty(adapter, "config", {
-    get: () => config,
+    get: () => configLoader.getConfig(),
     enumerable: false,
   });
 

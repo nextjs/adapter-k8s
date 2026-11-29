@@ -15,6 +15,7 @@ import {
   ADAPTER_RELEASE_LABEL,
   assertSafeAnnotationName,
   assertSafeKubernetesObjectName,
+  assertSafeLabelValue,
   assertSafeNamespace,
   assertSafeServiceName,
 } from "../emit/templates/utils.js";
@@ -27,16 +28,6 @@ import type {
 } from "./types.js";
 import { canonicalTargetJson, targetFingerprint, validateTargetContext } from "./components.js";
 import { normalizeIngressSources } from "./ingress-sources.js";
-
-function assertSafeLabelValue(value: unknown, field: string): asserts value is string {
-  if (
-    typeof value !== "string" ||
-    value.length > 63 ||
-    (value.length > 0 && !/^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(value))
-  ) {
-    throw new Error(`Invalid ${field}: expected a Kubernetes label value`);
-  }
-}
 
 function validateRoutingOrigin(
   componentName: string,
