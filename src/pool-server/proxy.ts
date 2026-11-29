@@ -2,6 +2,11 @@
 import { request as httpRequest } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { pipeline } from "node:stream";
+// The pool-server bundle is esbuild-bundled, so cross-importing the emit-side sanitizer
+// is fine — and REQUIRED: this module previously carried a local copy that stripped
+// trailing hyphens BEFORE truncating to 63 chars, so a >63-char name with a hyphen at
+// the cut kept its trailing hyphen → invalid DNS hostname → cross-pool proxy dial
+// failure. The emit version truncates first, then strips, so it can't regress that.
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
