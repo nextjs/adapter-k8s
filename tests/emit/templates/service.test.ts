@@ -127,7 +127,7 @@ describe("renderOriginService (portable entrypoint)", () => {
     expect(yaml).toContain("kind: HealthCheckPolicy");
     expect(yaml).toContain("name: my-app-origin-hcp");
     expect(yaml).toContain("name: my-app-origin");
-    expect(yaml).toContain("requestPath: {{ .Values.poolHealthCheckPath }}");
+    expect(yaml).toContain("requestPath: {{ .Values.poolHealthCheckPath | quote }}");
   });
 });
 
@@ -163,7 +163,7 @@ describe("renderActiveService (stable)", () => {
     // /readyz could mark every serving endpoint unhealthy mid-rollout. `deploy` sets the knob
     // to the liveness path for exactly one cycle in that case; values.yaml defaults to
     // readiness, which is what a fresh install and every subsequent deploy get.
-    expect(yaml).toContain("requestPath: {{ .Values.poolHealthCheckPath }}");
+    expect(yaml).toContain("requestPath: {{ .Values.poolHealthCheckPath | quote }}");
     expect(yaml).not.toContain("requestPath: /healthz");
   });
 

@@ -5,7 +5,7 @@ import {
 } from "../../../src/emit/templates/route-ext-update-job.js";
 import {
   renderRouteExtConfigMap,
-  routeExtDocumentDigest,
+  renderRouteExtConfigMapWithDigest,
 } from "../../../src/emit/templates/route-ext-configmap.js";
 
 // A minimal, valid extension chain — the same shape extension-chain.ts generates.
@@ -479,8 +479,10 @@ describe("S9: whole-document verification", () => {
   };
 
   it("embeds the rendered document's digest and compares it before importing", () => {
-    renderRouteExtConfigMap({ releaseName: "my-app", extensionChainJson: MINIMAL_CHAIN_JSON });
-    const digest = routeExtDocumentDigest();
+    const { digest } = renderRouteExtConfigMapWithDigest({
+      releaseName: "my-app",
+      extensionChainJson: MINIMAL_CHAIN_JSON,
+    });
     expect(digest).toMatch(/^[a-f0-9]{64}$/);
     const job = renderRouteExtUpdateJob({ ...args, documentDigest: digest });
     expect(job).toContain(`EXPECT_DIGEST="${digest}"`);
@@ -499,12 +501,37 @@ describe("S9: whole-document verification", () => {
     // Same release/project — so `service`, `authority` and `name` are all IDENTICAL — but a
     // different CEL match condition. The old checks passed this; the digest must not.
     const base = { releaseName: "my-app" };
-    renderRouteExtConfigMap({ ...base, extensionChainJson: MINIMAL_CHAIN_JSON });
-    const before = routeExtDocumentDigest();
+    const { digest: before } = renderRouteExtConfigMapWithDigest({
+      ...base,
+      extensionChainJson: MINIMAL_CHAIN_JSON,
+    });
     const tampered = JSON.parse(MINIMAL_CHAIN_JSON);
     tampered[0].matchCondition.celExpression = "false";
-    renderRouteExtConfigMap({ ...base, extensionChainJson: JSON.stringify(tampered, null, 2) });
-    expect(routeExtDocumentDigest()).not.toBe(before);
+    const { digest: after } = renderRouteExtConfigMapWithDigest({
+      ...base,
+      extensionChainJson: JSON.stringify(tampered, null, 2),
+    });
+    expect(after).not.toBe(before);
+  });
+
+  it("rejects malformed documentDigest values before interpolating into the Job shell script", () => {
+    expect(() => renderRouteExtUpdateJob({ ...args, documentDigest: '"; echo pwned #' })).toThrow(
+      /Invalid route-extension documentDigest/,
+    );
+    expect(() => renderRouteExtUpdateJob({ ...args, documentDigest: "A".repeat(64) })).toThrow(
+      /Invalid route-extension documentDigest/,
+    );
+  });
+
+  it("escapes Helm template actions in route-extension.yaml and hashes raw pre-escape bytes", () => {
+    const withBraces = JSON.parse(MINIMAL_CHAIN_JSON);
+    withBraces[0].matchCondition.celExpression = "request.path != '/{{ mul 6 7 }}'";
+    const { yaml, digest } = renderRouteExtConfigMapWithDigest({
+      releaseName: "my-app",
+      extensionChainJson: JSON.stringify(withBraces, null, 2),
+    });
+    expect(yaml).toContain('{{ "{{" }} mul 6 7 }}');
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
   });
 
   it("still renders (with the field checks as a floor) when no digest is supplied", () => {

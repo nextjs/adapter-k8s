@@ -3,6 +3,7 @@ import {
   assertSafeNamespace,
   assertSafeProjectId,
   assertSafeReleaseName,
+  routingServiceResourceNames,
 } from "./emit/templates/utils.js";
 
 export interface ExtensionChainOptions {
@@ -31,6 +32,8 @@ export function generateExtensionChain(options: ExtensionChainOptions): string {
   assertSafeNamespace(namespace);
   assertSafeProjectId(projectId);
 
+  const routingServiceName = routingServiceResourceNames(releaseName).service;
+
   const chain = [
     {
       name: "nextjs-routing",
@@ -38,8 +41,8 @@ export function generateExtensionChain(options: ExtensionChainOptions): string {
       extensions: [
         {
           name: "routing-service",
-          authority: `${releaseName}-routing-service.${namespace}.svc.cluster.local`,
-          service: `projects/${projectId}/global/backendServices/${releaseName}-routing-service`,
+          authority: `${routingServiceName}.${namespace}.svc.cluster.local`,
+          service: `projects/${projectId}/global/backendServices/${routingServiceName}`,
           timeout,
           supportedEvents: ["REQUEST_HEADERS"],
           failOpen: failureModeAllow,

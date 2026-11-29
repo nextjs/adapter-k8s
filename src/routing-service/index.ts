@@ -5,7 +5,11 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { RoutingManifest } from "../types.js";
 import { assertValidRoutingManifest } from "../routing-common.js";
-import { assertSafeNamespace, assertSafeReleaseName } from "../emit/templates/utils.js";
+import {
+  assertSafeNamespace,
+  assertSafeReleaseName,
+  routingServiceResourceNames,
+} from "../emit/templates/utils.js";
 import {
   assertSupportedNextVersion,
   SUPPORTED_NEXT_RELEASE_LINE,
@@ -223,7 +227,7 @@ export function ensureTlsIdentity(): void {
   // inject extra X.509 RDN attributes or SAN entries.
   assertSafeReleaseName(release);
   assertSafeNamespace(namespace);
-  const serviceName = `${release}-routing-service`;
+  const serviceName = routingServiceResourceNames(release).service;
   try {
     mkdirSync(path.dirname(certFile), { recursive: true });
     mkdirSync(path.dirname(keyFile), { recursive: true });

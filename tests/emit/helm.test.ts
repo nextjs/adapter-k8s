@@ -595,7 +595,7 @@ describe("generateHelmChart", () => {
       const content = result[file];
       expect(content).toContain("name: INTERNAL_HEADER_SECRET");
       expect(content).toContain("secretKeyRef:");
-      expect(content).toContain(`name: ${expectedSecretName}`);
+      expect(content).toContain(`name: "${expectedSecretName}"`);
       expect(content).toContain("key: secret");
     }
   });

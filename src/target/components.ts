@@ -22,6 +22,7 @@ import {
   assertSafePoolName,
   assertSafeServiceName,
   assertSafeSecretName,
+  routingServiceResourceNames,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
 import type {
@@ -1276,7 +1277,9 @@ export function envoyNativeRouting(
             })),
             extProc: [
               {
-                backendRefs: [{ name: `${context.releaseName}-routing-service`, port: 8443 }],
+                backendRefs: [
+                  { name: routingServiceResourceNames(context.releaseName).service, port: 8443 },
+                ],
                 processingMode: { request: {} },
                 failOpen: context.failurePolicy === "open",
                 messageTimeout: `${timeoutSeconds}s`,
@@ -1444,7 +1447,7 @@ export function gkeNativeRouting(
           {
             kind: "gcp-backend-service",
             projectId,
-            name: `${context.releaseName}-routing-service`,
+            name: routingServiceResourceNames(context.releaseName).service,
             scope: "global",
           },
           {
@@ -1472,7 +1475,7 @@ export function gkeNativeRouting(
           {
             kind: "gcp-backend-service-shape",
             projectId,
-            name: `${context.releaseName}-routing-service`,
+            name: routingServiceResourceNames(context.releaseName).service,
             loadBalancingScheme: "EXTERNAL_MANAGED",
             requireBackend: true,
           },

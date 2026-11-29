@@ -1,4 +1,9 @@
-import { assertSafeAnnotationName, assertSafeReleaseName, escapeHelmActions } from "./utils.js";
+import {
+  assertSafeAnnotationName,
+  assertSafeReleaseName,
+  escapeHelmActions,
+  routingServiceResourceNames,
+} from "./utils.js";
 
 export function renderRoutingServiceService({
   releaseName,
@@ -26,12 +31,13 @@ export function renderRoutingServiceService({
     }
     return `    ${JSON.stringify(name)}: ${escapeHelmActions(JSON.stringify(value))}`;
   });
+  const routingNames = routingServiceResourceNames(releaseName);
   // Standalone NEG (not the default "ingress" NEG): the ext_proc traffic-extension
   // backend service attaches this NEG so the callout can reach the routing-service pods.
   return `apiVersion: v1
 kind: Service
 metadata:
-  name: ${releaseName}-routing-service
+  name: ${routingNames.service}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service

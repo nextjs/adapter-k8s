@@ -84,6 +84,30 @@ export interface StablePoolResourceNames {
   bcp: string;
 }
 
+export interface RoutingServiceResourceNames {
+  /** Stable routing-service Deployment, Service, and NetworkPolicy name. */
+  deployment: string;
+  service: string;
+  hpa: string;
+  pdb: string;
+  networkPolicy: string;
+  envoyExtensionPolicy: string;
+}
+
+/** Single source of truth for every routing-service resource name across templates and CLI. */
+export function routingServiceResourceNames(releaseName: string): RoutingServiceResourceNames {
+  assertSafeReleaseName(releaseName);
+  const base = sanitizeK8sName(`${releaseName}-routing-service`);
+  return {
+    deployment: base,
+    service: base,
+    hpa: sanitizeK8sName(`${releaseName}-routing-service`, "-hpa"),
+    pdb: sanitizeK8sName(`${releaseName}-routing-service`, "-pdb"),
+    networkPolicy: base,
+    envoyExtensionPolicy: sanitizeK8sName(`${releaseName}-routing-extproc`),
+  };
+}
+
 /** Stable per-pool objects emitted together by renderActiveService. */
 export function stablePoolResourceNames(
   releaseName: string,
@@ -193,8 +217,9 @@ export function findEmittedNameCollision(
     hcps.push(sanitizeK8sName(`${releaseName}-${pool}`, "-hcp"));
   }
   // The routing tier (routing-service-deployment.ts / -service.ts / -hpa.ts).
-  deploymentish.push(`${releaseName}-routing-service`);
-  hpas.push(`${releaseName}-routing-service-hpa`);
+  const routingNames = routingServiceResourceNames(releaseName);
+  deploymentish.push(routingNames.deployment);
+  hpas.push(routingNames.hpa);
 
   buckets.push(["Deployment/Service", deploymentish]);
   buckets.push(["HorizontalPodAutoscaler", hpas]);
@@ -251,8 +276,9 @@ export function findBuildTopologyNameCollision(
     deploymentish.push(sanitizeK8sName(`${releaseName}-${pool}`));
     hcps.push(sanitizeK8sName(`${releaseName}-${pool}`, "-hcp"));
   }
-  deploymentish.push(`${releaseName}-routing-service`);
-  hpas.push(`${releaseName}-routing-service-hpa`);
+  const routingNames = routingServiceResourceNames(releaseName);
+  deploymentish.push(routingNames.deployment);
+  hpas.push(routingNames.hpa);
 
   const buckets: Array<[string, string[]]> = [
     ["Deployment/Service", deploymentish],
@@ -306,10 +332,12 @@ export function findBuildIdNameCollision(
 // ("cannot unmarshal bool into … metadata.labels"). N61 quoted the POOL name at every label
 // and selector for exactly this reason but left the release name bare; every template now
 // quotes it too, which is the fix that also covers names added later.
-const RELEASE_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/;
+// Must start with a lowercase letter `[a-z]` so `${releaseName}-...` is valid everywhere it
+// lands — Kubernetes Services (DNS-1035), GCP global resources (RFC-1035), and Helm names.
+const RELEASE_NAME_RE = /^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/;
 const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const GCP_RESOURCE_NAME_RE = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
-const REGION_RE = /^[a-z0-9-]+$/;
+const REGION_RE = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 // DNS-1123 hostname, optionally with a single left-most wildcard label (`*.example.com`).
 // Lowercase only, no whitespace/quotes — safe to embed in a quoted YAML scalar.
 const HOSTNAME_RE =
@@ -334,19 +362,19 @@ const QUALIFIED_NAME_PART_RE = /^[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?
 const BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$/;
 
 export function assertSafeReleaseName(releaseName: string): void {
-  if (!RELEASE_NAME_RE.test(releaseName)) {
+  if (typeof releaseName !== "string" || !RELEASE_NAME_RE.test(releaseName)) {
     throw new Error(
-      `Invalid releaseName "${releaseName}": must match ${RELEASE_NAME_RE} ` +
+      `Invalid releaseName ${JSON.stringify(releaseName)}: must match ${RELEASE_NAME_RE} ` +
         `(lowercase letters, digits, and hyphens only, max 40 chars, ` +
-        `must start and end with a letter or digit).`,
+        `must start with a letter and end with a letter or digit).`,
     );
   }
 }
 
 export function assertSafeHostname(hostname: string): void {
-  if (hostname.length > 253 || !HOSTNAME_RE.test(hostname)) {
+  if (typeof hostname !== "string" || hostname.length > 253 || !HOSTNAME_RE.test(hostname)) {
     throw new Error(
-      `Invalid hostname "${hostname}": must be a DNS-1123 hostname ` +
+      `Invalid hostname ${JSON.stringify(hostname)}: must be a DNS-1123 hostname ` +
         `(optionally wildcard-prefixed like "*.example.com").`,
     );
   }
@@ -362,9 +390,9 @@ export function assertSafeHostname(hostname: string): void {
 export const UNCONFIGURED_IMAGE_REGISTRY = "REGISTRY";
 
 export function assertSafeImageRegistry(registry: string): void {
-  if (registry.length > 255 || !IMAGE_REGISTRY_RE.test(registry)) {
+  if (typeof registry !== "string" || registry.length > 255 || !IMAGE_REGISTRY_RE.test(registry)) {
     throw new Error(
-      `Invalid image registry "${registry}": must be a lowercase registry/repository ` +
+      `Invalid image registry ${JSON.stringify(registry)}: must be a lowercase registry/repository ` +
         `path (e.g. "us-central1-docker.pkg.dev/my-project/nextjs"), no tag or scheme.`,
     );
   }
@@ -377,9 +405,9 @@ const IMAGE_REFERENCE_RE =
   /^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(\/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9._-]{1,128})?(@sha256:[a-f0-9]{64})?$/;
 
 export function assertSafeImageReference(image: string): void {
-  if (image.length > 512 || !IMAGE_REFERENCE_RE.test(image)) {
+  if (typeof image !== "string" || image.length > 512 || !IMAGE_REFERENCE_RE.test(image)) {
     throw new Error(
-      `Invalid image reference "${image}": must be a plain OCI reference ` +
+      `Invalid image reference ${JSON.stringify(image)}: must be a plain OCI reference ` +
         `(e.g. "us-central1-docker.pkg.dev/p/r/nextjs-app-ssr:build1" or the same with ` +
         `"@sha256:<64 hex>"), with no scheme, quotes, or whitespace.`,
     );
@@ -387,9 +415,9 @@ export function assertSafeImageReference(image: string): void {
 }
 
 export function assertSafeBuildId(buildId: string): void {
-  if (!BUILD_ID_RE.test(buildId)) {
+  if (typeof buildId !== "string" || !BUILD_ID_RE.test(buildId)) {
     throw new Error(
-      `Invalid buildId "${buildId}": must match ${BUILD_ID_RE} ` +
+      `Invalid buildId ${JSON.stringify(buildId)}: must match ${BUILD_ID_RE} ` +
         `(letters, digits, ".", "_", "-" only, max 128 chars). ` +
         `If you set generateBuildId() in next.config, restrict its output to this charset.`,
     );
@@ -457,12 +485,12 @@ export function assertSafeAnnotationName(name: unknown): asserts name is string 
   }
 }
 
-/** Parse an IPv4/IPv6 CIDR and enforce the address family's prefix bounds. */
+/** Parse an IPv4/IPv6 CIDR and enforce canonical non-leading-zero prefix bounds. */
 export function assertSafeCidr(cidr: unknown, where = "CIDR"): asserts cidr is string {
   if (typeof cidr !== "string" || cidr.includes("%")) {
     throw new Error(`Invalid ${where} ${JSON.stringify(cidr)}: expected an IPv4 or IPv6 CIDR.`);
   }
-  const match = /^(.+)\/([0-9]{1,3})$/.exec(cidr);
+  const match = /^(.+)\/(0|[1-9][0-9]{0,2})$/.exec(cidr);
   const family = match ? isIP(match[1]!) : 0;
   const prefix = match ? Number(match[2]) : -1;
   const maxPrefix = family === 4 ? 32 : family === 6 ? 128 : -1;
@@ -477,6 +505,9 @@ export function assertSafeCidr(cidr: unknown, where = "CIDR"): asserts cidr is s
 // control character silently folds. Reject at manifest time — the earliest point
 // all pathnames pass through — rather than at each sink.
 export function assertSafePathname(pathname: string): void {
+  if (typeof pathname !== "string") {
+    throw new Error(`Unsafe pathname ${JSON.stringify(pathname)}: expected a string.`);
+  }
   // eslint-disable-next-line no-control-regex
   if (/["\\\x00-\x1f\x7f]/.test(pathname)) {
     throw new Error(
@@ -667,18 +698,18 @@ export function assertSafeYamlScalar(value: string, field: string): void {
 }
 
 export function assertSafeBucketName(bucket: string): void {
-  if (!BUCKET_RE.test(bucket)) {
+  if (typeof bucket !== "string" || !BUCKET_RE.test(bucket)) {
     throw new Error(
-      `Invalid bucket name "${bucket}": must match ${BUCKET_RE} ` +
+      `Invalid bucket name ${JSON.stringify(bucket)}: must match ${BUCKET_RE} ` +
         `(lowercase letters, digits, ".", "_", "-" only, 3-63 chars).`,
     );
   }
 }
 
 export function assertSafeProjectId(projectId: string): void {
-  if (!PROJECT_ID_RE.test(projectId)) {
+  if (typeof projectId !== "string" || !PROJECT_ID_RE.test(projectId)) {
     throw new Error(
-      `Invalid projectId "${projectId}": must be a valid GCP project id ` +
+      `Invalid projectId ${JSON.stringify(projectId)}: must be a valid GCP project id ` +
         `(${PROJECT_ID_RE}: 6-30 chars, starts with a letter, lowercase letters/digits/hyphens).`,
     );
   }
@@ -698,10 +729,10 @@ export function assertSafeGcpResourceName(
 }
 
 export function assertSafeRegion(region: string): void {
-  if (!REGION_RE.test(region)) {
+  if (typeof region !== "string" || !REGION_RE.test(region)) {
     throw new Error(
-      `Invalid region "${region}": must match ${REGION_RE} ` +
-        `(lowercase letters, digits, and hyphens only).`,
+      `Invalid region ${JSON.stringify(region)}: must match ${REGION_RE} ` +
+        `(lowercase letters, digits, and hyphens only, starting with a letter).`,
     );
   }
 }
@@ -844,9 +875,9 @@ const POOL_NAME_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
 // tighter 40-char cap (and the combined release+pool arithmetic) lives in validateConfig,
 // whose error message spells out why. Keeping this one loose lets that message win.
 export function assertSafePoolName(poolName: string): void {
-  if (poolName.length > 63 || !POOL_NAME_RE.test(poolName)) {
+  if (typeof poolName !== "string" || poolName.length > 63 || !POOL_NAME_RE.test(poolName)) {
     throw new Error(
-      `Invalid pool name "${poolName}": must match ${POOL_NAME_RE} (lowercase letters, ` +
+      `Invalid pool name ${JSON.stringify(poolName)}: must match ${POOL_NAME_RE} (lowercase letters, ` +
         `digits and hyphens; must start and end with a letter or digit), max 63 chars.`,
     );
   }
@@ -854,11 +885,20 @@ export function assertSafePoolName(poolName: string): void {
 
 /** Target component name emitted into pod env and bounded OTEL attributes. */
 export function assertSafeTelemetryProviderName(providerName: string): void {
-  if (!/^[a-z][a-z0-9-]{0,62}$/.test(providerName)) {
+  if (typeof providerName !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(providerName)) {
     throw new Error(
       `Invalid telemetry provider name ${JSON.stringify(providerName)}: expected a target ` +
         `component name (lowercase letters, digits and hyphens, max 63 characters).`,
     );
+  }
+}
+
+export function assertSafeNodeArchitecture(
+  arch: unknown,
+  field = "nodeArchitecture",
+): asserts arch is "amd64" | "arm64" {
+  if (arch !== "amd64" && arch !== "arm64") {
+    throw new Error(`Invalid ${field} ${JSON.stringify(arch)}: expected "amd64" or "arm64".`);
   }
 }
 

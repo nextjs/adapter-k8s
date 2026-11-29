@@ -21,7 +21,7 @@ export function renderChartYaml({ name, version }: { name: string; version: stri
     );
   }
   return `apiVersion: v2
-name: ${name}
+name: "${name}"
 description: Next.js application deployed via @next-community/adapter-k8s
 version: ${version}
 appVersion: "${version}"

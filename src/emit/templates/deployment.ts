@@ -6,6 +6,7 @@ import {
   sanitizeK8sName,
   assertSafeBuildId,
   assertSafeImageReference,
+  assertSafeNodeArchitecture,
   assertSafePoolName,
   assertSafeProbePath,
   assertSafeQuantity,
@@ -200,6 +201,7 @@ export function renderDeployment({
   if (imageDigest !== undefined) assertSafeImageDigest(imageDigest);
   if (replicas !== undefined) assertSafeReplicaCount(replicas, "replicas");
   if (providerName !== undefined) assertSafeTelemetryProviderName(providerName);
+  assertSafeNodeArchitecture(nodeArchitecture);
   const normalizedDistDir = normalizeNextDistDir(distDir);
   const cacheMountPath = path.posix.join("/app", normalizedDistDir, "cache");
 
@@ -534,7 +536,7 @@ ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / r
             # and ephemeral: correct (if unshared) degradation, never durable state. It
             # grows without bound in that fallback, hence the sizeLimit below.
             - name: next-cache
-              mountPath: ${JSON.stringify(cacheMountPath)}
+              mountPath: ${escapeHelmActions(JSON.stringify(cacheMountPath))}
           # N71. Probe timings are explicit, not inherited. The HTTP listener only comes up
           # at the END of startPoolServer (after .env loading and awaited instrumentation
           # registration), so everything before listen() is connection-refused: with the

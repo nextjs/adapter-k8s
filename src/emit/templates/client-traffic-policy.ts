@@ -32,7 +32,7 @@ metadata:
   name: ${sanitizeK8sName(`${releaseName}-client-traffic`)}
   labels:
     app.kubernetes.io/managed-by: adapter-k8s
-    app.kubernetes.io/instance: ${releaseName}
+    app.kubernetes.io/instance: "${releaseName}"
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io

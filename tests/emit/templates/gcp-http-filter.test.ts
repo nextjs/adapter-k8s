@@ -74,9 +74,10 @@ describe("renderCdnFilter", () => {
     );
   });
 
-  it("sanitizes the filter name", () => {
-    const out = renderCdnFilter({ releaseName: "0-weird" });
-    expect(out).toContain("name: b-0-weird-cdn");
+  it("rejects leading-digit releaseName and sanitizes valid names", () => {
+    expect(() => renderCdnFilter({ releaseName: "0-weird" })).toThrow(/Invalid releaseName/);
+    const out = renderCdnFilter({ releaseName: "my-app" });
+    expect(out).toContain("name: my-app-cdn");
   });
 
   // -------------------------------------------------------------------------

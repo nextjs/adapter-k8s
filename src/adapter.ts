@@ -834,17 +834,26 @@ function deriveReleaseName(projectDir: string): string {
   const infra = existsSync(infraPath)
     ? (readJsonFile(infraPath, "infrastructure.json") as { releaseName?: string })
     : {};
-  return (
-    infra.releaseName ??
-    (path
-      .basename(projectDir)
+  if (infra.releaseName) return infra.releaseName;
+  const rawBase = path.basename(projectDir);
+  let derived =
+    rawBase
       .toLowerCase()
       .replace(/[^a-z0-9]/g, "-")
       // Cap BEFORE stripping edge hyphens — the slice can land on one.
       .slice(0, 40)
-      .replace(/^-+|-+$/g, "") ||
-      "nextjs")
-  );
+      .replace(/^-+|-+$/g, "") || "nextjs";
+  // Kubernetes Services (DNS-1035) and GCP global resources require a leading letter.
+  if (!/^[a-z]/.test(derived)) {
+    const prefixed = `app-${derived}`.slice(0, 40).replace(/-+$/, "");
+    console.warn(
+      `[adapter-k8s] Derived releaseName "${derived}" from directory "${rawBase}" starts with a digit; ` +
+        `prefixing to "${prefixed}" so Kubernetes Services and GCP resources stay valid. ` +
+        `Set an explicit releaseName via \`adapter-k8s init\` or infrastructure.json to override.`,
+    );
+    derived = prefixed;
+  }
+  return derived;
 }
 
 // Internal dispatch secret (routing service ↔ pools). N50 (review #20): emit.helm.ts used

@@ -31,7 +31,7 @@ kind: ConfigMap
 metadata:
   name: ${retentionName(release, inventory.buildId)}
   labels:
-    app.kubernetes.io/name: ${release}
+    app.kubernetes.io/name: "${release}"
     app.kubernetes.io/component: retained-build-inventory
   annotations:
     helm.sh/resource-policy: keep

@@ -20,6 +20,7 @@ export const VALKEY_CA_KEY = "ca";
  * the vars unset and the pool falls back to Next's in-process handler — never a startup failure.
  */
 export function renderValkeyEnv(releaseName: string, indent: string): string {
+  assertSafeReleaseName(releaseName);
   const secret = `${releaseName}-${VALKEY_SECRET_NAME}`;
   return `${indent}- name: VALKEY_URL
 ${indent}  valueFrom:
@@ -54,6 +55,9 @@ export function renderValkeySecret({
   ca?: string;
 }): string {
   assertSafeReleaseName(releaseName);
+  if (typeof url !== "string" || url.length === 0) {
+    throw new Error(`Invalid Valkey url ${JSON.stringify(url)}: expected a non-empty string.`);
+  }
   const entries: [string, string][] = [[VALKEY_URL_KEY, url]];
   if (password) entries.push([VALKEY_AUTH_KEY, password]);
   if (ca) entries.push([VALKEY_CA_KEY, ca]);

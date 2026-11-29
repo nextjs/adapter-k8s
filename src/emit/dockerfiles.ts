@@ -1,5 +1,6 @@
 // src/emit/dockerfiles.ts
 import { DEFAULT_TARGET_PLATFORM, targetNodeCpu, type TargetPlatform } from "../target-platform.js";
+import { assertSafeBuildId, assertSafePoolName } from "./templates/utils.js";
 
 // Node 24 is the tested runtime and required image: scoped regexp modifiers preserve Next's
 // split custom-route/filesystem-route case policy across @next/routing's single global flag.
@@ -96,6 +97,7 @@ export function generateDockerfile({
   installSharpVersion?: string;
   middleCache?: boolean;
 }): string {
+  assertSafeBuildId(buildId);
   // `=== undefined` (not falsy): an EMPTY version string must reach the validator, which
   // rejects it, rather than silently skipping the install step.
   const sharpInstall =
@@ -132,6 +134,8 @@ export function generatePoolDockerfile({
   installSharpVersion?: string;
   middleCache?: boolean;
 }): string {
+  assertSafePoolName(poolName);
+  assertSafeBuildId(buildId);
   // `=== undefined` (not falsy): an EMPTY version string must reach the validator, which
   // rejects it, rather than silently skipping the install step.
   const sharpInstall =
@@ -162,6 +166,7 @@ export function generatePoolBaseDockerfile({
   installSharpVersion?: string;
   middleCache?: boolean;
 }): string {
+  assertSafeBuildId(buildId);
   const sharpInstall =
     installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
   return `${middleCacheBuild("content", middleCache)}FROM ${baseImageRef()}
@@ -186,6 +191,8 @@ export function generateLayeredPoolDockerfile({
   poolName: string;
   buildId: string;
 }): string {
+  assertSafePoolName(poolName);
+  assertSafeBuildId(buildId);
   return `ARG POOL_BASE_IMAGE=localhost/adapter-k8s-pool-base-required--update-cli:latest
 FROM \${POOL_BASE_IMAGE}
 COPY --chown=node:node context/ .
@@ -199,6 +206,7 @@ CMD ["node", "pool-server.cjs"]
 }
 
 export function generateRoutingServiceDockerfile({ buildId }: { buildId: string }): string {
+  assertSafeBuildId(buildId);
   // GCP ext_proc callouts reach the routing service over HTTP/2 *with TLS* (a plaintext
   // gRPC health check still passes, which is why an h2c server looks healthy but the
   // callout silently fails). The cert is NOT baked into the image: the routing service

@@ -40,7 +40,7 @@ export function renderRetentionCleanup(options: {
       : `{{ with ${pool}.image.digest }}@{{ . }}{{ else }}:${buildId}{{ end }}`);
   const metadata = `  name: ${name}
   labels:
-    app.kubernetes.io/name: ${releaseName}
+    app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: retention-cleanup`;
   return `apiVersion: v1
 kind: ServiceAccount
@@ -100,7 +100,7 @@ spec:
       template:
         metadata:
           labels:
-            app.kubernetes.io/name: ${releaseName}
+            app.kubernetes.io/name: "${releaseName}"
             app.kubernetes.io/component: retention-cleanup
         spec:
           serviceAccountName: ${name}

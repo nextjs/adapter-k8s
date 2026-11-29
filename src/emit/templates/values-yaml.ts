@@ -56,6 +56,12 @@ export function renderValuesYaml({
   // out of `next.config`/the build and lands in helm values that the templates splice into
   // rendered YAML with no escaping of their own.
   assertSafeBuildId(buildId);
+  if (typeof nextVersion !== "string" || nextVersion.length === 0) {
+    throw new Error(
+      `Invalid nextVersion ${JSON.stringify(nextVersion)}: expected a non-empty string.`,
+    );
+  }
+  if (defaultPool !== undefined) assertSafePoolName(defaultPool);
   // See UNCONFIGURED_IMAGE_REGISTRY: adapter.ts's own "not configured yet" literal, which
   // deploy replaces via `--set`. Exempted by identity so the guard stays strict for every
   // real value.

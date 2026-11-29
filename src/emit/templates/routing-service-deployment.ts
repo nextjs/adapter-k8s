@@ -3,11 +3,13 @@ import {
   sanitizeK8sName,
   assertSafeBuildId,
   assertSafeImageRegistry,
+  assertSafeNodeArchitecture,
   assertSafeQuantity,
   assertSafeReleaseName,
   assertSafeTelemetryProviderName,
   UNCONFIGURED_IMAGE_REGISTRY,
   routingManifestSnapshotName as routingManifestSnapshotNameFor,
+  routingServiceResourceNames,
   renderImagePullSecrets,
   renderUserEnvBlocks,
   escapeHelmActions,
@@ -114,6 +116,18 @@ export function renderRoutingServiceDeployment({
   if (imageRegistry !== UNCONFIGURED_IMAGE_REGISTRY) assertSafeImageRegistry(imageRegistry);
   if (imageDigest !== undefined) assertSafeImageDigest(imageDigest);
   if (providerName !== undefined) assertSafeTelemetryProviderName(providerName);
+  assertSafeNodeArchitecture(nodeArchitecture);
+  if (transport !== "tls" && transport !== "h2c") {
+    throw new Error(
+      `Invalid routingService transport ${JSON.stringify(transport)}: expected "tls" or "h2c".`,
+    );
+  }
+  if (failOpen !== undefined && typeof failOpen !== "boolean") {
+    throw new Error(
+      `Invalid routingService failOpen ${JSON.stringify(failOpen)}: expected a boolean.`,
+    );
+  }
+  const routingNames = routingServiceResourceNames(releaseName);
 
   const safeBuildId = sanitizeK8sName(buildId);
   const cpuReq = resources?.cpu ?? DEFAULT_ROUTING_RESOURCES.cpu;
@@ -132,10 +146,13 @@ export function renderRoutingServiceDeployment({
   assertSafeQuantity(memReq, "routingService.resources.memory");
   assertSafeQuantity(cpuLim, "routingService.resources.cpuLimit");
   assertSafeQuantity(memLim, "routingService.resources.memoryLimit");
-  if (requestTimeoutMs !== undefined && !Number.isInteger(requestTimeoutMs)) {
+  if (
+    requestTimeoutMs !== undefined &&
+    (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 0)
+  ) {
     throw new Error(
       `Invalid routingService.requestTimeoutMs ${JSON.stringify(requestTimeoutMs)}: expected ` +
-        `an integer number of milliseconds (it is interpolated into a pod env value).`,
+        `a non-negative integer number of milliseconds (it is interpolated into a pod env value).`,
     );
   }
 
@@ -175,7 +192,7 @@ export function renderRoutingServiceDeployment({
   return `apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ${releaseName}-routing-service
+  name: ${routingNames.deployment}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service
@@ -351,7 +368,7 @@ ${retention ? retentionVolume(releaseName) : ""}        - name: routing-manifest
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: ${releaseName}-routing-service-pdb
+  name: ${routingNames.pdb}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service

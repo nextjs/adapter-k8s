@@ -17,7 +17,6 @@ import {
 import { renderRoutingServiceDeployment } from "./templates/routing-service-deployment.js";
 import { renderRoutingServiceService } from "./templates/routing-service-service.js";
 import { renderRoutingServiceHPA } from "./templates/routing-service-hpa.js";
-import { routeExtDocumentDigest } from "./templates/route-ext-configmap.js";
 import { renderNetworkPolicies } from "./templates/network-policy.js";
 import { resolveProvider } from "../providers/index.js";
 import { gkeProvider } from "../providers/gke.js";
@@ -51,7 +50,7 @@ export const SECRET_CHART_FILES: ReadonlySet<string> = new Set([
  * assertCacheKeyClassification — a new file is a loud build failure, not a silent downgrade.
  */
 export function assertSecretChartFilesComplete(files: Record<string, string>): void {
-  const declaresSecret = (body: string): boolean => /^kind: Secret$/m.test(body);
+  const declaresSecret = (body: string): boolean => /^kind:\s*["']?Secret["']?\s*$/m.test(body);
   for (const [name, body] of Object.entries(files)) {
     if (!name.startsWith("templates/")) continue;
     if (declaresSecret(body) && !SECRET_CHART_FILES.has(name)) {
@@ -432,7 +431,6 @@ export function generateHelmChart({
           ...(executorProjectId ? { executorProjectId } : {}),
           ...(registration?.kind === "gcp-traffic-extension-v1" ? { registration } : {}),
           extensionChainJson,
-          routeExtDocumentDigest,
           routingFailOpen,
           ...(config.routingService?.requestTimeoutMs !== undefined
             ? { requestTimeoutMs: config.routingService.requestTimeoutMs }
