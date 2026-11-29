@@ -74,12 +74,19 @@ afterEach(() => {
   }
 });
 
-const writeFile = (rel: string, content = "x") => {
+const writeFile = (rel: string, content: string | Buffer = "x") => {
   const abs = path.join(projectDir, rel);
   mkdirSync(path.dirname(abs), { recursive: true });
   writeFileSync(abs, content);
   return abs;
 };
+
+function linuxAmd64Elf(): Buffer {
+  const header = Buffer.alloc(64);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]); // ELF64, little-endian, version 1
+  header.writeUInt16LE(0x3e, 18); // x86_64
+  return header;
+}
 
 /**
  * A minimal but realistic build output tree: one app page handler, its traced chunk, the
@@ -324,7 +331,7 @@ describe("pool build context staging", () => {
         `node_modules/${pkg}/package.json`,
         JSON.stringify({ name: pkg, version: "1.0.0" }),
       );
-      writeFile(`node_modules/${pkg}/lib/sharp.node`, "linux-binary");
+      writeFile(`node_modules/${pkg}/lib/sharp.node`, linuxAmd64Elf());
     }
     // A prerendered document plus the `.meta` sibling the manifest does not carry — the PPR
     // fs-mirror seed reads it, so "the .html shipped" is not enough (prerenderSiblingFiles).
@@ -428,7 +435,7 @@ describe("pool build context staging", () => {
   it("drops traced Sharp packages for other platforms but retains the selected Linux pair", async () => {
     seedProject();
     const darwin = writeFile("node_modules/@img/sharp-darwin-arm64/lib/sharp.node", "darwin");
-    const linux = writeFile("node_modules/@img/sharp-linux-x64/lib/sharp.node", "linux");
+    const linux = writeFile("node_modules/@img/sharp-linux-x64/lib/sharp.node", linuxAmd64Elf());
 
     await build({
       handlerAssets: {

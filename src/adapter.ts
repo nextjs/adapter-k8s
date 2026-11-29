@@ -14,7 +14,9 @@ import {
 import {
   constants,
   existsSync,
+  lstatSync,
   readFileSync,
+  realpathSync,
   statSync,
   appendFileSync,
   writeFileSync,
@@ -35,7 +37,11 @@ import { compileTarget } from "./target/index.js";
 import { resolveConfiguredTarget } from "./target/legacy.js";
 import { fingerprintCompositionPlan } from "./composition-plan/index.js";
 import { assertSupportedNextVersion } from "./next-runtime/version.js";
-import { infrastructurePath, outputDirName } from "./cli/infrastructure-validation.js";
+import {
+  infrastructurePath,
+  outputDirName,
+  stateFileName,
+} from "./cli/infrastructure-validation.js";
 import { targetPlatform, type TargetPlatform } from "./target-platform.js";
 import {
   assertStagedNativeArtifactsTargetPlatform,
@@ -234,6 +240,10 @@ async function writeOutputFile(
   const fullPath = path.join(projectDir, baseDir, relativePath);
   await mkdir(path.dirname(fullPath), { recursive: true });
   await writeFile(fullPath, content, mode === undefined ? "utf-8" : { encoding: "utf-8", mode });
+  // writeFile's mode applies at creation only; tighten explicitly when overwriting an existing file.
+  if (mode !== undefined) {
+    await chmod(fullPath, mode);
+  }
 }
 
 // Resolve and copy .next/node_modules/ — Turbopack creates symlinks to
@@ -326,9 +336,12 @@ export function assetDestPath(
   repoRootRelativeKey: string,
   absAsset: string,
 ): string {
-  const abs = path.isAbsolute(absAsset) ? absAsset : path.resolve(projectDir, absAsset);
-  if (abs === projectDir || abs.startsWith(projectDir + path.sep)) {
-    return path.relative(projectDir, abs);
+  const normalizedProjectDir = path.resolve(projectDir);
+  const abs = path.isAbsolute(absAsset)
+    ? path.resolve(absAsset)
+    : path.resolve(normalizedProjectDir, absAsset);
+  if (abs === normalizedProjectDir || abs.startsWith(normalizedProjectDir + path.sep)) {
+    return path.relative(normalizedProjectDir, abs);
   }
   if (!escapesContext(repoRootRelativeKey)) return path.normalize(repoRootRelativeKey);
 
@@ -409,8 +422,22 @@ function assertStagedWithin(stageDir: string, absDest: string, destRelativePath:
  * 2026-07-30: eight consecutive deploys refused by the guard, staged manifest two days
  * older than its build.
  */
+const RESERVED_CONTEXT_FILES = new Set([
+  "package.json",
+  "pool-server.cjs",
+  "routing-service.cjs",
+  "retention-cleanup.cjs",
+  "Dockerfile",
+  ".dockerignore",
+]);
+
 function isReservedContextDest(relDest: string): boolean {
-  return relDest === "config" || relDest.startsWith("config/");
+  const normalized = path.normalize(relDest).split(path.sep).join("/");
+  return (
+    normalized === "config" ||
+    normalized.startsWith("config/") ||
+    RESERVED_CONTEXT_FILES.has(normalized)
+  );
 }
 
 /**
@@ -567,12 +594,10 @@ export function resolveSharpDepDir(dep: string, projectDir: string): string | un
     // have this platform package installed while another root's does.
     for (const fromFile of fromFiles) {
       try {
-        const sharpDir = resolveSharpDepDir("sharp", projectDir);
-        if (!sharpDir) break;
+        const sharpDir = resolvePackageDirFromFiles("sharp", [fromFile]);
+        if (!sharpDir) continue;
         const sibling = path.join(sharpDir, "..", ...dep.split("/"));
         if (existsSync(path.join(sibling, "package.json"))) return sibling;
-        void fromFile;
-        break;
       } catch {
         // try the next resolution root
       }
@@ -802,8 +827,7 @@ export async function stageSharpRuntimePackages(
     await stagePackageTree(projectDir, "sharp", sharpJsDir, poolName, isShared);
     return { staged: true };
   }
-  const sharpDir = resolveDep("sharp", projectDir);
-  const sharpPkgJson = sharpDir ? path.join(sharpDir, "package.json") : undefined;
+  const sharpPkgJson = sharpJsDir ? path.join(sharpJsDir, "package.json") : undefined;
   if (sharpPkgJson && existsSync(sharpPkgJson)) {
     try {
       const version = (JSON.parse(readFileSync(sharpPkgJson, "utf-8")) as { version?: unknown })
@@ -971,20 +995,26 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       for (const p of configPaths) {
         if (existsSync(p)) {
+          let mod: { default?: unknown };
           try {
-            const mod = await import(pathToFileURL(p).href);
-            const exported = mod.default;
-            if (exported && typeof exported === "object") {
-              config = exported.config || exported;
-              break;
-            }
-            console.warn(
-              `[adapter-k8s] ${p} loaded but has no usable default export (expected an object ` +
-                `or a createK8sAdapter() instance); ignoring it.`,
-            );
+            mod = (await import(pathToFileURL(p).href)) as { default?: unknown };
           } catch (err) {
-            console.error(`Failed to load config from ${p}:`, err);
+            throw new Error(
+              `[adapter-k8s] Failed to load adapter config from ${p}: ` +
+                `${err instanceof Error ? err.message : String(err)}`,
+              { cause: err },
+            );
           }
+          const exported = mod.default;
+          if (exported && typeof exported === "object" && !Array.isArray(exported)) {
+            config =
+              (exported as { config?: K8sAdapterConfig }).config ?? (exported as K8sAdapterConfig);
+            break;
+          }
+          throw new Error(
+            `[adapter-k8s] ${p} loaded but has no usable default export ` +
+              `(expected a config object or a createK8sAdapter() instance).`,
+          );
         }
       }
 
@@ -1049,7 +1079,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // Next can invoke `next build apps/site` from a workspace root. The adapter contract's
       // projectDir is the application root; cwd belongs to the caller and may be another package.
       // The fallback keeps direct unit harnesses written against the early canary API working.
-      const projectDir = ctx.projectDir ?? process.cwd();
+      const projectDir = path.resolve(ctx.projectDir ?? process.cwd());
       const cfg = await ensureConfig(projectDir);
 
       // N14: `deploymentId` (Next's skew protection) makes Next return a CONSTANT build id
@@ -1118,7 +1148,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             if (typeof userId === "string" && userId.length > 0) return userId;
           }
           const timestamp = Date.now().toString(36);
-          const random = Math.random().toString(36).slice(2, 8);
+          const random = randomBytes(4).toString("hex");
           return `b${timestamp}${random}`;
         },
       };
@@ -1326,11 +1356,12 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       const {
         routing,
         outputs,
-        projectDir,
+        projectDir: rawProjectDir,
         config: nextConfig,
         buildId: ctxBuildId,
         nextVersion,
       } = ctx;
+      const projectDir = path.resolve(rawProjectDir);
       // Runtime startup repeats this check as a skew/tamper defense, but an unsupported build
       // must fail before the adapter emits or stages any deployment artifact.
       assertSupportedNextVersion(nextVersion, "Next.js build output");
@@ -1343,14 +1374,14 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // and pod scheduling must all describe the same platform; reading the env independently
       // at deploy time allowed an arm64 image to carry amd64 native bindings.
       const imageTargetPlatform = targetPlatform();
-      const repoRoot = (ctx as { repoRoot?: string }).repoRoot ?? projectDir;
+      const repoRoot = path.resolve((ctx as { repoRoot?: string }).repoRoot ?? projectDir);
       // N50 (review #33): `.next` was hardcoded at every staging site, and each site was
       // guarded by `existsSync`, so a custom `distDir` staged NOTHING (no Turbopack chunks,
       // no `.next/node_modules` externals) and the pool image could not load a single
       // handler — silently, with a green build. Everything below uses ctx.distDir.
       // `distDirRel` is the project-relative form: it is the path INSIDE the image, because
       // handler filePaths are staged as `path.relative(projectDir, …)`.
-      const distDir = (ctx as { distDir?: string }).distDir ?? path.join(projectDir, ".next");
+      const distDir = path.resolve(projectDir, (ctx as { distDir?: string }).distDir ?? ".next");
       const distDirRel = path.relative(projectDir, distDir);
       // S20 (SECURITY). Every staging destination below is built as
       // `<stageDir>/${distDirRel}`, and `path.relative` happily returns `../…` for a
@@ -1410,13 +1441,14 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // matching a message prefix; a reworded message would have no-op'd the guard).
       let previousBuildId: string | null = null;
       try {
-        const statePath = path.join(projectDir, ".k8s-adapter", "state.json");
+        const stateFile = stateFileName();
+        const statePath = path.join(projectDir, ".k8s-adapter", stateFile);
         if (existsSync(statePath)) {
-          const state = readJsonFile(statePath, "deploy state (state.json)");
+          const state = readJsonFile(statePath, `deploy state (${stateFile})`);
           if (typeof state.buildId === "string") previousBuildId = state.buildId;
         }
       } catch {
-        // Unreadable/corrupt state.json: ignore — the deploy-side check is authoritative.
+        // Unreadable/corrupt state file: ignore — the deploy-side check is authoritative.
       }
       if (previousBuildId !== null) {
         const collision = findBuildIdNameCollision(
@@ -1458,14 +1490,30 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         );
       }
 
-      // Regenerate the Helm chart from a clean slate. Chart files are named per
-      // pool/build; without wiping, a removed pool's Deployment/Service or a
-      // stale template from a prior build survives and gets re-applied by the
-      // next `helm upgrade`. Only the generated chart dir is cleared — staged
-      // build contexts and injected previous-build templates live elsewhere and
-      // are managed by their own steps.
-      const chartDir = path.join(projectDir, OUTPUT_DIR(), "chart");
+      // Regenerate the Helm chart and optional build outputs from a clean slate. Chart files
+      // are named per pool/build; without wiping, a removed pool's Deployment/Service or a
+      // stale optional artifact from a prior build (composition-plan.json, extension-chains.json,
+      // retained-build-inventory.json, build-metadata.json, stale strategy dirs) survives and
+      // can mislead deploy/emit or get re-applied by `helm upgrade`. Removing build-metadata.json
+      // up front and writing it last ensures a failed build never advertises partial outputs.
+      const absOutputDir = path.join(projectDir, OUTPUT_DIR());
+      const chartDir = path.join(absOutputDir, "chart");
       if (existsSync(chartDir)) await rm(chartDir, { recursive: true, force: true });
+      for (const staleFile of [
+        "build-metadata.json",
+        "composition-plan.json",
+        "extension-chains.json",
+        "retained-build-inventory.json",
+      ]) {
+        await rm(path.join(absOutputDir, staleFile), { force: true });
+      }
+      if (existsSync(absOutputDir)) {
+        for (const entry of await readdir(absOutputDir)) {
+          if (entry.startsWith("pool-manifest-") && entry.endsWith(".json")) {
+            await rm(path.join(absOutputDir, entry), { force: true });
+          }
+        }
+      }
 
       // In a monorepo the tracing root (repoRoot) sits above the app dir (projectDir).
       // Traced assets under projectDir are re-based correctly (see assetDestPath), and
@@ -1672,6 +1720,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               pools: [...pools.keys()],
               defaultPool: configuredDefaultPool,
               failurePolicy: failureModeAllow ? "open" : "closed",
+              ...(cfg.routingService?.requestTimeoutMs !== undefined
+                ? { routingRequestTimeoutMs: cfg.routingService.requestTimeoutMs }
+                : {}),
               cache: !cfg.cache?.enabled
                 ? "none"
                 : cfg.cache.url
@@ -1736,6 +1787,11 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         );
       }
 
+      // Deterministic per build (see deriveInternalSecret) — a re-emit of the same build
+      // must produce the same chart, and must not rotate the secret out from under the
+      // pods that are currently serving.
+      const internalSecret = await deriveInternalSecret(projectDir, releaseName, buildId);
+
       const helmFiles = generateHelmChart({
         pools,
         buildId,
@@ -1751,10 +1807,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           ...(infra.projectId ? { projectId: infra.projectId } : {}),
           ...(infra.region ? { region: infra.region } : {}),
         },
-        // Deterministic per build (see deriveInternalSecret) — a re-emit of the same build
-        // must produce the same chart, and must not rotate the secret out from under the
-        // pods that are currently serving.
-        internalSecret: await deriveInternalSecret(projectDir, releaseName, buildId),
+        internalSecret,
         ...(deploymentId !== undefined ? { deploymentId } : {}),
         ...(compiledTarget ? { compiledTarget } : {}),
         // N72: no `imageDigests` here, deliberately. `next build` runs BEFORE `docker
@@ -1768,7 +1821,10 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       if (cfg.retention?.enabled) {
         const referencesPath = path.join(distDir, "server/server-reference-manifest.json");
         const references = existsSync(referencesPath)
-          ? JSON.parse(readFileSync(referencesPath, "utf8"))
+          ? (readJsonFile(referencesPath, "server-reference-manifest.json") as {
+              node?: Record<string, unknown>;
+              edge?: Record<string, unknown>;
+            })
           : {};
         const inventory = {
           buildId,
@@ -1793,7 +1849,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         helmFiles["templates/retained-build-inventory.yaml"] = renderRetentionInventory(
           releaseName,
           inventory,
-          await deriveInternalSecret(projectDir, releaseName, buildId),
+          internalSecret,
         );
         await writeOutputFile(
           projectDir,
@@ -1858,8 +1914,8 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Whether Next is actually configured to use the adapter's Valkey INCREMENTAL cache
       // handler for this build. ctx.config is the loaded next.config WITH modifyConfig
-      // applied, so this is the authoritative answer — it accounts for the edge-middleware
-      // skip, an app-provided cacheHandler, and the case where modifyConfig never ran.
+      // applied, so this is the authoritative answer — it accounts for an app-provided
+      // cacheHandler or the case where modifyConfig never ran.
       // Staging follows it exactly: staging a handler Next does not reference is dead weight,
       // NOT staging one it does reference is a module-not-found crash loop on startup.
       const adapterCacheHandlerPath = path.join(projectDir, ".k8s-adapter", "cache-handler.cjs");
@@ -1869,35 +1925,16 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // enabled, say so — this used to be entirely silent, so ISR/PPR-shell revalidation
       // quietly became per-replica. build-metadata records it too (incrementalCacheHandler).
       if (cfg.cache?.enabled && !incrementalCacheHandler) {
-        const mwRuntime = outputs.middleware?.runtime;
+        const appHandler = (nextConfig as { cacheHandler?: string }).cacheHandler;
         console.warn(
           `[adapter-k8s] cache.enabled but the shared INCREMENTAL cache handler is NOT ` +
             `registered for this build` +
-            (mwRuntime === "edge"
-              ? ` (the app has EDGE middleware: a node:net/node:tls client cannot be bundled ` +
-                `into the edge runtime)`
-              : "") +
-            `. ISR and PPR-shell revalidation will be per-replica, not cross-replica. ` +
-            `\`use cache\` entries are unaffected (the V2 handler registers at runtime and ` +
-            `still shares the Valkey store). Switch middleware to \`export const runtime = ` +
-            `"nodejs"\` (or use proxy.ts) for cross-replica ISR.`,
-        );
-      }
-      // N50 (review #34): the pre-build filename heuristic and the build's own answer must
-      // agree, or the config we emitted describes a different app than the one that was
-      // built. Report a disagreement rather than letting it be invisible.
-      if (
-        cfg.cache?.enabled &&
-        outputs.middleware &&
-        outputs.middleware.runtime !== "edge" &&
-        !incrementalCacheHandler &&
-        !(nextConfig as { cacheHandler?: string }).cacheHandler
-      ) {
-        console.warn(
-          `[adapter-k8s] middleware built for the "${outputs.middleware.runtime}" runtime, but ` +
-            `the incremental cache handler was skipped at config time — the middleware source ` +
-            `does not declare \`export const runtime = "nodejs"\` where this adapter can see ` +
-            `it. Declare it explicitly (or rename to proxy.ts) to get cross-replica ISR.`,
+            (appHandler
+              ? ` (next.config sets a custom cacheHandler: ${appHandler})`
+              : ` (modifyConfig did not register the adapter cache handler)`) +
+            `. ISR and PPR-shell revalidation will not use the adapter's shared incremental ` +
+            `store. \`use cache\` entries are unaffected (the V2 handler registers at runtime ` +
+            `and still shares the Valkey store).`,
         );
       }
 
@@ -1949,6 +1986,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         output: { assets?: unknown; outputs?: unknown; wasmAssets?: unknown },
         poolName: string,
         isShared: boolean,
+        stageDirOverride?: string,
       ) => {
         const groups = [
           output.assets ?? (output as { outputs?: unknown }).outputs,
@@ -1960,7 +1998,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             if (typeof absAsset !== "string") continue;
             const relDest = assetDestPath(projectDir, relAsset, absAsset);
             if (isReservedContextDest(relDest)) continue; // see isReservedContextDest
-            await stageFile(projectDir, absAsset, relDest, poolName, isShared);
+            await stageFile(projectDir, absAsset, relDest, poolName, isShared, stageDirOverride);
           }
         }
       };
@@ -2073,12 +2111,17 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           );
         }
       } else if (containerStrategy === "shared-image") {
+        // Remove stale traced-assets strategy outputs (preserving routing-service/).
+        await rm(path.join(absOutputDir, "pools"), { recursive: true, force: true });
+        await rm(path.join(absOutputDir, "pool-base"), { recursive: true, force: true });
+
         const sharedStageDir = "shared-context";
         const absSharedStageDir = path.join(OUTPUT_DIR(), sharedStageDir);
+        const absSharedStageDirFull = path.join(projectDir, absSharedStageDir);
 
         // Wipe the context first — see the N50 note in the traced-assets branch: `cp` MERGES,
         // so without this a file deleted from the source keeps shipping inside the image.
-        await rm(path.join(projectDir, absSharedStageDir), { recursive: true, force: true });
+        await rm(absSharedStageDirFull, { recursive: true, force: true });
 
         // Stage everything for shared image. `<distDir>/cache` is excluded from the dist
         // copy: the build caches (webpack/turbopack, images) are pure layer bloat. The
@@ -2092,7 +2135,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         // runtime location; the pool server restores it at boot
         // (pool-server/fetch-cache-seed.ts).
         const distCacheDir = path.join(distDir, "cache");
-        await cp(distDir, path.join(projectDir, absSharedStageDir, distDirRel), {
+        await cp(distDir, path.join(absSharedStageDirFull, distDirRel), {
           recursive: true,
           dereference: true,
           mode: constants.COPYFILE_FICLONE,
@@ -2102,15 +2145,84 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         if (existsSync(sharedFetchCacheDir)) {
           await cp(
             sharedFetchCacheDir,
-            path.join(projectDir, absSharedStageDir, ".k8s-adapter", "fetch-cache-seed"),
+            path.join(absSharedStageDirFull, ".k8s-adapter", "fetch-cache-seed"),
             { recursive: true, dereference: true, mode: constants.COPYFILE_FICLONE },
           );
         }
-        await cp(
-          path.join(projectDir, "node_modules"),
-          path.join(projectDir, absSharedStageDir, "node_modules"),
-          { recursive: true, dereference: true, mode: constants.COPYFILE_FICLONE },
-        );
+
+        // Copy runtime node_modules. In hoisted monorepos, packages may live in
+        // repoRoot/node_modules as well as projectDir/node_modules (project-local overlaid
+        // last so local versions win). Filter out workspace self-symlinks (pointing at
+        // projectDir or an ancestor containing the staging dir — dereferencing those either
+        // fails with ERR_FS_CP_EINVAL or pulls the whole app + secrets into node_modules)
+        // and secret/state directories (.k8s-adapter, .env*, .git), while preserving
+        // legitimate sibling workspace dependencies.
+        const realProjectDir = await realpath(projectDir).catch(() => projectDir);
+        const realStageDir = path.join(realProjectDir, absSharedStageDir);
+        const sharedNodeModulesFilter = (src: string): boolean => {
+          const base = path.basename(src);
+          if (base === ".k8s-adapter" || base === ".git" || /^\.env(?:\.|$)/.test(base)) {
+            return false;
+          }
+          let entryStat: ReturnType<typeof lstatSync>;
+          try {
+            entryStat = lstatSync(src);
+          } catch {
+            return false;
+          }
+          if (entryStat.isSymbolicLink()) {
+            let realTarget: string;
+            try {
+              realTarget = realpathSync(src);
+            } catch {
+              // Skip dangling symlinks inside node_modules (e.g. removed workspace package).
+              return false;
+            }
+            if (
+              realTarget === realProjectDir ||
+              realStageDir === realTarget ||
+              realStageDir.startsWith(realTarget + path.sep)
+            ) {
+              return false;
+            }
+          }
+          return true;
+        };
+        const sharedNodeModulesDest = path.join(absSharedStageDirFull, "node_modules");
+        const nodeModulesSources: string[] = [];
+        if (repoRoot !== projectDir) {
+          const repoNodeModules = path.join(repoRoot, "node_modules");
+          if (existsSync(repoNodeModules)) nodeModulesSources.push(repoNodeModules);
+        }
+        const projectNodeModules = path.join(projectDir, "node_modules");
+        if (existsSync(projectNodeModules)) nodeModulesSources.push(projectNodeModules);
+        for (const nmSrc of nodeModulesSources) {
+          await cp(nmSrc, sharedNodeModulesDest, {
+            recursive: true,
+            dereference: true,
+            mode: constants.COPYFILE_FICLONE,
+            filter: sharedNodeModulesFilter,
+          });
+        }
+        const sharedNextDir = path.join(sharedNodeModulesDest, "next");
+        if (!existsSync(sharedNextDir)) {
+          const nextPkgDir = resolveDepDir("next", projectDir, "app");
+          if (!nextPkgDir || !existsSync(nextPkgDir)) {
+            throw new Error(
+              `[adapter-k8s] Could not resolve the "next" package from ${projectDir}. The pool ` +
+                `server requires next/dist/server/setup-node-env at runtime (AsyncLocalStorage ` +
+                `initialization). Ensure "next" is installed and resolvable from your app.`,
+            );
+          }
+          await stageFile(projectDir, nextPkgDir, "node_modules/next", "shared", true);
+        }
+        if (existsSync(sharedNextDir)) {
+          const prunedNext = await pruneNextRuntimePackage(sharedNextDir, {
+            keepSourceMaps: keepRuntimeSourceMaps,
+          });
+          prunedNextFiles += prunedNext.files;
+          prunedNextBytes += prunedNext.bytes;
+        }
         // The app's package.json, with `type` forced to commonjs. The image executes only
         // BUILD OUTPUT (`<dist>/server/**/*.js`, which Turbopack emits as CJS) plus
         // pool-server.cjs — under a `"type": "module"` package.json Node would load those
@@ -2137,16 +2249,12 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         // stays eligible here.
         const distDirStagedPrefix = distDirRel + path.sep;
         const distCacheStagedPrefix = path.join(distDirRel, "cache") + path.sep;
-        await stageStaticRuntimeFiles(
-          "shared",
-          path.join(projectDir, absSharedStageDir),
-          (filePath) => {
-            const normalized = path.normalize(filePath);
-            if (!normalized.startsWith(distDirStagedPrefix)) return true;
-            return normalized.startsWith(distCacheStagedPrefix);
-          },
-        );
-        await pruneSharpContext(path.join(projectDir, absSharedStageDir));
+        await stageStaticRuntimeFiles("shared", absSharedStageDirFull, (filePath) => {
+          const normalized = path.normalize(filePath);
+          if (!normalized.startsWith(distDirStagedPrefix)) return true;
+          return normalized.startsWith(distCacheStagedPrefix);
+        });
+        await pruneSharpContext(absSharedStageDirFull);
 
         // Keep .env secrets out of the shared image (built from this context).
         await writeOutputFile(
@@ -2218,6 +2326,17 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           absSharedStageDir,
         );
       } else {
+        // Remove stale shared-image context and any removed pool directories (preserving
+        // routing-service/).
+        await rm(path.join(absOutputDir, "shared-context"), { recursive: true, force: true });
+        const poolsRoot = path.join(absOutputDir, "pools");
+        if (existsSync(poolsRoot)) {
+          for (const existingPool of await readdir(poolsRoot)) {
+            if (!pools.has(existingPool)) {
+              await rm(path.join(poolsRoot, existingPool), { recursive: true, force: true });
+            }
+          }
+        }
         const poolSharpStaging: Array<{ staged: boolean; sharpVersion?: string }> = [];
         const poolBaseDir = path.join(OUTPUT_DIR(), "pool-base");
         await rm(path.join(projectDir, poolBaseDir), { recursive: true, force: true });
@@ -2515,38 +2634,18 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         );
 
         const routingServiceContextDir = path.join(routingServiceDir, "context");
+        const routingServiceContextRoot = path.join(projectDir, routingServiceContextDir);
 
         // Same wipe-before-stage rule as the pool contexts (N50, review #32): this dir
-        // persists across builds and `cp` merges. The per-item `rm`s below predate this and
-        // are now redundant, but harmless — and they document which items are re-staged.
-        await rm(path.join(projectDir, routingServiceContextDir), {
+        // persists across builds and `cp` merges.
+        await rm(routingServiceContextRoot, {
           recursive: true,
           force: true,
         });
 
-        // Copy routing-service runtime (from adapter package dist/). esbuild bundles
-        // connectrpc/protobuf-es and the generated ext_proc Envoy types into this CJS
-        // bundle, so there's no separate .proto file to stage. N50 (review #29): a missing
-        // bundle used to be skipped silently, shipping an image whose CMD runs a file that
-        // is not there (CrashLoopBackOff, no build-time signal).
-        await writeOutputFile(
-          projectDir,
-          "routing-service.cjs",
-          readAdapterBundle("routing-service.cjs"),
-          routingServiceContextDir,
-        );
-
-        // Routing manifest for the routing service
-        await writeOutputFile(
-          projectDir,
-          "config/routing-manifest.json",
-          JSON.stringify(routingManifest, null, 2),
-          routingServiceContextDir,
-        );
-
         // Stage runtime dependencies for routing service (externals not bundled by esbuild)
         // connectrpc/protobuf-es and the generated Envoy protos are bundled into
-        // routing-service.mjs; only @next/routing is external.
+        // routing-service.cjs; only @next/routing is external.
         const routingServiceDeps = ["@next/routing"];
         for (const dep of routingServiceDeps) {
           // Resolve adapter-first (@next/routing is the adapter's own dependency). A silent
@@ -2560,21 +2659,14 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
                 `and resolvable from your app.`,
             );
           }
-          const dest = path.join(
+          await stageFile(
             projectDir,
-            routingServiceContextDir,
-            "node_modules",
-            ...dep.split("/"),
+            depDir,
+            `node_modules/${dep}`,
+            "routing-service",
+            false,
+            routingServiceContextRoot,
           );
-          // Refresh every build (the context dir persists) so a dependency upgrade actually ships
-          // rather than being shadowed by a stale copy from an earlier build.
-          await rm(dest, { recursive: true, force: true });
-          await mkdir(path.dirname(dest), { recursive: true });
-          await cp(depDir, dest, {
-            recursive: true,
-            dereference: true,
-            mode: constants.COPYFILE_FICLONE,
-          });
         }
 
         // Keep .env secrets out of the routing-service image. `docker build`
@@ -2587,46 +2679,29 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           routingServiceDir,
         );
 
-        // Stage middleware module + its chunk dependencies. These MUST be re-copied every build:
-        // the routing-service context dir persists across builds, and a prior `if (!existsSync)`
-        // guard here froze the ext_proc tier at the first build's middleware (its `middleware.js`
-        // pins a specific chunk hash, so a stale copy silently runs old middleware code forever).
+        // Stage middleware module + its chunk dependencies through the unified stageFile()
+        // helper so containment (assertStagedWithin), reserved-path protection, and staging
+        // failure reporting match the pool contexts.
         if (outputs.middleware?.filePath && existsSync(outputs.middleware.filePath)) {
           const mwRelPath = path.relative(projectDir, outputs.middleware.filePath);
-          const mwDest = path.join(projectDir, routingServiceContextDir, mwRelPath);
-          await mkdir(path.dirname(mwDest), { recursive: true });
-          await copyFile(outputs.middleware.filePath, mwDest, constants.COPYFILE_FICLONE);
+          await stageFile(
+            projectDir,
+            outputs.middleware.filePath,
+            mwRelPath,
+            "routing-service",
+            false,
+            routingServiceContextRoot,
+          );
           // Stage middleware's traced assets AND its wasmAssets (files and directories).
           // N50 (review #31): wasmAssets were never staged anywhere, and this tier is the one
           // that runs middleware at the edge — with ext_proc failing CLOSED whenever the app
           // has middleware, a bundle that cannot load its WASM is a 500 on every request.
-          const mwAssets: Record<string, unknown> = {
-            ...(outputs.middleware as { assets?: Record<string, string> }).assets,
-            ...(outputs.middleware as { wasmAssets?: Record<string, string> }).wasmAssets,
-          };
-          for (const [relAsset, absAsset] of Object.entries(mwAssets)) {
-            if (typeof absAsset === "string" && existsSync(absAsset)) {
-              const relDest = assetDestPath(projectDir, relAsset, absAsset);
-              if (isReservedContextDest(relDest)) continue; // see isReservedContextDest
-              const contextRoot = path.join(projectDir, routingServiceContextDir);
-              const dest = path.join(contextRoot, relDest);
-              // Same containment rule as stageFile (N50, review #9): this branch does its own
-              // copying, so it needs its own assertion — a `../`-keyed asset must never land
-              // outside the build context (or overwrite repo files).
-              assertStagedWithin(contextRoot, dest, relDest);
-              await mkdir(path.dirname(dest), { recursive: true });
-              const stat = statSync(absAsset);
-              if (stat.isDirectory()) {
-                await cp(absAsset, dest, {
-                  recursive: true,
-                  dereference: true,
-                  mode: constants.COPYFILE_FICLONE,
-                });
-              } else {
-                await copyFile(absAsset, dest, constants.COPYFILE_FICLONE);
-              }
-            }
-          }
+          await stageOutputAssets(
+            outputs.middleware,
+            "routing-service",
+            false,
+            routingServiceContextRoot,
+          );
           // next's declared runtime dependencies, same rule as the pool contexts: the routing
           // container executes middleware.js, whose externalized `next` resolves @swc/helpers
           // (and friends) at RUNTIME — invisibly to tracing. Without them a NODE-runtime
@@ -2634,24 +2709,13 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           // '@swc/helpers/_/_interop_require_default'"), which timed out EVERY deploy of such
           // an app at the rollout gate — the full run's node-middleware cluster (~10 suites).
           await stageNextRuntimeDependencies(projectDir, "routing-service", false, undefined, {
-            stageDir: path.join(projectDir, routingServiceContextDir),
+            stageDir: routingServiceContextRoot,
           });
-
-          // Stage <distDir>/server/chunks/ for Turbopack runtime chunk loading
-          const chunksDir = path.join(distDir, "server", "chunks");
-          const chunksDest = path.join(
-            projectDir,
-            routingServiceContextDir,
-            distDirRel,
-            "server",
-            "chunks",
-          );
 
           // Stage <distDir>/node_modules/ — Turbopack's resolved external modules
           const nextNodeModules = path.join(distDir, "node_modules");
           const nextNodeModulesDest = path.join(
-            projectDir,
-            routingServiceContextDir,
+            routingServiceContextRoot,
             distDirRel,
             "node_modules",
           );
@@ -2664,21 +2728,48 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               nextNodeModules,
               "routing-service",
               false,
-              path.join(projectDir, routingServiceContextDir),
+              routingServiceContextRoot,
             );
           }
+          // Stage <distDir>/server/chunks/ for Turbopack runtime chunk loading
+          const chunksDir = path.join(distDir, "server", "chunks");
           if (existsSync(chunksDir)) {
-            // Replace the whole chunk set (not merge) so a stale prior build's chunks can't linger
-            // and shadow the current middleware's referenced chunk.
-            await rm(chunksDest, { recursive: true, force: true });
-            await mkdir(path.dirname(chunksDest), { recursive: true });
-            await cp(chunksDir, chunksDest, {
-              recursive: true,
-              dereference: true,
-              mode: constants.COPYFILE_FICLONE,
-            });
+            await stageFile(
+              projectDir,
+              chunksDir,
+              path.join(distDirRel, "server", "chunks"),
+              "routing-service",
+              false,
+              routingServiceContextRoot,
+            );
           }
         }
+
+        // Prune target-incompatible Sharp packages from routing-service context as well so
+        // every runtime context is pruned before assertStagedNativeArtifactsTargetPlatform.
+        await pruneSharpContext(routingServiceContextRoot);
+
+        // Write adapter-owned runtime files AFTER mwAssets so traced middleware assets can
+        // never clobber package.json (must stay CJS for compiled middleware), the runtime
+        // bundle, or config/routing-manifest.json.
+        await writeOutputFile(
+          projectDir,
+          "package.json",
+          JSON.stringify({ type: "commonjs" }),
+          routingServiceContextDir,
+        );
+        await writeOutputFile(
+          projectDir,
+          "routing-service.cjs",
+          readAdapterBundle("routing-service.cjs"),
+          routingServiceContextDir,
+        );
+        await writeOutputFile(
+          projectDir,
+          "config/routing-manifest.json",
+          JSON.stringify(routingManifest, null, 2),
+          routingServiceContextDir,
+        );
       } // end if (!skipStaging)
 
       if (!skipStaging) {
@@ -2723,6 +2814,10 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         // so reject detectable foreign binaries before an image can reach the cluster.
         await assertStagedNativeArtifactsTargetPlatform(runtimeContexts, imageTargetPlatform);
       }
+
+      // Every staging failure collected during this build (N50, review Medium): fail BEFORE
+      // writing build-metadata.json so a failed build never advertises partial outputs.
+      assertNoStagingFailures();
 
       await writeOutputFile(
         projectDir,
@@ -2804,10 +2899,6 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               : {}),
         }),
       );
-
-      // Every staging failure collected during this build (N50, review Medium): fail here
-      // with the full list rather than emitting an image that is missing files.
-      assertNoStagingFailures();
     },
   };
 

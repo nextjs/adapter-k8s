@@ -189,24 +189,12 @@ describe("Kubernetes target composition", () => {
     );
   });
 
-  it("rejects invalid GCP routing registration resource names at build time", () => {
-    const target = defineTarget({
-      cluster: gkeCluster({ projectId: "sample-project", region: "us-central1" }),
-      exposure: gatewayApiExposure({ className: "gke-l7-global-external-managed", hosts }),
-      routing: gkeNativeRouting({ extensionName: "Not Valid", addressName: "9-invalid" }),
-    });
+  it("rejects invalid GCP routing registration resource names eagerly", () => {
+    expect(() =>
+      gkeNativeRouting({ extensionName: "Not Valid", addressName: "9-invalid" }),
+    ).toThrow(/traffic extension name/i);
 
-    const gkeContext = context({
-      infrastructure: { projectId: "sample-project", region: "us-central1" },
-    });
-    expect(() => compileTarget(target, gkeContext)).toThrow(/traffic extension name/i);
-
-    const invalidAddress = defineTarget({
-      cluster: gkeCluster({ projectId: "sample-project", region: "us-central1" }),
-      exposure: gatewayApiExposure({ className: "gke-l7-global-external-managed", hosts }),
-      routing: gkeNativeRouting({ addressName: "9-invalid" }),
-    });
-    expect(() => compileTarget(invalidAddress, gkeContext)).toThrow(/global address name/i);
+    expect(() => gkeNativeRouting({ addressName: "9-invalid" })).toThrow(/global address name/i);
   });
 
   it("rejects GKE routing coordinates disconnected from controller-owned resources", () => {

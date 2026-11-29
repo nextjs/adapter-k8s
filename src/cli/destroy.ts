@@ -9,7 +9,11 @@ import { ROUTING_MANIFEST_SNAPSHOT_COMPONENT } from "../emit/templates/routing-m
 import { COMPOSITION_PLAN_COMPONENT } from "../emit/templates/composition-plan-configmap.js";
 import {
   ADAPTER_RELEASE_LABEL,
+  assertSafeGcpResourceName,
+  assertSafeGkeClusterName,
   assertSafePoolName,
+  assertSafeProjectId,
+  assertSafeRegion,
   assertSafeReleaseName,
   poolResourceNames,
   resolveK8sNamespace,
@@ -487,6 +491,9 @@ function retainedResourceGuidance(resource: RetainedExternalResource): {
 } {
   switch (resource.kind) {
     case "gke-cluster": {
+      assertSafeGkeClusterName(resource.clusterName);
+      assertSafeRegion(resource.location.name);
+      assertSafeProjectId(resource.projectId);
       const locationFlag = resource.location.kind === "zone" ? "--zone" : "--region";
       return {
         description: `GKE cluster "${resource.clusterName}"`,
@@ -496,6 +503,9 @@ function retainedResourceGuidance(resource: RetainedExternalResource): {
       };
     }
     case "gcp-artifact-registry":
+      assertSafeGcpResourceName(resource.repository, "Artifact Registry repository name");
+      assertSafeRegion(resource.region);
+      assertSafeProjectId(resource.projectId);
       return {
         description: `Artifact Registry "${resource.repository}"`,
         command:
@@ -503,6 +513,8 @@ function retainedResourceGuidance(resource: RetainedExternalResource): {
           `${resource.region} --project ${resource.projectId}`,
       };
     case "gcp-certificate-manager":
+      assertSafeReleaseName(resource.releasePrefix);
+      assertSafeProjectId(resource.projectId);
       return {
         description: `Certificate Manager resources prefixed "${resource.releasePrefix}"`,
         command:

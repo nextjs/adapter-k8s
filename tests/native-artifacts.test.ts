@@ -150,7 +150,7 @@ describe("staged native artifact target contract", () => {
     );
   });
 
-  it("leaves host Sharp optional packages to Sharp's explicit target installer", async () => {
+  it("flags unpruned foreign Sharp binaries and passes once pruneForeignSharpPackages runs", async () => {
     const root = context();
     write(
       root,
@@ -163,6 +163,19 @@ describe("staged native artifact target contract", () => {
       Buffer.from("cffaedfe", "hex"),
     );
 
+    const beforePrune = await findForeignNativeArtifacts(root, "linux/amd64");
+    expect(beforePrune).toEqual([
+      expect.objectContaining({
+        file: "node_modules/@img/sharp-darwin-arm64/lib/sharp.node",
+        format: "Mach-O",
+      }),
+      expect.objectContaining({
+        file: "node_modules/@img/sharp-libvips-darwin-arm64/lib/libvips.dylib",
+        format: "Mach-O",
+      }),
+    ]);
+
+    await pruneForeignSharpPackages(root, "linux/amd64");
     await expect(findForeignNativeArtifacts(root, "linux/amd64")).resolves.toEqual([]);
   });
 });

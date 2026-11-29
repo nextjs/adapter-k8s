@@ -2,6 +2,7 @@ export {
   assertKubernetesMinimumVersion,
   assertKubernetesServerVersion,
   parseCompositionPlan,
+  type ParseCompositionPlanOptions,
 } from "./parse.js";
 export {
   canonicalCompositionPlanJson,

@@ -25,7 +25,7 @@ import type {
   ResourceBuildResult,
   TargetBuildContext,
 } from "./types.js";
-import { targetFingerprint, validateTargetContext } from "./components.js";
+import { canonicalTargetJson, targetFingerprint, validateTargetContext } from "./components.js";
 import { normalizeIngressSources } from "./ingress-sources.js";
 
 function assertSafeLabelValue(value: unknown, field: string): asserts value is string {
@@ -320,6 +320,10 @@ function objectIdentity(object: KubernetesManifest): string {
   ].join("|");
 }
 
+function compareCodePoints(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function mergeRequirements(requirements: KubernetesApiRequirement[]): KubernetesApiRequirement[] {
   const merged = new Map<string, KubernetesApiRequirement>();
   for (const requirement of requirements) {
@@ -331,7 +335,7 @@ function mergeRequirements(requirements: KubernetesApiRequirement[]): Kubernetes
     });
   }
   return [...merged.values()].sort((a, b) =>
-    `${a.apiVersion}/${a.resource}`.localeCompare(`${b.apiVersion}/${b.resource}`),
+    compareCodePoints(`${a.apiVersion}/${a.resource}`, `${b.apiVersion}/${b.resource}`),
   );
 }
 
@@ -658,7 +662,7 @@ export function compileTarget(
   const telemetry = [
     ...adapterTelemetrySources(context, target.routing.name, routing.routingTier.enabled),
     ...contributedTelemetry,
-  ].sort((a, b) => String(a?.id ?? "").localeCompare(String(b?.id ?? "")));
+  ].sort((a, b) => compareCodePoints(String(a?.id ?? ""), String(b?.id ?? "")));
   const telemetryIds = new Set<string>();
   for (const source of telemetry) {
     if (typeof source?.id !== "string") continue;
@@ -684,9 +688,24 @@ export function compileTarget(
       : []),
     ...contributions.flatMap((entry) => entry.requirements),
   ]);
+  const hosts = target.exposure.hosts.map((host) => ({
+    hostname: host.hostname,
+    tls: { ...host.tls },
+  }));
+  const sortSetByJson = <T>(entries: readonly T[]): T[] =>
+    [...entries].sort((left, right) =>
+      compareCodePoints(canonicalTargetJson(left), canonicalTargetJson(right)),
+    );
   // This is the compatibility identity for lifecycle commands, not merely a cluster locator.
   // A rollback cannot safely keep the current Helm release while claiming to restore a build
-  // whose exposure, routing policies, contributed objects or default origin pool differ.
+  // whose exposure, hosts, routing policies, contributed objects or default origin pool differ.
+  //
+  // Rollback compatibility note: the fingerprint explicitly includes `hosts` (so manualExposure
+  // host changes invalidate rollback) and canonically sorts set-like operational collections
+  // (contributed objects by objectIdentity; readiness/cleanup/retained/diagnostics by canonical
+  // JSON) while preserving ordered Kubernetes arrays inside each manifest. Changing this input
+  // schema shifts fingerprints across adapter upgrades — operators upgrade forward rather than
+  // rolling back across a fingerprint-schema change.
   const fingerprint = targetFingerprint({
     cluster: {
       identity: cluster.identity,
@@ -695,91 +714,97 @@ export function compileTarget(
       network: cluster.network,
     },
     defaultPool: context.defaultPool,
+    hosts,
     ingressSources,
     backendHealth: backendHealthCapability?.policy ?? null,
-    objects,
+    objects: [...objects].sort((left, right) =>
+      compareCodePoints(objectIdentity(left), objectIdentity(right)),
+    ),
     requirements,
-    readiness,
+    readiness: sortSetByJson(readiness),
     routing: routing.plan,
     routingTier: routing.routingTier,
     cache,
     cdn: { kind: "none" },
-    externalCleanup,
-    retained,
-    diagnostics,
+    externalCleanup: sortSetByJson(externalCleanup),
+    retained: sortSetByJson(retained),
+    diagnostics: sortSetByJson(diagnostics),
     telemetry,
   });
-  const plan = parseCompositionPlan({
-    apiVersion: "adapter-k8s.nextjs.org/v1alpha1",
-    kind: "CompositionPlan",
-    metadata: {
-      releaseName: context.releaseName,
-      namespace: context.namespace,
-      buildId: context.buildId,
-    },
-    target: {
-      fingerprint,
-      identity: cluster.identity,
-      access: cluster.access,
-      registry: cluster.registry,
-    },
-    requirements: {
-      kubernetes: {
-        minimumVersion: MINIMUM_KUBERNETES_VERSION,
-        resources: requirements,
+  // Allow UNCONFIGURED_IMAGE_REGISTRY ("REGISTRY") during build-time compilation only so
+  // `next build` succeeds before `init`/IMAGE_REGISTRY is configured; CLI load/verify paths
+  // invoke parseCompositionPlan without this option and fail closed.
+  const plan = parseCompositionPlan(
+    {
+      apiVersion: "adapter-k8s.nextjs.org/v1alpha1",
+      kind: "CompositionPlan",
+      metadata: {
+        releaseName: context.releaseName,
+        namespace: context.namespace,
+        buildId: context.buildId,
       },
-    },
-    operations: {
-      resources: { objects, readiness },
-      network: cluster.network,
-      cache,
-      cdn: { kind: "none" },
-      routing: routing.plan,
-      cleanup: {
+      target: {
+        fingerprint,
+        identity: cluster.identity,
+        access: cluster.access,
+        registry: cluster.registry,
+      },
+      requirements: {
         kubernetes: {
-          strategy: "adapter-release-v1",
-          contributedObjects: objects.map((manifest) => ({
-            ref: {
-              apiVersion: manifest.apiVersion,
-              resource: manifest.resource,
-              name: manifest.metadata.name,
-              ...(manifest.metadata.namespace ? { namespace: manifest.metadata.namespace } : {}),
-            },
-            lifecycle: "helm",
-            ownership: {
-              releaseLabel: {
-                key: "adapter-k8s.dev/release",
-                value: context.releaseName,
-              },
-              helmRelease: {
-                name: context.releaseName,
-                namespace: context.namespace,
-              },
-            },
-          })),
+          minimumVersion: MINIMUM_KUBERNETES_VERSION,
+          resources: requirements,
         },
-        external: externalCleanup,
-        retained,
       },
-      diagnostics,
-      logs: [
-        {
-          kind: "kubernetes-pods",
-          namespace: context.namespace,
-          selector: { releaseName: context.releaseName },
-          containers: "all",
+      operations: {
+        resources: { objects, readiness },
+        network: cluster.network,
+        cache,
+        cdn: { kind: "none" },
+        routing: routing.plan,
+        cleanup: {
+          kubernetes: {
+            strategy: "adapter-release-v1",
+            contributedObjects: objects.map((manifest) => ({
+              ref: {
+                apiVersion: manifest.apiVersion,
+                resource: manifest.resource,
+                name: manifest.metadata.name,
+                ...(manifest.metadata.namespace ? { namespace: manifest.metadata.namespace } : {}),
+              },
+              lifecycle: "helm",
+              ownership: {
+                releaseLabel: {
+                  key: "adapter-k8s.dev/release",
+                  value: context.releaseName,
+                },
+                helmRelease: {
+                  name: context.releaseName,
+                  namespace: context.namespace,
+                },
+              },
+            })),
+          },
+          external: externalCleanup,
+          retained,
         },
-      ],
-      telemetry,
+        diagnostics,
+        logs: [
+          {
+            kind: "kubernetes-pods",
+            namespace: context.namespace,
+            selector: { releaseName: context.releaseName },
+            containers: "all",
+          },
+        ],
+        telemetry,
+      },
     },
-  });
+    { allowUnconfiguredRegistry: true },
+  );
   return {
     plan,
     defaultPool: context.defaultPool,
-    hosts: target.exposure.hosts.map((host) => ({
-      hostname: host.hostname,
-      tls: { ...host.tls },
-    })),
+    hosts,
     ingressSources,
     backendHealth: backendHealthCapability?.policy ?? null,
     routingTier: routing.routingTier,

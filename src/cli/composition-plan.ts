@@ -12,6 +12,11 @@ import {
   type TelemetrySource,
 } from "../composition-plan/index.js";
 import { compositionPlanConfigMapName } from "../emit/templates/composition-plan-configmap.js";
+import {
+  assertSafeGkeClusterName,
+  assertSafeProjectId,
+  assertSafeRegion,
+} from "../emit/templates/utils.js";
 import { outputDirName } from "./infrastructure-validation.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { EXEC_TIMEOUTS, execCapture, execOrThrow } from "./exec.js";
@@ -269,6 +274,10 @@ async function establishClusterAccess(plan: CompositionPlan): Promise<void> {
   const access = plan.target.access;
   switch (access.kind) {
     case "gke-get-credentials": {
+      // Validate at the point of consumption before passing plan fields to gcloud argv.
+      assertSafeGkeClusterName(access.clusterName);
+      assertSafeRegion(access.location.name);
+      assertSafeProjectId(access.projectId);
       const locationFlag = access.location.kind === "zone" ? "--zone" : "--region";
       await execOrThrow(
         "gcloud",

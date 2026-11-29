@@ -1,6 +1,16 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm, rmdir, unlink } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  readdir,
+  rename,
+  rm,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
 import path from "node:path";
 
 export const SHARED_POOL_IMAGE_LAYOUT = "shared-base-v1" as const;
@@ -132,6 +142,22 @@ export async function runBounded<T>(
   if (failure) throw failure.reason;
 }
 
+async function moveFile(source: string, destination: string, mode: number): Promise<void> {
+  try {
+    await rename(source, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+    try {
+      await copyFile(source, destination);
+      await chmod(destination, mode & 0o7777);
+    } catch (copyError) {
+      await unlink(destination).catch(() => {});
+      throw copyError;
+    }
+    await unlink(source);
+  }
+}
+
 /**
  * Move files that are identical at the same path in every pool into one OCI parent context.
  * A file with different bytes, mode, type, or presence stays in every pool delta.
@@ -256,7 +282,7 @@ export async function factorSharedPoolFiles(
     const fetchCache = fetchCacheLayerPath(relative);
     const layer = dependency ? "dependencies" : fetchCache ? "fetch-cache" : "content";
     const destination = path.join(baseContext, layer, relative);
-    await rename(candidates[0]!.absolute, destination);
+    await moveFile(candidates[0]!.absolute, destination, candidates[0]!.mode);
     const unlinks = await Promise.allSettled(
       candidates.slice(1).map((candidate) => unlink(candidate.absolute)),
     );

@@ -337,6 +337,11 @@ export function findBuildIdNameCollision(
 const RELEASE_NAME_RE = /^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/;
 const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const GCP_RESOURCE_NAME_RE = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
+const GKE_CLUSTER_NAME_RE = /^[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?$/;
+const REGISTRY_HOST_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?$/;
+const VPC_NETWORK_PATH_RE =
+  /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/global\/networks\/[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
+const CUSTOM_IAM_ROLE_ID_RE = /^[A-Za-z0-9_.]{3,64}$/;
 const REGION_RE = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 // DNS-1123 hostname, optionally with a single left-most wildcard label (`*.example.com`).
 // Lowercase only, no whitespace/quotes — safe to embed in a quoted YAML scalar.
@@ -724,6 +729,59 @@ export function assertSafeGcpResourceName(
     throw new Error(
       `Invalid ${field} ${JSON.stringify(name)}: expected 1-63 lowercase letters, digits, or ` +
         `hyphens, starting with a letter and ending with a letter or digit.`,
+    );
+  }
+}
+
+/** GKE cluster name: RFC-1035 label, max 40 chars. */
+export function assertSafeGkeClusterName(
+  name: unknown,
+  field = "GKE cluster name",
+): asserts name is string {
+  if (typeof name !== "string" || !GKE_CLUSTER_NAME_RE.test(name)) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(name)}: expected 1-40 lowercase letters, digits, or ` +
+        `hyphens, starting with a letter and ending with a letter or digit.`,
+    );
+  }
+}
+
+/** OCI registry host (with optional :port), e.g. us-central1-docker.pkg.dev or localhost:5000. */
+export function assertSafeRegistryHost(
+  host: unknown,
+  field = "registry host",
+): asserts host is string {
+  if (typeof host !== "string" || host.length > 253 || !REGISTRY_HOST_RE.test(host)) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(host)}: expected a lowercase hostname with optional :port.`,
+    );
+  }
+}
+
+/** GCP VPC network short name ("default") or full resource path ("projects/<p>/global/networks/<n>"). */
+export function assertSafeVpcNetwork(
+  network: unknown,
+  field = "VPC network",
+): asserts network is string {
+  if (
+    typeof network !== "string" ||
+    (!GCP_RESOURCE_NAME_RE.test(network) && !VPC_NETWORK_PATH_RE.test(network))
+  ) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(network)}: expected a VPC network name or ` +
+        `projects/<project>/global/networks/<name> path.`,
+    );
+  }
+}
+
+/** GCP custom IAM role id (3-64 alphanumeric, underscore, or dot characters). */
+export function assertSafeCustomIamRoleId(
+  roleId: unknown,
+  field = "custom IAM role id",
+): asserts roleId is string {
+  if (typeof roleId !== "string" || !CUSTOM_IAM_ROLE_ID_RE.test(roleId)) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(roleId)}: expected 3-64 characters matching [A-Za-z0-9_.].`,
     );
   }
 }

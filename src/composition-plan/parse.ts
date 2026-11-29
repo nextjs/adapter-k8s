@@ -3,15 +3,20 @@ import {
   assertSafeBucketName,
   assertSafeBuildId,
   assertSafeCidr,
+  assertSafeCustomIamRoleId,
   assertSafeGcpResourceName,
+  assertSafeGkeClusterName,
   assertSafeImageRegistry,
   assertSafeKubernetesObjectName,
   assertSafeNamespace,
   assertSafePoolName,
   assertSafeProjectId,
   assertSafeRegion,
+  assertSafeRegistryHost,
   assertSafeReleaseName,
   assertSafeServiceName,
+  assertSafeVpcNetwork,
+  UNCONFIGURED_IMAGE_REGISTRY,
 } from "../emit/templates/utils.js";
 import { assertGcpTrafficExtensionTopology } from "./routing-invariants.js";
 import {
@@ -59,6 +64,17 @@ const SERVICE_ACCOUNT_EMAIL_RE =
 const TELEMETRY_ID_RE = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/;
 const OTEL_METRIC_NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,254}$/;
 const OTEL_ATTRIBUTE_KEY_RE = /^[a-z][a-z0-9_.-]{0,254}$/;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export interface ParseCompositionPlanOptions {
+  /**
+   * Permit the build-time placeholder `"REGISTRY"` (`UNCONFIGURED_IMAGE_REGISTRY`).
+   * Only `compileTarget()` during `next build` should opt in so local/CI builds without a
+   * configured registry can still emit artifacts; CLI deploy/emit/verify paths leave this
+   * false and fail closed with an actionable error.
+   */
+  allowUnconfiguredRegistry?: boolean;
+}
 
 function fail(path: string, message: string): never {
   throw new Error(`Invalid composition plan at ${path}: ${message}`);
@@ -188,7 +204,7 @@ function parseClusterIdentity(value: unknown, path: string): ClusterIdentity {
       return {
         kind,
         projectId: validated(parsed.projectId, `${path}.projectId`, assertSafeProjectId),
-        clusterName: safeText(parsed.clusterName, `${path}.clusterName`, 63),
+        clusterName: validated(parsed.clusterName, `${path}.clusterName`, assertSafeGkeClusterName),
         location: parseGcpLocation(parsed.location, `${path}.location`),
         ...(expectedKubeSystemUid ? { expectedKubeSystemUid } : {}),
       };
@@ -237,7 +253,7 @@ function parseClusterAccess(value: unknown, path: string): ClusterAccess {
       return {
         kind,
         projectId: validated(parsed.projectId, `${path}.projectId`, assertSafeProjectId),
-        clusterName: safeText(parsed.clusterName, `${path}.clusterName`, 63),
+        clusterName: validated(parsed.clusterName, `${path}.clusterName`, assertSafeGkeClusterName),
         location: parseGcpLocation(parsed.location, `${path}.location`),
       };
     default:
@@ -254,7 +270,14 @@ function parseRegistryAuthentication(value: unknown, path: string): RegistryAuth
       return { kind };
     case "gcloud-docker-helper":
       exactKeys(parsed, ["kind", "registryHost"], path);
-      return { kind, registryHost: safeText(parsed.registryHost, `${path}.registryHost`) };
+      return {
+        kind,
+        registryHost: validated(
+          parsed.registryHost,
+          `${path}.registryHost`,
+          assertSafeRegistryHost,
+        ),
+      };
     default:
       fail(`${path}.kind`, `unknown registry authentication operation ${JSON.stringify(kind)}`);
   }
@@ -278,11 +301,26 @@ function parseRegistryDigestLookup(value: unknown, path: string): RegistryDigest
   }
 }
 
-function parseRegistry(value: unknown, path: string): RegistryPlan {
+function parseRegistry(
+  value: unknown,
+  path: string,
+  allowUnconfiguredRegistry: boolean,
+): RegistryPlan {
   const parsed = object(value, path);
   exactKeys(parsed, ["repository", "authentication", "digestLookup"], path);
+  const repository =
+    allowUnconfiguredRegistry && parsed.repository === UNCONFIGURED_IMAGE_REGISTRY
+      ? UNCONFIGURED_IMAGE_REGISTRY
+      : parsed.repository === UNCONFIGURED_IMAGE_REGISTRY
+        ? fail(
+            `${path}.repository`,
+            `image registry is unconfigured (${JSON.stringify(UNCONFIGURED_IMAGE_REGISTRY)}). ` +
+              `Set containerRegistry in .k8s-adapter/infrastructure.json or export IMAGE_REGISTRY ` +
+              `and rebuild before deploying or emitting.`,
+          )
+        : validated(parsed.repository, `${path}.repository`, assertSafeImageRegistry);
   return {
-    repository: validated(parsed.repository, `${path}.repository`, assertSafeImageRegistry),
+    repository,
     authentication: parseRegistryAuthentication(parsed.authentication, `${path}.authentication`),
     digestLookup: parseRegistryDigestLookup(parsed.digestLookup, `${path}.digestLookup`),
   };
@@ -325,7 +363,7 @@ function parseNetworkSource(value: unknown, path: string): NetworkCidrSource {
       return {
         kind,
         projectId: validated(parsed.projectId, `${path}.projectId`, assertSafeProjectId),
-        clusterName: safeText(parsed.clusterName, `${path}.clusterName`, 63),
+        clusterName: validated(parsed.clusterName, `${path}.clusterName`, assertSafeGkeClusterName),
         location: parseGcpLocation(parsed.location, `${path}.location`),
       };
     default:
@@ -368,8 +406,10 @@ function parseCache(value: unknown, path: string): CacheProvisioning {
         kind,
         projectId: validated(parsed.projectId, `${path}.projectId`, assertSafeProjectId),
         region: validated(parsed.region, `${path}.region`, assertSafeRegion),
-        name: safeText(parsed.name, `${path}.name`, 63),
-        network: safeText(parsed.network, `${path}.network`, 253),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(name, "Memorystore instance name"),
+        ),
+        network: validated(parsed.network, `${path}.network`, assertSafeVpcNetwork),
         sizeGb: integer(parsed.sizeGb, `${path}.sizeGb`, 1, 300),
         tier: oneOf(parsed.tier, ["BASIC", "STANDARD_HA"] as const, `${path}.tier`),
         security: {
@@ -732,14 +772,18 @@ function parseExternalCleanup(value: unknown, path: string): ExternalCleanupOper
         kind,
         projectId: projectId(),
         region: validated(parsed.region, `${path}.region`, assertSafeRegion),
-        name: safeText(parsed.name, `${path}.name`, 63),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(name, "Memorystore instance name"),
+        ),
       };
     case "gcp-traffic-extension":
       exactKeys(parsed, ["kind", "projectId", "name", "location"], path);
       return {
         kind,
         projectId: projectId(),
-        name: safeText(parsed.name, `${path}.name`, 63),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(name, "traffic extension name"),
+        ),
         location: literal(parsed.location, "global", `${path}.location`),
       };
     case "gcp-backend-service":
@@ -748,7 +792,12 @@ function parseExternalCleanup(value: unknown, path: string): ExternalCleanupOper
       return {
         kind,
         projectId: projectId(),
-        name: safeText(parsed.name, `${path}.name`, 63),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(
+            name,
+            kind === "gcp-backend-service" ? "backend service name" : "health check name",
+          ),
+        ),
         scope: literal(parsed.scope, "global", `${path}.scope`),
       };
     case "gcp-global-address":
@@ -765,7 +814,7 @@ function parseExternalCleanup(value: unknown, path: string): ExternalCleanupOper
       return {
         kind,
         projectId: projectId(),
-        roleId: safeText(parsed.roleId, `${path}.roleId`, 64),
+        roleId: validated(parsed.roleId, `${path}.roleId`, assertSafeCustomIamRoleId),
       };
     default:
       fail(`${path}.kind`, `unknown cleanup operation ${JSON.stringify(kind)}`);
@@ -781,7 +830,7 @@ function parseRetainedExternal(value: unknown, path: string): RetainedExternalRe
       return {
         kind,
         projectId: validated(parsed.projectId, `${path}.projectId`, assertSafeProjectId),
-        clusterName: safeText(parsed.clusterName, `${path}.clusterName`, 63),
+        clusterName: validated(parsed.clusterName, `${path}.clusterName`, assertSafeGkeClusterName),
         location: parseGcpLocation(parsed.location, `${path}.location`),
       };
     case "gcp-artifact-registry":
@@ -790,7 +839,9 @@ function parseRetainedExternal(value: unknown, path: string): RetainedExternalRe
         kind,
         projectId: validated(parsed.projectId, `${path}.projectId`, assertSafeProjectId),
         region: validated(parsed.region, `${path}.region`, assertSafeRegion),
-        repository: safeText(parsed.repository, `${path}.repository`, 63),
+        repository: validated(parsed.repository, `${path}.repository`, (repo) =>
+          assertSafeGcpResourceName(repo, "Artifact Registry repository name"),
+        ),
       };
     case "gcp-certificate-manager":
       exactKeys(parsed, ["kind", "projectId", "releasePrefix"], path);
@@ -868,7 +919,9 @@ function parseDiagnostic(value: unknown, path: string): DiagnosticSource {
         kind,
         projectId: projectId(),
         region: validated(parsed.region, `${path}.region`, assertSafeRegion),
-        repository: safeText(parsed.repository, `${path}.repository`, 63),
+        repository: validated(parsed.repository, `${path}.repository`, (repo) =>
+          assertSafeGcpResourceName(repo, "Artifact Registry repository name"),
+        ),
       };
     case "gcp-backend-health":
       exactKeys(parsed, ["kind", "projectId", "releasePrefix"], path);
@@ -902,7 +955,9 @@ function parseDiagnostic(value: unknown, path: string): DiagnosticSource {
       return {
         kind,
         projectId: projectId(),
-        name: safeText(parsed.name, `${path}.name`, 63),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(name, "backend service name"),
+        ),
         loadBalancingScheme: literal(
           parsed.loadBalancingScheme,
           "EXTERNAL_MANAGED",
@@ -915,12 +970,20 @@ function parseDiagnostic(value: unknown, path: string): DiagnosticSource {
       return {
         kind,
         projectId: projectId(),
-        name: safeText(parsed.name, `${path}.name`, 63),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(name, "health check name"),
+        ),
         expectedType: oneOf(parsed.expectedType, ["TCP", "HTTP"] as const, `${path}.expectedType`),
       };
     case "gcp-certificate":
       exactKeys(parsed, ["kind", "projectId", "name"], path);
-      return { kind, projectId: projectId(), name: safeText(parsed.name, `${path}.name`, 63) };
+      return {
+        kind,
+        projectId: projectId(),
+        name: validated(parsed.name, `${path}.name`, (name) =>
+          assertSafeGcpResourceName(name, "certificate name"),
+        ),
+      };
     default:
       fail(`${path}.kind`, `unknown diagnostic operation ${JSON.stringify(kind)}`);
   }
@@ -973,6 +1036,9 @@ function parseKubernetesJson(value: unknown, path: string, depth = 0): Kubernete
   const parsed = object(value, path);
   const result: Record<string, KubernetesJsonValue> = {};
   for (const [entryKey, entry] of Object.entries(parsed)) {
+    if (FORBIDDEN_JSON_KEYS.has(entryKey)) {
+      fail(`${path}.${entryKey}`, `forbidden property name ${JSON.stringify(entryKey)}`);
+    }
     result[entryKey] = parseKubernetesJson(entry, `${path}.${entryKey}`, depth + 1);
   }
   return result;
@@ -1205,8 +1271,11 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
   const apiVersion = validated(parsed.apiVersion, `${path}.apiVersion`, assertSafeApiVersion);
   const kind = safeText(parsed.kind, `${path}.kind`, 63);
   if (!/^[A-Z][A-Za-z0-9]*$/.test(kind)) fail(`${path}.kind`, "invalid Kubernetes kind");
-  if (kind === "Secret") {
-    fail(`${path}.kind`, "build-time resource hooks cannot emit Secrets into composition plans");
+  if (kind === "Secret" || kind === "List" || kind === "SecretList") {
+    fail(
+      `${path}.kind`,
+      `build-time resource hooks cannot emit ${kind} objects into composition plans`,
+    );
   }
   const resource = string(parsed.resource, `${path}.resource`);
   if (!RESOURCE_RE.test(resource)) fail(`${path}.resource`, "invalid Kubernetes resource name");
@@ -1229,9 +1298,15 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
       )
     : undefined;
   const body = Object.hasOwn(parsed, "body")
-    ? (parseKubernetesJson(parsed.body, `${path}.body`) as Record<string, KubernetesJsonValue>)
+    ? (parseKubernetesJson(object(parsed.body, `${path}.body`), `${path}.body`) as Record<
+        string,
+        KubernetesJsonValue
+      >)
     : undefined;
-  if (body && ["apiVersion", "kind", "metadata", "status"].some((key) => key in body)) {
+  if (
+    body &&
+    ["apiVersion", "kind", "metadata", "status"].some((key) => Object.hasOwn(body, key))
+  ) {
     fail(`${path}.body`, "cannot replace identity fields or declare status");
   }
   return {
@@ -1293,7 +1368,11 @@ export function assertKubernetesServerVersion(
   }
 }
 
-export function parseCompositionPlan(value: unknown): CompositionPlan {
+export function parseCompositionPlan(
+  value: unknown,
+  options?: ParseCompositionPlanOptions,
+): CompositionPlan {
+  const allowUnconfiguredRegistry = options?.allowUnconfiguredRegistry === true;
   const parsed = object(value, "$");
   exactKeys(
     parsed,
@@ -1356,7 +1435,7 @@ export function parseCompositionPlan(value: unknown): CompositionPlan {
       fingerprint: fingerprint as CompositionPlan["target"]["fingerprint"],
       identity: parseClusterIdentity(target.identity, "$.target.identity"),
       access: parseClusterAccess(target.access, "$.target.access"),
-      registry: parseRegistry(target.registry, "$.target.registry"),
+      registry: parseRegistry(target.registry, "$.target.registry", allowUnconfiguredRegistry),
     },
     requirements: {
       kubernetes: {
@@ -1488,6 +1567,44 @@ export function parseCompositionPlan(value: unknown): CompositionPlan {
       fail(
         "$.operations.cleanup.kubernetes.contributedObjects",
         `all ownership labels must use release ${releaseName}`,
+      );
+    }
+    if (
+      owned.ownership.helmRelease &&
+      (owned.ownership.helmRelease.name !== releaseName ||
+        owned.ownership.helmRelease.namespace !== namespace)
+    ) {
+      fail(
+        "$.operations.cleanup.kubernetes.contributedObjects",
+        `all helmRelease ownership entries must match ${namespace}/${releaseName}`,
+      );
+    }
+  }
+
+  if (
+    plan.target.identity.kind === "gke-resource" &&
+    plan.target.access.kind === "gke-get-credentials" &&
+    (plan.target.identity.projectId !== plan.target.access.projectId ||
+      plan.target.identity.clusterName !== plan.target.access.clusterName ||
+      plan.target.identity.location.kind !== plan.target.access.location.kind ||
+      plan.target.identity.location.name !== plan.target.access.location.name)
+  ) {
+    fail(
+      "$.target",
+      "gke-resource identity and gke-get-credentials access must reference the same GKE cluster",
+    );
+  }
+
+  if (
+    plan.target.registry.authentication.kind === "gcloud-docker-helper" &&
+    plan.target.registry.repository !== UNCONFIGURED_IMAGE_REGISTRY
+  ) {
+    const repositoryHost = plan.target.registry.repository.split("/")[0];
+    if (plan.target.registry.authentication.registryHost !== repositoryHost) {
+      fail(
+        "$.target.registry.authentication.registryHost",
+        `must match repository host ${JSON.stringify(repositoryHost)}, got ` +
+          `${JSON.stringify(plan.target.registry.authentication.registryHost)}`,
       );
     }
   }

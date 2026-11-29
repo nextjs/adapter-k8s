@@ -1,7 +1,27 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 
 export const RETENTION_MAX_BYTES = 800_000;
+
+async function readBoundedUtf8(filePath: string, maxBytes: number): Promise<string | null> {
+  const handle = await open(filePath, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buffer = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1));
+    while (total <= maxBytes) {
+      const remaining = maxBytes + 1 - total;
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, remaining), null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) return null;
+      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
 export interface BuildInventory {
   buildId: string;
   deploymentId: string;
@@ -22,7 +42,7 @@ export function validateInventory(value: unknown): asserts value is BuildInvento
   if (
     !v ||
     typeof v.buildId !== "string" ||
-    !/^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,62}$/.test(v.buildId) ||
+    !/^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$/.test(v.buildId) ||
     typeof v.deploymentId !== "string" ||
     v.deploymentId.length > 256 ||
     !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(v.defaultPool) ||
@@ -68,12 +88,18 @@ export function signRetention(builds: RetainedBuild[], secret: string) {
   };
 }
 
+interface IndexedRetainedBuild {
+  build: RetainedBuild;
+  assets: Set<string>;
+  actions: Set<string>;
+}
+
 export function createRetentionReader(options: {
   file?: string;
   buildId: string;
   secret?: string;
 }) {
-  let cached: RetainedBuild[] = [];
+  let cached: IndexedRetainedBuild[] = [];
   let refreshAt = 0;
   let refreshing: Promise<void> | undefined;
   return async (
@@ -87,10 +113,10 @@ export function createRetentionReader(options: {
     const now = Date.now();
     if (now >= refreshAt && !refreshing) {
       refreshing = (async () => {
-        let next: RetainedBuild[] = [];
+        let next: IndexedRetainedBuild[] = [];
         try {
-          const raw = await readFile(file, "utf8");
-          if (Buffer.byteLength(raw) > RETENTION_MAX_BYTES) return;
+          const raw = await readBoundedUtf8(file, RETENTION_MAX_BYTES);
+          if (raw === null) return;
           const record = JSON.parse(raw)[options.buildId];
           if (typeof record?.payload !== "string" || !/^[a-f0-9]{64}$/.test(record.signature))
             return;
@@ -120,7 +146,11 @@ export function createRetentionReader(options: {
             builds[0]!.buildId === builds[1]!.buildId
           )
             return;
-          next = builds;
+          next = builds.map((build) => ({
+            build,
+            assets: new Set(build.assets),
+            actions: new Set(build.actions),
+          }));
         } catch {
           /* Missing or unverifiable state falls back to this build's full routing. */
         } finally {
@@ -132,26 +162,30 @@ export function createRetentionReader(options: {
       });
     }
     await refreshing;
-    const own = cached.find((b) => b.buildId === options.buildId);
-    const peer = cached.find((b) => b.buildId !== options.buildId && b.expiresAt > Date.now());
+    const own = cached.find((entry) => entry.build.buildId === options.buildId);
+    const peer = cached.find(
+      (entry) => entry.build.buildId !== options.buildId && entry.build.expiresAt > Date.now(),
+    );
     if (!own || !peer) return;
-    const hint = deploymentId || url.searchParams.get("dpl");
-    if (hint === own.deploymentId) return;
-    if (hint === peer.deploymentId && method === "POST" && action && peer.actions.includes(action))
-      return peer;
+    const hint = deploymentId || url.searchParams.get("dpl") || undefined;
+    if (hint && own.build.deploymentId && hint === own.build.deploymentId) return;
     if (
-      (method === "GET" || method === "HEAD") &&
-      !own.assets.includes(url.pathname) &&
-      peer.assets.includes(url.pathname)
-    )
-      return peer;
-    if (
+      hint &&
+      peer.build.deploymentId &&
+      hint === peer.build.deploymentId &&
       method === "POST" &&
       action &&
-      !own.actions.includes(action) &&
-      peer.actions.includes(action)
+      peer.actions.has(action)
     )
-      return peer;
+      return peer.build;
+    if (
+      (method === "GET" || method === "HEAD") &&
+      !own.assets.has(url.pathname) &&
+      peer.assets.has(url.pathname)
+    )
+      return peer.build;
+    if (method === "POST" && action && !own.actions.has(action) && peer.actions.has(action))
+      return peer.build;
     return;
   };
 }
