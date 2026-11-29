@@ -149,25 +149,45 @@ export async function checkContainerRuntime(): Promise<{
   message: string;
   fix?: string;
 }> {
-  for (const candidate of CONTAINER_CLI_CANDIDATES) {
-    // Same daemon-reachability probe as resolveContainerCli — doctor must agree with what the
-    // deploy will actually pick, including rejecting an installed-but-daemonless nerdctl.
-    const reachable = await execCapture(candidate, ["info"], {
-      timeoutMs: EXEC_TIMEOUTS.kubectl,
-    }).catch(() => null);
-    if (!reachable || reachable.exitCode !== 0) continue;
-    const ver = await execCapture(candidate, ["version"], {
-      timeoutMs: EXEC_TIMEOUTS.kubectl,
-    }).catch(() => null);
-    const version = ((ver?.stdout || ver?.stderr) ?? "").trim().split("\n")[0] || candidate;
-    return { name: "container runtime", status: "pass", message: `${candidate} — ${version}` };
+  // Reuse resolveContainerCli() selection logic (ADAPTER_K8S_CONTAINER_CLI override, daemon
+  // reachability, and nerdctl's buildkit canBuild() check) so doctor always agrees with what
+  // deploy/emit will actually pick.
+  let selected: ContainerCli;
+  try {
+    resetContainerCliCache();
+    selected = await resolveContainerCli();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const override = process.env.ADAPTER_K8S_CONTAINER_CLI?.trim();
+    return {
+      name: "container runtime",
+      status: "fail",
+      message: override ? detail : `none of ${CONTAINER_CLI_CANDIDATES.join(", ")} can build`,
+      fix: override
+        ? `Fix ${override} or unset ADAPTER_K8S_CONTAINER_CLI to auto-detect (${CONTAINER_CLI_CANDIDATES.join(", ")})`
+        : `Install and start one of: ${CONTAINER_CLI_CANDIDATES.join(", ")} ` +
+          `(nerdctl also requires a reachable buildkitd; or set ADAPTER_K8S_CONTAINER_CLI)`,
+    };
   }
-  return {
-    name: "container runtime",
-    status: "fail",
-    message: `none of ${CONTAINER_CLI_CANDIDATES.join(", ")} responded`,
-    fix:
-      `Install and start one of: ${CONTAINER_CLI_CANDIDATES.join(", ")} ` +
-      `(or set ADAPTER_K8S_CONTAINER_CLI)`,
-  };
+  // When ADAPTER_K8S_CONTAINER_CLI forces a runtime, resolveContainerCli() skips the `info`
+  // probe to avoid double-probing at deploy time; verify the daemon actually responds here so
+  // doctor reports an unreachable forced runtime accurately.
+  if (process.env.ADAPTER_K8S_CONTAINER_CLI?.trim()) {
+    const reachable = await execCapture(selected, ["info"], {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    }).catch(() => null);
+    if (!reachable || reachable.exitCode !== 0) {
+      return {
+        name: "container runtime",
+        status: "fail",
+        message: `${selected} (from ADAPTER_K8S_CONTAINER_CLI) did not respond to \`${selected} info\``,
+        fix: `Start the ${selected} daemon or unset ADAPTER_K8S_CONTAINER_CLI`,
+      };
+    }
+  }
+  const ver = await execCapture(selected, ["version"], {
+    timeoutMs: EXEC_TIMEOUTS.kubectl,
+  }).catch(() => null);
+  const version = ((ver?.stdout || ver?.stderr) ?? "").trim().split("\n")[0] || selected;
+  return { name: "container runtime", status: "pass", message: `${selected} — ${version}` };
 }

@@ -5,7 +5,10 @@ import path from "node:path";
 import os from "node:os";
 
 vi.mock("../../src/cli/exec.js");
-vi.mock("../../src/cli/state.js");
+vi.mock("../../src/cli/state.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/cli/state.js")>();
+  return { ...actual, readState: vi.fn() };
+});
 const composition = vi.hoisted(() => ({ value: null as any }));
 vi.mock("../../src/cli/composition-plan.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/cli/composition-plan.js")>();
@@ -18,7 +21,7 @@ vi.mock("node:dns/promises", () => ({
 
 import { runDoctor } from "../../src/cli/doctor.js";
 import { execCapture } from "../../src/cli/exec.js";
-import { readState } from "../../src/cli/state.js";
+import { readState, StateUnavailableError } from "../../src/cli/state.js";
 import { resolve4, resolveCname } from "node:dns/promises";
 
 const RELEASE = "rel";
@@ -513,5 +516,97 @@ describe("runDoctor", () => {
       .mocked(execCapture)
       .mock.calls.find(([, args]) => (args as string[])[0] === "logs");
     expect(logsCall?.[1]).toEqual(expect.arrayContaining(["-c", "pool-server"]));
+  });
+
+  it("runs Deployment, Service, and pod-log checks on composed targets instead of returning early", async () => {
+    composition.value = {
+      digest: "sha256:abc",
+      plan: {
+        schemaVersion: 1,
+        metadata: { releaseName: RELEASE, namespace: "apps", buildId: "buildn" },
+        target: {
+          fingerprint: "fp-1",
+          identity: { kind: "kubernetes-namespace-uid", namespace: "kube-system", uid: "uid-123" },
+          access: { kind: "kubeconfig-context", context: "kind-dev" },
+          registry: {
+            repository: "localhost:5000/app",
+            authentication: "ambient",
+            digestLookup: "oci",
+          },
+        },
+        requirements: {
+          kubernetes: { minimumVersion: "1.33.0", resources: [] },
+        },
+        operations: {
+          routing: {
+            protocol: "pool-local-v1",
+            failurePolicy: "closed",
+            dataplane: {
+              kind: "portable-http-origin",
+              service: { name: "rel-origin", namespace: "apps", port: 80 },
+              targetPool: "ssr",
+              readiness: [],
+            },
+          },
+          resources: { objects: [], readiness: [] },
+          diagnostics: { logs: [], telemetry: [] },
+          cleanup: { kubernetes: [], external: [], retained: [] },
+        },
+      },
+    };
+    vi.mocked(readState).mockResolvedValue({ buildId: "buildn", previousBuildId: null } as never);
+    vi.mocked(execCapture).mockImplementation((async (cmd: string, args: string[]) => {
+      const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+      if (cmd === "kubectl" && args[0] === "config" && args[1] === "current-context") {
+        return ok("kind-dev\n");
+      }
+      if (cmd === "kubectl" && args[0] === "get" && args[1] === "--raw") {
+        if (args[2] === "/api/v1/namespaces/kube-system") {
+          return ok(JSON.stringify({ metadata: { uid: "uid-123" } }));
+        }
+        if (args[2] === "/version") {
+          return ok(JSON.stringify({ gitVersion: "v1.33.0" }));
+        }
+        return ok(JSON.stringify({}));
+      }
+      if (cmd === "kubectl" && args[0] === "get" && args[1] === "configmap") {
+        return ok("");
+      }
+      if (cmd === "kubectl" && args[0] === "version") {
+        return ok(JSON.stringify({ serverVersion: { gitVersion: "v1.33.0" } }));
+      }
+      if (cmd === "kubectl" && args.includes("deployments")) {
+        return ok("rel-ssr-buildn|2/2|buildn\n");
+      }
+      if (cmd === "kubectl" && args.includes("svc")) return ok("rel-ssr|ssr\n");
+      if (cmd === "kubectl" && args.includes("endpointslice")) return ok("true\n");
+      if (cmd === "kubectl" && args.includes("pods")) return ok("rel-ssr-buildn-a\n");
+      if (cmd === "kubectl" && args.includes("logs")) return ok("ready\n");
+      return ok(cmd === "kubectl" ? "" : "v1.0.0");
+    }) as never);
+
+    await runDoctor({ projectDir: tmpDir, releaseName: RELEASE });
+    const out = printed();
+    expect(out).toContain("Pool: ssr-buildn: 2/2 ready");
+    expect(out).toContain("Active Service endpoints: rel-ssr: 1 ready");
+    expect(out).toContain("Pod logs: No errors in recent logs");
+    // Legacy GKE hardcoded Gateway / HTTPRoute checks must NOT run on composed targets.
+    expect(out).not.toContain("Gateway:");
+    expect(out).not.toContain("HTTPRoute:");
+  });
+
+  it("sanitizes StateUnavailableError and does not emit a contradictory 'No deploys yet' warning", async () => {
+    vi.mocked(readState).mockRejectedValue(
+      new StateUnavailableError("state read failed\x1b[31mFORGED\x1b[0m\nsecond line"),
+    );
+    stubCluster({});
+
+    await expect(runDoctor({ projectDir: tmpDir, releaseName: RELEASE })).rejects.toThrow(
+      /process\.exit:1/,
+    );
+    const out = printed();
+    expect(out).toContain("Deploy state: state read failed[31mFORGED[0m");
+    expect(out).not.toContain("\x1b[31mFORGED");
+    expect(out).not.toContain("No deploys yet");
   });
 });

@@ -222,4 +222,21 @@ describe("checkContainerRuntime (S24: doctor must not fail a podman-only host)",
     expect(r.status).toBe("fail");
     expect(r.fix).toMatch(/podman/);
   });
+
+  it("honors ADAPTER_K8S_CONTAINER_CLI and checks buildkit reachability for nerdctl", async () => {
+    process.env.ADAPTER_K8S_CONTAINER_CLI = "nerdctl";
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string) =>
+      cmd === "buildctl" ? missing : ok) as never);
+    const failRes = await checkContainerRuntime();
+    expect(failRes.status).toBe("fail");
+    expect(failRes.message).toContain("buildkit is not reachable");
+
+    // When docker/podman are absent and only nerdctl is reachable without buildkitd,
+    // auto-detection must also fail rather than reporting nerdctl as usable.
+    delete process.env.ADAPTER_K8S_CONTAINER_CLI;
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string) =>
+      cmd === "nerdctl" ? ok : missing) as never);
+    const autoFail = await checkContainerRuntime();
+    expect(autoFail.status).toBe("fail");
+  });
 });

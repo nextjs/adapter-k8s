@@ -5,13 +5,16 @@ import { execCapture, EXEC_TIMEOUTS } from "./exec.js";
 import { generateAdapterConfig, generateInfrastructureJson } from "./scaffold.js";
 import { gkeVersionAtLeast, MIN_GKE_VERSION_FOR_CDN } from "./gke-version.js";
 import { sanitizeForTerminal } from "./terminal.js";
-import { infrastructureWritePath } from "./infrastructure-validation.js";
+import { infrastructureWritePath, validatedVariant } from "./infrastructure-validation.js";
 import {
   assertSafeBucketName,
   assertSafeHostname,
   assertSafeImageRegistry,
   assertSafeProjectId,
   assertSafeRegion,
+  gcpCertMapEntryName,
+  gcpDnsAuthorizationName,
+  gcpServiceAccountId,
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 
@@ -88,12 +91,12 @@ export function deployExtRoleId(releaseName: string): string {
  * old one, which is also what makes a re-run of `init` over an existing release converge.
  */
 export function deployServiceAccountEmail(releaseName: string, projectId: string): string {
-  return `${releaseName}-deploy@${projectId}.iam.gserviceaccount.com`;
+  return `${gcpServiceAccountId(releaseName, "deploy")}@${projectId}.iam.gserviceaccount.com`;
 }
 
 /** The CLI-only identity (bucket + registry writes). Never Workload-Identity-bound. */
 export function cliServiceAccountEmail(releaseName: string, projectId: string): string {
-  return `${releaseName}-cli@${projectId}.iam.gserviceaccount.com`;
+  return `${gcpServiceAccountId(releaseName, "cli")}@${projectId}.iam.gserviceaccount.com`;
 }
 
 export function buildInitGcloudCommands(options: {
@@ -229,7 +232,7 @@ export function buildInitGcloudCommands(options: {
       "iam",
       "service-accounts",
       "create",
-      `${releaseName}-deploy`,
+      gcpServiceAccountId(releaseName, "deploy"),
       "--project",
       projectId,
       "--display-name",
@@ -248,7 +251,7 @@ export function buildInitGcloudCommands(options: {
       "iam",
       "service-accounts",
       "create",
-      `${releaseName}-cli`,
+      gcpServiceAccountId(releaseName, "cli"),
       "--project",
       projectId,
       "--display-name",
@@ -465,20 +468,25 @@ export function buildInitGcloudCommands(options: {
   // GKE Gateway API does NOT support ManagedCertificate CRD or certificateRefs.
   // Instead, use Certificate Manager with a certmap annotation on the Gateway.
   if (hosts.length > 0) {
-    // Create DNS authorization per host (needed for Google-managed certs)
+    // Deduplicate DNS authorizations by base domain: `example.com` and `*.example.com` share
+    // a single DNS authorization in Certificate Manager. Names are capped to 63 chars.
+    const dnsAuthByBaseDomain = new Map<string, string>();
     for (const host of hosts) {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
+      const baseDomain = host.replace(/^\*\./, "");
+      if (dnsAuthByBaseDomain.has(baseDomain)) continue;
+      const authName = gcpDnsAuthorizationName(releaseName, host);
+      dnsAuthByBaseDomain.set(baseDomain, authName);
       commands.push({
-        description: `Create DNS authorization for ${host}`,
+        description: `Create DNS authorization for ${baseDomain}`,
         command: "gcloud",
         args: [
           "certificate-manager",
           "dns-authorizations",
           "create",
-          `${releaseName}-dns-auth-${safeName}`,
+          authName,
           // For wildcard domains (*.example.com), DNS auth must be for the base domain
           "--domain",
-          host.replace(/^\*\./, ""),
+          baseDomain,
           "--project",
           projectId,
           "--quiet",
@@ -486,11 +494,8 @@ export function buildInitGcloudCommands(options: {
       });
     }
 
-    // Create Google-managed certificate covering all hosts
-    const dnsAuthRefs = hosts.map((host) => {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
-      return `${releaseName}-dns-auth-${safeName}`;
-    });
+    // Create Google-managed certificate covering all hosts (deduplicated DNS auth refs)
+    const dnsAuthRefs = [...dnsAuthByBaseDomain.values()];
     commands.push({
       description: "Create Google-managed certificate",
       command: "gcloud",
@@ -524,9 +529,10 @@ export function buildInitGcloudCommands(options: {
       ],
     });
 
-    // Create certificate map entry per host
+    // Create certificate map entry per host (wildcard entries carry a distinct name so
+    // `example.com` and `*.example.com` never collide, and names stay <= 63 chars).
     for (const host of hosts) {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
+      const entryName = gcpCertMapEntryName(releaseName, host);
       commands.push({
         description: `Create certificate map entry for ${host}`,
         command: "gcloud",
@@ -535,7 +541,7 @@ export function buildInitGcloudCommands(options: {
           "maps",
           "entries",
           "create",
-          `${releaseName}-certmap-entry-${safeName}`,
+          entryName,
           "--map",
           `${releaseName}-certmap`,
           "--certificates",
@@ -697,12 +703,32 @@ export async function runInit(options: InitOptions): Promise<void> {
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (created.exitCode !== 0) {
-      if (/already exists|ALREADY_EXISTS/.test(created.stderr)) {
-        const updated = await execCapture(
+      if (/already exists|ALREADY_EXISTS|deleted state/i.test(created.stderr)) {
+        let updated = await execCapture(
           "gcloud",
           ["iam", "roles", "update", extRoleId, ...extRoleArgs],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
+        // GCP custom IAM roles stay soft-deleted for 7 days after `destroy`, during which
+        // `roles create` returns ALREADY_EXISTS and `roles update` refuses a deleted role.
+        // Undelete it automatically and retry the update so destroy -> re-init works cleanly.
+        if (updated.exitCode !== 0 && /deleted|undelete/i.test(updated.stderr)) {
+          const undeleted = await execCapture(
+            "gcloud",
+            ["iam", "roles", "undelete", extRoleId, "--project", projectId, "--quiet"],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          if (undeleted.exitCode !== 0) {
+            throw new Error(
+              `Undeleting custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(undeleted.stderr)}`,
+            );
+          }
+          updated = await execCapture(
+            "gcloud",
+            ["iam", "roles", "update", extRoleId, ...extRoleArgs],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+        }
         if (updated.exitCode !== 0) {
           throw new Error(
             `Updating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(updated.stderr)}`,
@@ -819,10 +845,12 @@ export async function runInit(options: InitOptions): Promise<void> {
             (isIamRemoval && bindingAbsent(result.stderr));
         }
         if (!ok) {
-          throw new Error(`${cmd.description} failed after retries:\n${result.stderr}`);
+          throw new Error(
+            `${cmd.description} failed after retries:\n${sanitizeForTerminal(result.stderr)}`,
+          );
         }
       } else {
-        throw new Error(`${cmd.description} failed:\n${result.stderr}`);
+        throw new Error(`${cmd.description} failed:\n${sanitizeForTerminal(result.stderr)}`);
       }
     }
   }
@@ -925,7 +953,7 @@ export async function runInit(options: InitOptions): Promise<void> {
           console.warn(
             `  ! Granting roles/artifactregistry.reader to ${sa} FAILED — GKE nodes may ` +
               `be unable to pull images (first symptom: ImagePullBackOff at deploy).\n` +
-              `    ${grant.stderr.trim().split("\n")[0] ?? ""}`,
+              `    ${sanitizeForTerminal(grant.stderr.trim().split("\n")[0] ?? "")}`,
           );
         }
       }
@@ -935,23 +963,26 @@ export async function runInit(options: InitOptions): Promise<void> {
           `Registry reader grants for GKE image pulls. Pods may fail with ImagePullBackOff ` +
           `at deploy; grant roles/artifactregistry.reader on the 'nextjs' repository to the ` +
           `container-engine-robot and compute service agents manually.\n` +
-          `    ${projNumResult.stderr.trim().split("\n")[0] ?? ""}`,
+          `    ${sanitizeForTerminal(projNumResult.stderr.trim().split("\n")[0] ?? "")}`,
       );
     }
   } else {
     console.log("  → [dry-run] Grant Artifact Registry reader for GKE image pulls");
   }
 
-  // 3. Scaffold adapter config (if not exists)
-  // Prefer .mjs to avoid Node.js MODULE_TYPELESS_PACKAGE_JSON warning
+  // 3. Scaffold adapter config (if not exists), scoped to ADAPTER_K8S_CONFIG variant when set.
+  // Prefer .mjs to avoid Node.js MODULE_TYPELESS_PACKAGE_JSON warning.
+  const variant = validatedVariant();
+  const configBase = variant ? `adapter.config.${variant}` : "adapter.config";
   const configExists =
-    existsSync(path.join(projectDir, "adapter.config.mjs")) ||
-    existsSync(path.join(projectDir, "adapter.config.ts")) ||
-    existsSync(path.join(projectDir, "adapter.config.js"));
+    existsSync(path.join(projectDir, `${configBase}.mjs`)) ||
+    existsSync(path.join(projectDir, `${configBase}.ts`)) ||
+    existsSync(path.join(projectDir, `${configBase}.js`));
 
   if (!configExists) {
-    const configPath = path.join(projectDir, "adapter.config.mjs");
-    console.log("\n  → Scaffolding adapter.config.mjs");
+    const configFileName = `${configBase}.mjs`;
+    const configPath = path.join(projectDir, configFileName);
+    console.log(`\n  → Scaffolding ${configFileName}`);
     const configContent = generateAdapterConfig({
       projectId,
       region,
@@ -962,10 +993,10 @@ export async function runInit(options: InitOptions): Promise<void> {
     if (!dryRun) {
       writeFileSync(configPath, configContent);
     } else {
-      console.log("    [dry-run] Would write adapter.config.mjs");
+      console.log(`    [dry-run] Would write ${configFileName}`);
     }
   } else {
-    console.log("\n  → adapter config already exists — skipping");
+    console.log(`\n  → ${configBase} already exists — skipping`);
   }
 
   // 4. Write infrastructure.json
@@ -989,13 +1020,16 @@ export async function runInit(options: InitOptions): Promise<void> {
     );
   }
 
-  // 5. Print DNS authorization records needed for Certificate Manager
+  // 5. Print DNS authorization records needed for Certificate Manager (deduplicated by base domain)
   if (!dryRun && hosts.length > 0) {
     console.log("\n  → Certificate Manager DNS Authorization");
     console.log("    Add these CNAME records to your DNS provider:\n");
+    const seenBaseDomains = new Set<string>();
     for (const host of hosts) {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
-      const authName = `${releaseName}-dns-auth-${safeName}`;
+      const baseDomain = host.replace(/^\*\./, "");
+      if (seenBaseDomains.has(baseDomain)) continue;
+      seenBaseDomains.add(baseDomain);
+      const authName = gcpDnsAuthorizationName(releaseName, host);
       const dnsAuthResult = await execCapture(
         "gcloud",
         [
@@ -1011,7 +1045,9 @@ export async function runInit(options: InitOptions): Promise<void> {
       );
       if (dnsAuthResult.exitCode === 0 && dnsAuthResult.stdout.trim()) {
         const [name, type, data] = dnsAuthResult.stdout.trim().split("\t");
-        console.log(`    ${name}  ${type}  ${data}`);
+        console.log(
+          `    ${sanitizeForTerminal(name ?? "")}  ${sanitizeForTerminal(type ?? "")}  ${sanitizeForTerminal(data ?? "")}`,
+        );
       } else {
         console.log(
           `    Run: gcloud certificate-manager dns-authorizations describe ${authName} --project ${projectId}`,

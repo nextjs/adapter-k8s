@@ -1,4 +1,4 @@
-import { assertSafeProjectId, assertSafeReleaseName } from "./utils.js";
+import { assertSafeProjectId, assertSafeReleaseName, gcpServiceAccountId } from "./utils.js";
 
 export function renderDeployServiceAccount({
   releaseName,
@@ -13,11 +13,12 @@ export function renderDeployServiceAccount({
   // Identity at a different project's service account.
   assertSafeReleaseName(releaseName);
   assertSafeProjectId(projectId);
+  const gcpSaId = gcpServiceAccountId(releaseName, "deploy");
   return `apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: ${releaseName}-deploy-sa
   annotations:
-    iam.gke.io/gcp-service-account: ${releaseName}-deploy@${projectId}.iam.gserviceaccount.com
+    iam.gke.io/gcp-service-account: ${gcpSaId}@${projectId}.iam.gserviceaccount.com
 `;
 }

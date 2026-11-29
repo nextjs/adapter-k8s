@@ -1,7 +1,7 @@
 // src/cli/tail.ts
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
+import { EXEC_TIMEOUTS, execCapture, spawnStreaming } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { assertSafeInfrastructure, infrastructurePath } from "./infrastructure-validation.js";
 import { resolveK8sNamespace } from "../emit/templates/utils.js";
@@ -135,11 +135,17 @@ export async function runTail(options: {
           : component === "cutover-job"
             ? "cutover"
             : "pool-server";
-    const child = spawn(
+    const child = spawnStreaming(
       "kubectl",
       ["logs", "-f", "--tail=10", "-n", namespace, podName, "-c", container],
       {
         stdio: ["ignore", "pipe", "pipe"],
+        onError: (err) => {
+          activeStreams.delete(podName);
+          process.stderr.write(
+            `${color}${badge.padEnd(25)}${RESET} ${DIM}│${RESET} ${RED}Failed to stream logs: ${sanitizeForTerminal(err.message)}${RESET}\n`,
+          );
+        },
       },
     );
 

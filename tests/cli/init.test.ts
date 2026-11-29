@@ -8,6 +8,7 @@ import {
   deployServiceAccountEmail,
   DEPLOY_EXT_ROLE_PERMISSIONS,
 } from "../../src/cli/init.js";
+import { renderDeployServiceAccount } from "../../src/emit/templates/deploy-service-account.js";
 import * as exec from "../../src/cli/exec.js";
 import * as scaffold from "../../src/cli/scaffold.js";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
@@ -667,5 +668,110 @@ describe("runInit", () => {
     const warned = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
     expect(warned).toContain("project number");
     expect(warned).toContain("ImagePullBackOff");
+  });
+
+  it("deduplicates DNS authorizations and avoids certmap-entry collisions for apex + wildcard hosts", () => {
+    const commands = buildInitGcloudCommands({
+      projectId: VALID.projectId,
+      region: VALID.region,
+      bucket: VALID.bucket,
+      releaseName: VALID.releaseName,
+      hosts: ["example.com", "*.example.com"],
+    });
+    const dnsAuthCreates = commands.filter(
+      (c) => c.args[0] === "certificate-manager" && c.args[1] === "dns-authorizations",
+    );
+    expect(dnsAuthCreates).toHaveLength(1);
+    expect(dnsAuthCreates[0]!.args).toContain("my-app-dns-auth-example-com");
+
+    const certCreate = commands.find(
+      (c) => c.args[0] === "certificate-manager" && c.args[1] === "certificates",
+    );
+    const authFlagIdx = certCreate!.args.indexOf("--dns-authorizations");
+    expect(certCreate!.args[authFlagIdx + 1]).toBe("my-app-dns-auth-example-com");
+
+    const entryNames = commands
+      .filter((c) => c.args[0] === "certificate-manager" && c.args[2] === "entries")
+      .map((c) => c.args[4]!);
+    expect(entryNames).toHaveLength(2);
+    expect(new Set(entryNames).size).toBe(2);
+    for (const name of entryNames) expect(name.length).toBeLessThanOrEqual(63);
+  });
+
+  it("caps long GCP service account IDs to 30 chars and certmap/dns-auth names to 63 chars", () => {
+    const longRelease = "a-very-long-release-name-for-gcp-testing"; // 40 chars
+    const deployEmail = deployServiceAccountEmail(longRelease, VALID.projectId);
+    const cliEmail = cliServiceAccountEmail(longRelease, VALID.projectId);
+    expect(deployEmail.split("@")[0]!.length).toBeLessThanOrEqual(30);
+    expect(cliEmail.split("@")[0]!.length).toBeLessThanOrEqual(30);
+    expect(deployEmail).not.toBe(cliEmail);
+    // KSA Workload Identity annotation must match the exact 30-char-capped GCP SA email.
+    expect(
+      renderDeployServiceAccount({ releaseName: longRelease, projectId: VALID.projectId }),
+    ).toContain(`iam.gke.io/gcp-service-account: ${deployEmail}`);
+
+    const longHost = `${"subdomain".repeat(6)}.example.com`;
+    const commands = buildInitGcloudCommands({
+      projectId: VALID.projectId,
+      region: VALID.region,
+      bucket: VALID.bucket,
+      releaseName: longRelease,
+      hosts: [longHost, `*.${longHost}`],
+    });
+    const saCreates = commands
+      .filter(
+        (c) => c.args[0] === "iam" && c.args[1] === "service-accounts" && c.args[2] === "create",
+      )
+      .map((c) => c.args[3]!);
+    expect(saCreates).toEqual([deployEmail.split("@")[0], cliEmail.split("@")[0]]);
+    for (const c of commands.filter(
+      (cmd) =>
+        cmd.args[0] === "certificate-manager" &&
+        (cmd.args[1] === "dns-authorizations" || cmd.args[2] === "entries"),
+    )) {
+      const resourceName = c.args[1] === "dns-authorizations" ? c.args[3]! : c.args[4]!;
+      expect(resourceName.length).toBeLessThanOrEqual(63);
+    }
+  });
+
+  it("scaffolds adapter.config.<variant>.mjs when ADAPTER_K8S_CONFIG is set", async () => {
+    const saved = process.env.ADAPTER_K8S_CONFIG;
+    process.env.ADAPTER_K8S_CONFIG = "staging";
+    try {
+      vi.spyOn(exec, "execCapture").mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+      mockScaffold();
+      await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
+      expect(existsSync(path.join(tmpDir, "adapter.config.staging.mjs"))).toBe(true);
+      expect(existsSync(path.join(tmpDir, "adapter.config.mjs"))).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.ADAPTER_K8S_CONFIG;
+      else process.env.ADAPTER_K8S_CONFIG = saved;
+    }
+  });
+
+  it("undeletes a soft-deleted custom IAM role before retrying update", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture");
+    mockScaffold();
+    let undeleted = false;
+    execCapture.mockImplementation(async (_cmd, args) => {
+      if (args[0] === "iam" && args[1] === "roles" && args[2] === "create") {
+        return { exitCode: 1, stdout: "", stderr: "ERROR: ALREADY_EXISTS in a deleted state" };
+      }
+      if (args[0] === "iam" && args[1] === "roles" && args[2] === "update" && !undeleted) {
+        return { exitCode: 1, stdout: "", stderr: "ERROR: Cannot update a deleted role" };
+      }
+      if (args[0] === "iam" && args[1] === "roles" && args[2] === "undelete") {
+        undeleted = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
+    expect(undeleted).toBe(true);
+    const roleCalls = execCapture.mock.calls
+      .filter(([, args]) => args[0] === "iam" && args[1] === "roles")
+      .map(([, args]) => args[2]);
+    expect(roleCalls).toEqual(["create", "update", "undelete", "update"]);
   });
 });

@@ -101,7 +101,8 @@ export async function runDescribe(options: {
   const state = await readState(projectDir, releaseName, { namespace }).catch((err: unknown) => {
     if (!(err instanceof StateUnavailableError)) throw err;
     console.warn(
-      `  ! Deploy state could not be determined: ${(err as Error).message.split("\n")[0]}`,
+      `  ! Deploy state could not be determined: ` +
+        `${sanitizeForTerminal((err as Error).message.split("\n")[0]!)}`,
     );
     return null;
   });
@@ -174,7 +175,7 @@ export async function runDescribe(options: {
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    if (ipResult.exitCode === 0) gatewayIp = ipResult.stdout.trim();
+    if (ipResult.exitCode === 0) gatewayIp = sanitizeForTerminal(ipResult.stdout.trim());
 
     const certResult = await execCapture(
       "gcloud",
@@ -189,7 +190,9 @@ export async function runDescribe(options: {
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     ).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-    if (certResult.exitCode === 0) certStatus = certResult.stdout.trim().toLowerCase();
+    if (certResult.exitCode === 0) {
+      certStatus = sanitizeForTerminal(certResult.stdout.trim().toLowerCase());
+    }
   }
 
   const deploymentsResult = await execCapture(
@@ -245,9 +248,9 @@ export async function runDescribe(options: {
       const normalizedStatus = `${ready || "0"}/${total || "0"}`;
 
       deployments.push({
-        shortName,
-        status: normalizedStatus,
-        revision: image?.split(":").pop() ?? "unknown",
+        shortName: sanitizeForTerminal(shortName),
+        status: sanitizeForTerminal(normalizedStatus),
+        revision: sanitizeForTerminal(image?.split(":").pop() ?? "unknown"),
         isRouting,
         role,
       });
@@ -273,7 +276,8 @@ export async function runDescribe(options: {
     return `  ${icon(dep)} ${dep.shortName}  ${d}${dep.status}${x}  [${roleTag}]`;
   }
 
-  const hostList = hosts.length > 0 ? hosts.join(", ") : "not configured";
+  const hostList =
+    hosts.length > 0 ? hosts.map((h) => sanitizeForTerminal(h)).join(", ") : "not configured";
   const routingDeploys = deployments.filter((dep) => dep.isRouting);
   const poolDeploys = deployments.filter((dep) => !dep.isRouting);
 
@@ -292,7 +296,9 @@ ${b}Request Flow${x}
   // ALB box
   // Format CEL expression for display — break long expressions across lines
   const celDisplay = celExpression
-    ? celExpression.replace(/ \|\| /g, ` ||\n  `).replace(/ && /g, ` &&\n  `)
+    ? sanitizeForTerminal(celExpression)
+        .replace(/ \|\| /g, ` ||\n  `)
+        .replace(/ && /g, ` &&\n  `)
     : "not generated (run deploy first)";
 
   const celMode = celExpression

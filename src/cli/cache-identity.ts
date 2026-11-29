@@ -115,41 +115,44 @@ export async function claimManagedCacheIdentity(
     return;
   }
 
-  // The identity must precede paid provisioning, which precedes Helm's --create-namespace.
-  // Bootstrap it here without adopting or changing an existing namespace. Concurrent deploys
-  // may create it first; only AlreadyExists is safe to ignore.
-  const namespaceCreated = await execCapture("kubectl", ["create", "namespace", namespace], {
+  const manifest = JSON.stringify({
+    apiVersion: "v1",
+    kind: "ConfigMap",
+    metadata: {
+      name,
+      namespace,
+      labels: {
+        "app.kubernetes.io/name": releaseName,
+        "app.kubernetes.io/component": MANAGED_CACHE_IDENTITY_COMPONENT,
+        "adapter-k8s.dev/release": releaseName,
+      },
+    },
+    data: { projectId: expected.projectId, region: expected.region },
+  });
+
+  // Attempt ConfigMap creation FIRST so namespace-scoped RBAC (without cluster-level
+  // `create namespaces`) succeeds when the namespace already exists. Only create the
+  // namespace on a namespace-specific NotFound, then retry the ConfigMap create.
+  let created = await execCaptureStdin("kubectl", ["create", "-f", "-"], manifest, {
     timeoutMs: EXEC_TIMEOUTS.kubectl,
   });
-  if (
-    namespaceCreated.exitCode !== 0 &&
-    !/alreadyexists|already exists/i.test(namespaceCreated.stderr)
-  ) {
-    throw new Error(
-      `Could not create managed-cache namespace ${namespace}: ` +
-        `${sanitizeForTerminal(namespaceCreated.stderr.trim()) || `kubectl exited ${namespaceCreated.exitCode}`}`,
-    );
+  if (created.exitCode !== 0 && /namespaces?\s+"[^"]+"\s+not found/i.test(created.stderr)) {
+    const namespaceCreated = await execCapture("kubectl", ["create", "namespace", namespace], {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    });
+    if (
+      namespaceCreated.exitCode !== 0 &&
+      !/alreadyexists|already exists/i.test(namespaceCreated.stderr)
+    ) {
+      throw new Error(
+        `Could not create managed-cache namespace ${namespace}: ` +
+          `${sanitizeForTerminal(namespaceCreated.stderr.trim()) || `kubectl exited ${namespaceCreated.exitCode}`}`,
+      );
+    }
+    created = await execCaptureStdin("kubectl", ["create", "-f", "-"], manifest, {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    });
   }
-
-  const created = await execCaptureStdin(
-    "kubectl",
-    ["create", "-f", "-"],
-    JSON.stringify({
-      apiVersion: "v1",
-      kind: "ConfigMap",
-      metadata: {
-        name,
-        namespace,
-        labels: {
-          "app.kubernetes.io/name": releaseName,
-          "app.kubernetes.io/component": MANAGED_CACHE_IDENTITY_COMPONENT,
-          "adapter-k8s.dev/release": releaseName,
-        },
-      },
-      data: { projectId: expected.projectId, region: expected.region },
-    }),
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
   if (created.exitCode === 0) return;
   if (!/alreadyexists|already exists/i.test(created.stderr)) {
     throw new Error(

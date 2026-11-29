@@ -1072,3 +1072,65 @@ export function renderUserEnvBlocks(
 
   return { userEnv, userEnvFrom };
 }
+
+const GCP_SA_ID_MIN_LEN = 6;
+const GCP_SA_ID_MAX_LEN = 30;
+const GCP_CERT_RESOURCE_MAX_LEN = 63;
+
+/**
+ * Derive a GCP service account ID (`<id>@<project>.iam.gserviceaccount.com`) that fits GCP's
+ * 6..30 char limit (`^[a-z]([-a-z0-9]{4,28}[a-z0-9])$`). Preserves `${releaseName}-${suffix}`
+ * verbatim whenever it fits, and adds an 8-char SHA-256 discriminator when truncating (or
+ * padding a 1-2 char release name) so long releases stay valid and consistent across `init`,
+ * Workload Identity KSA annotations, and `destroy`.
+ */
+export function gcpServiceAccountId(releaseName: string, suffix: "deploy" | "cli"): string {
+  assertSafeReleaseName(releaseName);
+  const candidate = `${releaseName}-${suffix}`;
+  if (candidate.length >= GCP_SA_ID_MIN_LEN && candidate.length <= GCP_SA_ID_MAX_LEN) {
+    return candidate;
+  }
+  const hash = createHash("sha256").update(candidate).digest("hex").slice(0, 8);
+  if (candidate.length < GCP_SA_ID_MIN_LEN) {
+    return `${releaseName}-${hash}-${suffix}`;
+  }
+  const maxPrefix = GCP_SA_ID_MAX_LEN - 1 - hash.length - 1 - suffix.length;
+  const prefix = releaseName.slice(0, maxPrefix).replace(/-+$/, "");
+  return `${prefix}-${hash}-${suffix}`;
+}
+
+/**
+ * Derive a Certificate Manager DNS authorization name (max 63 chars, RFC-1035 label) keyed on
+ * the host's base domain (`example.com` and `*.example.com` share one DNS authorization).
+ */
+export function gcpDnsAuthorizationName(releaseName: string, host: string): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeHostname(host);
+  const baseDomain = host.replace(/^\*\./, "");
+  const safeDomain = baseDomain.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
+  const raw = `${releaseName}-dns-auth-${safeDomain}`;
+  if (raw.length <= GCP_CERT_RESOURCE_MAX_LEN) return raw;
+  const hash = createHash("sha256").update(baseDomain).digest("hex").slice(0, 8);
+  return `${raw.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
+}
+
+/**
+ * Derive a Certificate Manager map entry name (max 63 chars, RFC-1035 label). Wildcard hosts
+ * (`*.example.com`) carry an explicit discriminator + host hash so they never collide with the
+ * apex (`example.com`) or a literal `wildcard.example.com` entry.
+ */
+export function gcpCertMapEntryName(releaseName: string, host: string): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeHostname(host);
+  const isWildcard = host.startsWith("*.");
+  const baseDomain = isWildcard ? host.slice(2) : host;
+  const safeDomain = baseDomain.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
+  const hash = createHash("sha256").update(host).digest("hex").slice(0, 8);
+  if (isWildcard) {
+    const prefix = `${releaseName}-certmap-entry-wildcard-${safeDomain}`;
+    return `${prefix.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
+  }
+  const raw = `${releaseName}-certmap-entry-${safeDomain}`;
+  if (raw.length <= GCP_CERT_RESOURCE_MAX_LEN) return raw;
+  return `${raw.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
+}

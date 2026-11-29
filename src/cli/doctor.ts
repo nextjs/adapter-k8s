@@ -5,7 +5,11 @@ import path from "node:path";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { checkContainerRuntime } from "./container-runtime.js";
-import { resolveK8sNamespace, sanitizeK8sName } from "../emit/templates/utils.js";
+import {
+  gcpDnsAuthorizationName,
+  resolveK8sNamespace,
+  sanitizeK8sName,
+} from "../emit/templates/utils.js";
 import {
   assertSafeInfrastructure,
   infrastructurePath,
@@ -109,7 +113,6 @@ async function checkDomainForHost(opts: {
   // and Node's lookup() correctly reach the local Gateway. Portable local clusters use
   // those names to keep parallel Host-routed releases isolated; they do not need an A record.
   const isLoopbackHost = normalizedHost === "localhost" || normalizedHost.endsWith(".localhost");
-  const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
 
   results.push({ name: `--- ${host}`, status: "pass", message: "---" });
 
@@ -160,7 +163,7 @@ async function checkDomainForHost(opts: {
 
   // CNAME for DNS authorization (Certificate Manager)
   if (projectId) {
-    const authName = `${releaseName}-dns-auth-${safeName}`;
+    const authName = gcpDnsAuthorizationName(releaseName, host);
     const authResult = await execCapture(
       "gcloud",
       [
@@ -382,7 +385,7 @@ export async function runDoctor(options: {
     results.push({
       name: "Deploy state",
       status: "fail",
-      message: stateError.split("\n")[0]!,
+      message: sanitizeForTerminal(stateError.split("\n")[0]!),
       fix: "deploy refuses to run until this is repaired (it would otherwise look like a first deploy)",
     });
   }
@@ -402,7 +405,7 @@ export async function runDoctor(options: {
         message: `${sanitizeForTerminal(state.previousBuildId)} (rollback target)`,
       });
     }
-  } else {
+  } else if (!stateError) {
     results.push({ name: "Deploy state", status: "warn", message: "No deploys yet" });
   }
 
@@ -628,136 +631,136 @@ export async function runDoctor(options: {
             },
       );
     }
-    if (localComposition) {
-      printCheckResults(results);
-      return;
-    }
-
-    // Gateway
-    const gwResult = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "gateway",
-        `${releaseName}-gateway`,
-        "-n",
-        namespace,
-        "-o",
-        "jsonpath={.status.conditions[?(@.type=='Accepted')].status}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (gwResult.exitCode === 0) {
-      const accepted = gwResult.stdout.trim();
-      if (accepted === "True") {
-        results.push({ name: "Gateway", status: "pass", message: "Accepted" });
-      } else {
-        const reasonResult = await execCapture(
-          "kubectl",
-          [
-            "get",
-            "gateway",
-            `${releaseName}-gateway`,
-            "-n",
-            namespace,
-            "-o",
-            "jsonpath={.status.conditions[?(@.type=='Accepted')].message}",
-          ],
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
-        );
-        results.push({
-          name: "Gateway",
-          status: "fail",
-          // L14: condition messages are cluster-sourced — strip terminal control chars.
-          message:
-            sanitizeForTerminal(reasonResult.stdout.trim()) || `Status: ${accepted || "Unknown"}`,
-          fix: `kubectl describe gateway ${releaseName}-gateway -n ${namespace}`,
-        });
-      }
-    } else {
-      results.push({
-        name: "Gateway",
-        status: "warn",
-        message: "Not found (created on first deploy)",
-      });
-    }
-
-    // Gateway IP — check both Gateway status and the static IP from gcloud
+    // Legacy GKE hardcoded Gateway / HTTPRoute checks run only when no composition plan
+    // governs exposure; composed targets still run all Deployment, active Service, rollback,
+    // and pod-log checks below.
     let gatewayIp: string | null = null;
-    const gwIpResult = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "gateway",
-        `${releaseName}-gateway`,
-        "-n",
-        namespace,
-        "-o",
-        "jsonpath={.status.addresses[0].value}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (gwIpResult.exitCode === 0 && gwIpResult.stdout.trim()) {
-      gatewayIp = gwIpResult.stdout.trim();
-    }
-    // Fallback: if Gateway status doesn't have it, use the reserved static IP
-    if (!gatewayIp && projectId) {
-      const staticIpResult = await execCapture(
-        "gcloud",
+    if (!localComposition) {
+      // Gateway
+      const gwResult = await execCapture(
+        "kubectl",
         [
-          "compute",
-          "addresses",
-          "describe",
-          `${releaseName}-ip`,
-          "--global",
-          "--project",
-          projectId,
-          "--format=value(address)",
+          "get",
+          "gateway",
+          `${releaseName}-gateway`,
+          "-n",
+          namespace,
+          "-o",
+          "jsonpath={.status.conditions[?(@.type=='Accepted')].status}",
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-      if (staticIpResult.exitCode === 0 && staticIpResult.stdout.trim()) {
-        gatewayIp = staticIpResult.stdout.trim();
+      if (gwResult.exitCode === 0) {
+        const accepted = gwResult.stdout.trim();
+        if (accepted === "True") {
+          results.push({ name: "Gateway", status: "pass", message: "Accepted" });
+        } else {
+          const reasonResult = await execCapture(
+            "kubectl",
+            [
+              "get",
+              "gateway",
+              `${releaseName}-gateway`,
+              "-n",
+              namespace,
+              "-o",
+              "jsonpath={.status.conditions[?(@.type=='Accepted')].message}",
+            ],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          results.push({
+            name: "Gateway",
+            status: "fail",
+            // L14: condition messages are cluster-sourced — strip terminal control chars.
+            message:
+              sanitizeForTerminal(reasonResult.stdout.trim()) || `Status: ${accepted || "Unknown"}`,
+            fix: `kubectl describe gateway ${releaseName}-gateway -n ${namespace}`,
+          });
+        }
+      } else {
+        results.push({
+          name: "Gateway",
+          status: "warn",
+          message: "Not found (created on first deploy)",
+        });
       }
-    }
-    if (gatewayIp) {
-      results.push({ name: "Gateway IP", status: "pass", message: gatewayIp });
-    } else if (gwResult.exitCode === 0) {
-      results.push({
-        name: "Gateway IP",
-        status: "warn",
-        message: "Not yet assigned (LB provisioning takes 5-10 min)",
-      });
-    }
 
-    // HTTPRoute
-    const routeResult = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "httproute",
-        `${releaseName}-routes`,
-        "-n",
-        namespace,
-        "-o",
-        "jsonpath={.status.parents[0].conditions[?(@.type=='Accepted')].status}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (routeResult.exitCode === 0) {
-      const accepted = routeResult.stdout.trim();
-      results.push(
-        accepted === "True"
-          ? { name: "HTTPRoute", status: "pass", message: "Accepted" }
-          : {
-              name: "HTTPRoute",
-              status: "fail",
-              message: `Status: ${accepted || "Unknown"}`,
-              fix: `kubectl describe httproute ${releaseName}-routes -n ${namespace}`,
-            },
+      // Gateway IP — check both Gateway status and the static IP from gcloud
+      const gwIpResult = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "gateway",
+          `${releaseName}-gateway`,
+          "-n",
+          namespace,
+          "-o",
+          "jsonpath={.status.addresses[0].value}",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-    } else {
-      results.push({ name: "HTTPRoute", status: "warn", message: "Not found" });
+      if (gwIpResult.exitCode === 0 && gwIpResult.stdout.trim()) {
+        gatewayIp = gwIpResult.stdout.trim();
+      }
+      // Fallback: if Gateway status doesn't have it, use the reserved static IP
+      if (!gatewayIp && projectId) {
+        const staticIpResult = await execCapture(
+          "gcloud",
+          [
+            "compute",
+            "addresses",
+            "describe",
+            `${releaseName}-ip`,
+            "--global",
+            "--project",
+            projectId,
+            "--format=value(address)",
+          ],
+          { timeoutMs: EXEC_TIMEOUTS.kubectl },
+        );
+        if (staticIpResult.exitCode === 0 && staticIpResult.stdout.trim()) {
+          gatewayIp = staticIpResult.stdout.trim();
+        }
+      }
+      if (gatewayIp) {
+        results.push({ name: "Gateway IP", status: "pass", message: gatewayIp });
+      } else if (gwResult.exitCode === 0) {
+        results.push({
+          name: "Gateway IP",
+          status: "warn",
+          message: "Not yet assigned (LB provisioning takes 5-10 min)",
+        });
+      }
+
+      // HTTPRoute
+      const routeResult = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "httproute",
+          `${releaseName}-routes`,
+          "-n",
+          namespace,
+          "-o",
+          "jsonpath={.status.parents[0].conditions[?(@.type=='Accepted')].status}",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (routeResult.exitCode === 0) {
+        const accepted = routeResult.stdout.trim();
+        results.push(
+          accepted === "True"
+            ? { name: "HTTPRoute", status: "pass", message: "Accepted" }
+            : {
+                name: "HTTPRoute",
+                status: "fail",
+                message: `Status: ${accepted || "Unknown"}`,
+                fix: `kubectl describe httproute ${releaseName}-routes -n ${namespace}`,
+              },
+        );
+      } else {
+        results.push({ name: "HTTPRoute", status: "warn", message: "Not found" });
+      }
     }
 
     // Per-deployment health with rollout awareness
@@ -1455,7 +1458,7 @@ export async function runDoctor(options: {
     }
 
     // --- Per-host checks: A record, CNAME (DNS auth), Certificate ---
-    if (existsSync(infraPath)) {
+    if (!localComposition && existsSync(infraPath)) {
       const infra = readJsonFile<{ hosts?: string[]; host?: string }>(infraPath);
       const hosts: string[] = Array.isArray(infra.hosts)
         ? infra.hosts

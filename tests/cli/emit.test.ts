@@ -8,7 +8,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import path from "node:path";
 import os from "node:os";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 
 vi.mock("../../src/cli/exec.js");
 vi.mock("../../src/pipeline/digests.js", async (importOriginal) => {
@@ -1246,14 +1254,19 @@ describe("bundle assembly", () => {
     );
     expect(all).toBe("kind: Deployment\n");
     expect(bundleMetadata().manifests).toBeUndefined();
-    // The template call rendered the BUNDLE chart with the BUNDLE values.
+    // The template call rendered the staged bundle chart with the staged bundle values
+    // before atomically swapping the completed bundle into `.k8s-adapter/gitops`.
     const templateCall = vi
       .mocked(execCapture)
       .mock.calls.find(([cmd, args]) => cmd === "helm" && args[0] === "template")!;
-    expect(templateCall[1]).toContain(path.join(projectDir, ".k8s-adapter", "gitops", "chart"));
-    expect(templateCall[1]).toContain(
-      path.join(projectDir, ".k8s-adapter", "gitops", "values", "values.yaml"),
+    expect(templateCall[1].some((arg) => /\.gitops\.stage-[^/\\]+[/\\]chart$/.test(arg))).toBe(
+      true,
     );
+    expect(
+      templateCall[1].some((arg) =>
+        /\.gitops\.stage-[^/\\]+[/\\]values[/\\]values\.yaml$/.test(arg),
+      ),
+    ).toBe(true);
   });
 
   it("a FAILING helm template is a hard error, not a skip — a bundle that cannot render must not be committed", async () => {
@@ -1663,9 +1676,9 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     // Pinning values alone would produce a bundle that LOOKS job-mode while behaving as
     // mode none — selectors from activeBuildId, no Job, no keep-at-birth.
     writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(
-      runEmit({ ...baseOptions(), previousBuild: PREV_BUILD, cutover: "job" }),
-    ).rejects.toThrow(/requires a chart with the cutover values gate/);
+    await expect(runEmit(jobOptions())).rejects.toThrow(
+      /requires a chart with the cutover values gate/,
+    );
   });
 
   it("REFUSES an invalid --cutover value before touching the bundle", async () => {
@@ -1724,5 +1737,97 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     rmSync(bundleDir, { recursive: true, force: true });
     await runEmit(jobOptions());
     expect(snapshot()).toEqual(job);
+  });
+
+  it("preflights --cutover-image BEFORE next build / docker push", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    await expect(
+      runEmit({
+        ...baseOptions(),
+        skipBuild: false,
+        skipPush: false,
+        firstDeploy: true,
+        cutover: "job",
+        cutoverImage: "ghcr.io/next-community/adapter-k8s-cutover:latest",
+      }),
+    ).rejects.toThrow(/digest-pinned cutover image/);
+    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalled();
+  });
+
+  it("preserves the prior bundle atomically and cleans up staging dir when helm template fails", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    priorBundleFixture({ buildId: PREV_BUILD });
+    const priorMeta = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "emit-metadata.json"),
+      "utf-8",
+    );
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "helm" && args[0] === "version") {
+        return { exitCode: 0, stdout: "v3.15.0", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "Error: template render boom" };
+    });
+
+    await expect(runEmit({ ...baseOptions() })).rejects.toThrow(/helm template failed/);
+
+    // Prior bundle is completely untouched and no temp staging dirs were leaked.
+    expect(
+      readFileSync(path.join(projectDir, ".k8s-adapter", "gitops", "emit-metadata.json"), "utf-8"),
+    ).toBe(priorMeta);
+    const leftOvers = readdirSync(path.join(projectDir, ".k8s-adapter")).filter((name) =>
+      name.startsWith(".gitops.stage-"),
+    );
+    expect(leftOvers).toEqual([]);
+  });
+
+  it("passes --filename-override with the final logical path to sops --encrypt during atomic staging", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "test-stable-key";
+    writeFileSync(path.join(projectDir, ".sops.yaml"), "creation_rules: []\n");
+    const sopsEncryptArgs: string[][] = [];
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "sops" && args.includes("--version")) {
+        return { exitCode: 0, stdout: "sops 3.9.0\n", stderr: "" };
+      }
+      if (cmd === "sops" && args.includes("--encrypt")) {
+        sopsEncryptArgs.push([...args]);
+        return { exitCode: 0, stdout: "kind: Secret\nsops:\n  version: 3.9.0\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    });
+
+    await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "sops" });
+    expect(sopsEncryptArgs.length).toBeGreaterThan(0);
+    const first = sopsEncryptArgs[0]!;
+    const overrideIdx = first.indexOf("--filename-override");
+    expect(overrideIdx).toBeGreaterThan(-1);
+    expect(first[overrideIdx + 1]).toBe(
+      path.join(".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+    );
+    expect(first[first.length - 1]).toMatch(
+      /\.gitops\.stage-[^/\\]+[/\\]secrets[/\\]internal-secret\.sops\.yaml$/,
+    );
+  });
+
+  it("writes manifests/all.yaml with mode 0600 under --secrets inline", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "test-stable-key";
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "helm" && args[0] === "version") {
+        return { exitCode: 0, stdout: "v3.15.0", stderr: "" };
+      }
+      if (cmd === "helm" && args[0] === "template") {
+        return {
+          exitCode: 0,
+          stdout: "kind: Secret\nstringData:\n  secret: topsecret\n",
+          stderr: "",
+        };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    });
+
+    await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "inline" });
+    const allPath = path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml");
+    expect(statSync(allPath).mode & 0o777).toBe(0o600);
   });
 });

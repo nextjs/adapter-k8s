@@ -14,13 +14,17 @@
 // — the deploy.ts buildHelmUpgradeArgs trick (`activeBuildId=${sanitize(previous ?? new)}`),
 // performed at VALUES-WRITE time instead of `--set` time, so applying the bundle never
 // repoints traffic. The operator cuts over per docs/ci-cd.md (Mode 0 with rendered inputs).
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -438,6 +442,12 @@ export function findSopsConfig(startDir: string): string | null {
  */
 export async function emitBundleSopsSecrets(opts: {
   bundleDir: string;
+  /**
+   * Final logical bundle directory used for `.sops.yaml` `creation_rules.path_regex` matching
+   * when assembling into a temporary staging directory before atomic swap. Defaults to
+   * `bundleDir` for direct callers and tests.
+   */
+  logicalBundleDir?: string;
   /** `fileName` is the chart template's basename minus .yaml (e.g. "internal-secret"). */
   sources: Array<{ fileName: string; plaintext: string }>;
   /** Prior bundle's encrypted files (name → bytes), captured before the wholesale rm. */
@@ -445,6 +455,8 @@ export async function emitBundleSopsSecrets(opts: {
   config: { configPath: string; explicit: boolean };
 }): Promise<string[]> {
   const { bundleDir, sources, prior, config } = opts;
+  const logicalBundleDir = opts.logicalBundleDir ?? bundleDir;
+  const useFilenameOverride = path.resolve(logicalBundleDir) !== path.resolve(bundleDir);
   const configDir = path.dirname(config.configPath);
   // `--config` only when the operator named one explicitly; otherwise sops discovers the
   // .sops.yaml from its cwd, exactly like a human running sops in the repo.
@@ -456,6 +468,11 @@ export async function emitBundleSopsSecrets(opts: {
     const outName = `${fileName}.sops.yaml`;
     const outPath = path.join(secretsDir, outName);
     const relPath = path.relative(configDir, outPath);
+    const logicalRelPath = path.relative(
+      configDir,
+      path.join(logicalBundleDir, "secrets", outName),
+    );
+    const filenameOverrideArgs = useFilenameOverride ? ["--filename-override", logicalRelPath] : [];
     const priorBody = prior.get(outName);
     if (priorBody !== undefined) {
       // Re-emit path: keep the prior encrypted file when its plaintext is unchanged, so
@@ -471,16 +488,21 @@ export async function emitBundleSopsSecrets(opts: {
         timeoutMs: EXEC_TIMEOUTS.kubectl,
       }).catch(() => null);
       if (decPrior && decPrior.exitCode === 0) {
-        // Same directory, so the same creation_rules path_regex governs the temp file.
+        // Pass `--filename-override` when staging into a temp dir so the repo's
+        // creation_rules path_regex evaluates against the final logical secrets/<name>.sops.yaml.
         const tmpName = `${fileName}.reemit-check.sops.yaml`;
         const tmpPath = path.join(secretsDir, tmpName);
         const tmpRel = path.relative(configDir, tmpPath);
         try {
           writeFileSync(tmpPath, plaintext, { mode: 0o600 });
-          const encTmp = await execCapture("sops", [...configArgs, "--encrypt", tmpRel], {
-            cwd: configDir,
-            timeoutMs: EXEC_TIMEOUTS.kubectl,
-          });
+          const encTmp = await execCapture(
+            "sops",
+            [...configArgs, "--encrypt", ...filenameOverrideArgs, tmpRel],
+            {
+              cwd: configDir,
+              timeoutMs: EXEC_TIMEOUTS.kubectl,
+            },
+          );
           if (encTmp.exitCode === 0 && encTmp.stdout.includes("sops:")) {
             writeFileSync(tmpPath, encTmp.stdout, { mode: 0o600 });
             const decTmp = await execCapture("sops", [...configArgs, "--decrypt", tmpRel], {
@@ -498,17 +520,21 @@ export async function emitBundleSopsSecrets(opts: {
       }
       rmSync(outPath, { force: true });
     }
-    // Fresh encryption. The plaintext must exist at the FINAL path so the repo's
-    // creation_rules path_regex matches the same path a human would encrypt; capture
-    // stdout instead of --in-place so a failed run leaves nothing to clean but our own
-    // write (deleted on every error path).
+    // Fresh encryption. Pass `--filename-override <logicalRelPath>` when staging into a temp
+    // dir so the repo's creation_rules path_regex matches the final logical bundle path;
+    // capture stdout instead of --in-place so a failed run leaves nothing to clean but our
+    // own write (deleted on every error path).
     writeFileSync(outPath, plaintext, { mode: 0o600 });
     let enc: ExecCaptureResult;
     try {
-      enc = await execCapture("sops", [...configArgs, "--encrypt", relPath], {
-        cwd: configDir,
-        timeoutMs: EXEC_TIMEOUTS.kubectl,
-      });
+      enc = await execCapture(
+        "sops",
+        [...configArgs, "--encrypt", ...filenameOverrideArgs, relPath],
+        {
+          cwd: configDir,
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        },
+      );
     } catch (err) {
       rmSync(outPath, { force: true });
       throw new Error(
@@ -624,6 +650,13 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         `(default — the sync never repoints traffic; the operator cuts over per ` +
         `docs/ci-cd.md) or "job" (the bundle chart renders the in-cluster cutover Job).`,
     );
+  }
+  // Preflight `--cutover-image` BEFORE `next build` / `docker push` so a missing or mutable
+  // image fails immediately instead of wasting minutes and pushing images first.
+  const preflightCutoverImage =
+    options.cutoverImage?.trim() || process.env.ADAPTER_K8S_CUTOVER_IMAGE?.trim() || "";
+  if (cutoverMode === "job") {
+    assertDigestPinnedCutoverImage(preflightCutoverImage);
   }
   // --previous-bundle contradictions — refused HERE, before any build/push cost. Each
   // pair has two sources of truth for the same fact; guessing which wins is exactly how
@@ -958,11 +991,11 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   const pinned = Object.keys(imageDigests).length;
   if (pinned > 0) console.log(`    Pinned ${pinned} image(s) to immutable digests`);
 
-  // 7. Assemble the bundle. Replaced WHOLESALE (the repo flow commits it that way), so a
-  // stale file from a removed pool can never linger. Under --secrets sops the prior
-  // bundle's encrypted files are captured FIRST: a re-emit reuses one when it still
-  // decrypts to the same plaintext, keeping the re-emit diff quiet (sops output is
-  // otherwise fresh-keyed per run — see emitBundleSopsSecrets).
+  // 7. Assemble the bundle into a sibling staging directory under `.k8s-adapter/`, then
+  // atomically swap it into `bundleDir` with backup-and-restore recovery. A failed SOPS
+  // encrypt, missing cutover gate, or failed `helm template` removes only the staging dir
+  // and leaves the prior committed bundle completely untouched (never wiping prior state
+  // before the new bundle finishes rendering).
   console.log(`\n  → Writing GitOps bundle to ${bundleDirRelative}/`);
   const priorSopsFiles = new Map<string, string>();
   if (secretsMode === "sops" && existsSync(path.join(bundleDir, "secrets"))) {
@@ -975,192 +1008,310 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       }
     }
   }
-  rmSync(bundleDir, { recursive: true, force: true });
-  mkdirSync(path.join(bundleDir, "chart"), { recursive: true });
-  mkdirSync(path.join(bundleDir, "values"), { recursive: true });
+  const bundleParentDir = path.dirname(bundleDir);
+  mkdirSync(bundleParentDir, { recursive: true });
+  const stageDir = mkdtempSync(path.join(bundleParentDir, `.${path.basename(bundleDir)}.stage-`));
+  try {
+    mkdirSync(path.join(stageDir, "chart"), { recursive: true });
+    mkdirSync(path.join(stageDir, "values"), { recursive: true });
 
-  // 7a. chart/ — verbatim, minus the secret templates under --secrets external AND sops
-  // (§3 item 3: committing chart/ commits credentials, and the 0600 mode does not survive
-  // Git; under sops the same objects ship ENCRYPTED under secrets/ instead).
-  const chartFiles = listFilesRecursive(chartSrcDir);
-  const hasHealthCheckPolicy = chartFiles.some((relativePath) =>
-    readFileSync(path.join(chartSrcDir, relativePath), "utf8").includes("kind: HealthCheckPolicy"),
-  );
-  const excluded: string[] = [];
-  for (const rel of chartFiles) {
-    if (secretsMode !== "inline" && SECRET_CHART_FILES.has(rel)) {
-      excluded.push(rel);
-      continue;
+    // 7a. chart/ — verbatim, minus the secret templates under --secrets external AND sops
+    // (§3 item 3: committing chart/ commits credentials, and the 0600 mode does not survive
+    // Git; under sops the same objects ship ENCRYPTED under secrets/ instead).
+    const chartFiles = listFilesRecursive(chartSrcDir);
+    const hasHealthCheckPolicy = chartFiles.some((relativePath) =>
+      readFileSync(path.join(chartSrcDir, relativePath), "utf8").includes(
+        "kind: HealthCheckPolicy",
+      ),
+    );
+    const excluded: string[] = [];
+    for (const rel of chartFiles) {
+      if (secretsMode !== "inline" && SECRET_CHART_FILES.has(rel)) {
+        excluded.push(rel);
+        continue;
+      }
+      const dest = path.join(stageDir, "chart", rel);
+      mkdirSync(path.dirname(dest), { recursive: true });
+      // cpSync preserves the source mode — the 0600 secret files stay 0600 under inline.
+      cpSync(path.join(chartSrcDir, rel), dest);
     }
-    const dest = path.join(bundleDir, "chart", rel);
-    mkdirSync(path.dirname(dest), { recursive: true });
-    // cpSync preserves the source mode — the 0600 secret files stay 0600 under inline.
-    cpSync(path.join(chartSrcDir, rel), dest);
-  }
-  let sopsFiles: string[] | undefined;
-  if (secretsMode === "sops") {
-    // The same secret OBJECTS inline mode ships in-chart, as plain YAML sources. The
-    // Resolve the ONE Helm conditional the real internal-secret template carries (job-mode
-    // reconciler retention). Any remaining action can be an escaped literal "{{" in a secret
-    // value, which only Helm would undo; these files bypass Helm and are applied decrypted/raw.
-    // The dispatch secret is HMAC hex so it never trips this; a Valkey URL/AUTH could. Refuse
-    // rather than deliver a mangled credential.
-    const sources = excluded.map((rel) => {
-      const plaintext = materializeSopsSecretTemplate(
-        readFileSync(path.join(chartSrcDir, rel), "utf-8"),
-        cutoverMode,
-      );
-      if (plaintext.includes("{{")) {
+    let sopsFiles: string[] | undefined;
+    if (secretsMode === "sops") {
+      // The same secret OBJECTS inline mode ships in-chart, as plain YAML sources.
+      // Resolve the ONE Helm conditional the real internal-secret template carries (job-mode
+      // reconciler retention). Any remaining action can be an escaped literal "{{" in a secret
+      // value, which only Helm would undo; these files bypass Helm and are applied decrypted/raw.
+      // The dispatch secret is HMAC hex so it never trips this; a Valkey URL/AUTH could. Refuse
+      // rather than deliver a mangled credential.
+      const sources = excluded.map((rel) => {
+        const plaintext = materializeSopsSecretTemplate(
+          readFileSync(path.join(chartSrcDir, rel), "utf-8"),
+          cutoverMode,
+        );
+        if (plaintext.includes("{{")) {
+          throw new Error(
+            `--secrets sops: ${rel} contains unsupported Helm template syntax ("{{" — ` +
+              `possibly a secret value with a literal "{{" that was Helm-escaped at render ` +
+              `time), but sops-mode secrets are applied WITHOUT Helm, so the action would ` +
+              `reach the cluster verbatim. Remove the "{{" from the secret value ` +
+              `(cache.url/cache.password), or use --secrets external/inline.`,
+          );
+        }
+        return { fileName: path.basename(rel, ".yaml"), plaintext };
+      });
+      if (sources.length === 0) {
         throw new Error(
-          `--secrets sops: ${rel} contains unsupported Helm template syntax ("{{" — ` +
-            `possibly a secret value with a literal "{{" that was Helm-escaped at render ` +
-            `time), but sops-mode secrets are applied WITHOUT Helm, so the action would ` +
-            `reach the cluster verbatim. Remove the "{{" from the secret value ` +
-            `(cache.url/cache.password), or use --secrets external/inline.`,
+          `--secrets sops: the build's chart carries no secret templates to encrypt ` +
+            `(expected ${[...SECRET_CHART_FILES].join(", ")} under ${chartSrcDir}). ` +
+            `Did next build run with the adapter configured?`,
         );
       }
-      return { fileName: path.basename(rel, ".yaml"), plaintext };
-    });
-    if (sources.length === 0) {
-      throw new Error(
-        `--secrets sops: the build's chart carries no secret templates to encrypt ` +
-          `(expected ${[...SECRET_CHART_FILES].join(", ")} under ${chartSrcDir}). ` +
-          `Did next build run with the adapter configured?`,
-      );
-    }
-    sopsFiles = await emitBundleSopsSecrets({
-      bundleDir,
-      sources,
-      prior: priorSopsFiles,
-      config: sopsConfig!,
-    });
-    console.log(
-      `    Secrets: sops — omitted ${excluded.join(", ")} from chart/; encrypted ` +
-        `${sopsFiles.join(", ")} (config: ${sopsConfig!.configPath}). Apply them via your ` +
-        `GitOps engine's SOPS decryption (see the bundle README).`,
-    );
-  } else if (secretsMode === "external") {
-    const includeValkey = chartFiles.includes("templates/valkey-secret.yaml");
-    writeFileSync(
-      path.join(bundleDir, "chart", "templates", "external-secret.yaml"),
-      renderExternalSecrets({ releaseName, buildId, includeValkey }),
-    );
-    console.log(
-      `    Secrets: external — omitted ${excluded.join(", ") || "(none present)"}; ` +
-        `emitted templates/external-secret.yaml (gated on externalSecrets.storeName). ` +
-        `See the bundle README for the required Secret names/keys.`,
-    );
-  } else {
-    console.warn(
-      `\n  !!! WARNING: --secrets inline — the bundle chart contains REAL credentials ` +
-        `(templates/internal-secret.yaml${chartFiles.includes("templates/valkey-secret.yaml") ? ", templates/valkey-secret.yaml" : ""}).\n` +
-        `      Committing this bundle commits those secrets, and Git does not preserve the ` +
-        `0600 file mode. Only do this for a private repo whose readership you would trust ` +
-        `with the dispatch secret itself. Prefer --secrets external.\n`,
-    );
-  }
-
-  // 7b. values/values.yaml — the chart's own values with the per-release facts pinned:
-  // registry/tag, resolved digests, config CIDRs, and — the load-bearing line —
-  // activeBuildId at the PREVIOUS build (deploy.ts's buildHelmUpgradeArgs trick, done at
-  // values-write time), so applying the bundle never repoints traffic.
-  const { header, values } = parseChartValues(
-    readFileSync(path.join(chartSrcDir, "values.yaml"), "utf-8"),
-  );
-  // A previous bundle describes intent, not live Service availability. Re-emits and
-  // both GitOps cutover modes must not inherit an earlier CLI optimization choice.
-  if ("nativePoolRouting" in values) {
-    values.nativePoolRouting = false;
-    if (compositionSnapshot?.plan.operations.resources.objects.some(isNativePoolRoutingRoute)) {
+      sopsFiles = await emitBundleSopsSecrets({
+        bundleDir: stageDir,
+        logicalBundleDir: bundleDir,
+        sources,
+        prior: priorSopsFiles,
+        config: sopsConfig!,
+      });
       console.log(
-        "  → Native owning-pool routing: origin fallback (offline bundle; no live endpoint verification)",
+        `    Secrets: sops — omitted ${excluded.join(", ")} from chart/; encrypted ` +
+          `${sopsFiles.join(", ")} (config: ${sopsConfig!.configPath}). Apply them via your ` +
+          `GitOps engine's SOPS decryption (see the bundle README).`,
+      );
+    } else if (secretsMode === "external") {
+      const includeValkey = chartFiles.includes("templates/valkey-secret.yaml");
+      writeFileSync(
+        path.join(stageDir, "chart", "templates", "external-secret.yaml"),
+        renderExternalSecrets({ releaseName, buildId, includeValkey }),
+      );
+      console.log(
+        `    Secrets: external — omitted ${excluded.join(", ") || "(none present)"}; ` +
+          `emitted templates/external-secret.yaml (gated on externalSecrets.storeName). ` +
+          `See the bundle README for the required Secret names/keys.`,
+      );
+    } else {
+      console.warn(
+        `\n  !!! WARNING: --secrets inline — the bundle chart contains REAL credentials ` +
+          `(templates/internal-secret.yaml${chartFiles.includes("templates/valkey-secret.yaml") ? ", templates/valkey-secret.yaml" : ""}).\n` +
+          `      Committing this bundle commits those secrets, and Git does not preserve the ` +
+          `0600 file mode. Only do this for a private repo whose readership you would trust ` +
+          `with the dispatch secret itself. Prefer --secrets external.\n`,
       );
     }
-  }
-  const global = values.global as {
-    image: Record<string, string>;
-    networkPolicy: Record<string, unknown>;
-  };
-  global.image.registry = registry;
-  global.image.tag = buildId;
-  global.networkPolicy.podCidrs = podCidrs;
-  global.networkPolicy.nodeCidrs = nodeCidrs;
-  global.networkPolicy.strict = strict;
-  const valuePools = values.pools as Record<string, { image: Record<string, string> }>;
-  for (const [key, digest] of Object.entries(imageDigests)) {
-    if (key === "routingService") {
-      (values.routingService as { image: Record<string, string> }).image.digest = digest;
-    } else if (valuePools[key]) {
-      valuePools[key].image.digest = digest;
-    }
-  }
-  // The pin actually written (recorded in emit-metadata.json as previousDefaultPool so a
-  // re-emit of the same build reproduces it byte-identically — see EmitMetadata).
-  let pinnedDefaultPool: string | null = null;
-  if (cutoverMode === "job") {
-    // §4.2 cutover model: under mode job, activeBuildId names the NEW build
-    // (metadata-only — no selector renders from it), and the selectors render from
-    // previousBuildId/previousDefaultPool instead. The ordering, not the values trick,
-    // is what enforces safety: sync stands the build up pinned at the previous build,
-    // and the in-cluster Job repoints after the gates pass.
-    values.activeBuildId = sanitizeK8sName(buildId);
-    if (values.activeDefaultPool !== undefined) {
-      values.activeDefaultPool = defaultPool as string;
-    }
-    const cutoverValues = values.cutover as Record<string, unknown> | undefined;
-    if (!cutoverValues) {
-      // A chart without the cutover values gate predates PR2 — its templates cannot
-      // render the previous-build selectors or the Job, so pinning values alone would
-      // produce a bundle that LOOKS job-mode while behaving as mode none.
-      throw new Error(
-        `--cutover job requires a chart with the cutover values gate, but this build's ` +
-          `values.yaml has no "cutover" key. Rebuild with the current adapter version ` +
-          `(the chart templates render the gate), or emit with --cutover none.`,
-      );
-    }
-    cutoverValues.mode = "job";
-    const cutoverImage =
-      options.cutoverImage?.trim() ||
-      process.env.ADAPTER_K8S_CUTOVER_IMAGE?.trim() ||
-      (typeof cutoverValues.image === "string" ? cutoverValues.image : "");
-    assertDigestPinnedCutoverImage(cutoverImage);
-    cutoverValues.image = cutoverImage;
-    // Invariant 3's mismatch clause verbatim on the new render path: the selector value
-    // must pass through sanitizeK8sName exactly as activeBuildId does.
-    values.previousBuildId = sanitizeK8sName(previousBuildId ?? buildId);
-    const jobDefaultPool = previousBuildId
-      ? (previousDefaultPool ?? (defaultPool as string))
-      : (defaultPool as string);
-    values.previousDefaultPool = jobDefaultPool;
-    if (previousBuildId) pinnedDefaultPool = jobDefaultPool;
-  } else {
-    values.activeBuildId = sanitizeK8sName(previousBuildId ?? buildId);
-    if (values.activeDefaultPool !== undefined) {
-      values.activeDefaultPool = previousBuildId
-        ? (previousDefaultPool ?? (values.activeDefaultPool as string))
-        : (defaultPool as string);
-      if (previousBuildId) pinnedDefaultPool = values.activeDefaultPool as string;
-    }
-  }
-  const valuesPath = path.join(bundleDir, "values", "values.yaml");
-  writeFileSync(valuesPath, header + JSON.stringify(values, null, 2));
 
-  // 7b-bis (--cutover job): render the in-cluster cutover Job, its namespace-scoped
-  // RBAC, and the per-build emit-metadata ConfigMap INTO THE BUNDLE CHART, before the
-  // helm-template step below so manifests/all.yaml carries them too. In the chart (not
-  // only a cutover/ sidecar directory) because an Argo Application sourcing chart/ never
-  // applies files outside its source path — a Job that only lived beside the chart would
-  // silently never run (§4.2). Each template is values-gated on cutover.mode, so the
-  // SAME chart flipped to mode none renders none of them. The Job is a PLAIN versioned
-  // Job (Flux-native, gap #4): applied with the bundle, runs once per build name, no
-  // hook annotations — Argo PostSync sugar is PR3 recipe scope.
-  if (cutoverMode === "job") {
-    // The metadata the Job's gates consume — the same facts as the bundle-root
-    // emit-metadata.json plus the Job-only fields (the three chart-template existence
-    // probes deploy performs on disk, the portable-origin fact, and projectId for CDN
-    // invalidation). Derived from the BUILD's chart (chartFiles), not the bundle copy —
-    // the bundle chart under external/sops modes omits secret templates but never these.
-    const jobMetadata: EmitMetadata = {
+    // 7b. values/values.yaml — the chart's own values with the per-release facts pinned:
+    // registry/tag, resolved digests, config CIDRs, and — the load-bearing line —
+    // activeBuildId at the PREVIOUS build (deploy.ts's buildHelmUpgradeArgs trick, done at
+    // values-write time), so applying the bundle never repoints traffic.
+    const { header, values } = parseChartValues(
+      readFileSync(path.join(chartSrcDir, "values.yaml"), "utf-8"),
+    );
+    // A previous bundle describes intent, not live Service availability. Re-emits and
+    // both GitOps cutover modes must not inherit an earlier CLI optimization choice.
+    if ("nativePoolRouting" in values) {
+      values.nativePoolRouting = false;
+      if (compositionSnapshot?.plan.operations.resources.objects.some(isNativePoolRoutingRoute)) {
+        console.log(
+          "  → Native owning-pool routing: origin fallback (offline bundle; no live endpoint verification)",
+        );
+      }
+    }
+    const global = values.global as {
+      image: Record<string, string>;
+      networkPolicy: Record<string, unknown>;
+    };
+    global.image.registry = registry;
+    global.image.tag = buildId;
+    global.networkPolicy.podCidrs = podCidrs;
+    global.networkPolicy.nodeCidrs = nodeCidrs;
+    global.networkPolicy.strict = strict;
+    const valuePools = values.pools as Record<string, { image: Record<string, string> }>;
+    for (const [key, digest] of Object.entries(imageDigests)) {
+      if (key === "routingService") {
+        (values.routingService as { image: Record<string, string> }).image.digest = digest;
+      } else if (valuePools[key]) {
+        valuePools[key].image.digest = digest;
+      }
+    }
+    // The pin actually written (recorded in emit-metadata.json as previousDefaultPool so a
+    // re-emit of the same build reproduces it byte-identically — see EmitMetadata).
+    let pinnedDefaultPool: string | null = null;
+    if (cutoverMode === "job") {
+      // §4.2 cutover model: under mode job, activeBuildId names the NEW build
+      // (metadata-only — no selector renders from it), and the selectors render from
+      // previousBuildId/previousDefaultPool instead. The ordering, not the values trick,
+      // is what enforces safety: sync stands the build up pinned at the previous build,
+      // and the in-cluster Job repoints after the gates pass.
+      values.activeBuildId = sanitizeK8sName(buildId);
+      if (values.activeDefaultPool !== undefined) {
+        values.activeDefaultPool = defaultPool as string;
+      }
+      const cutoverValues = values.cutover as Record<string, unknown> | undefined;
+      if (!cutoverValues) {
+        // A chart without the cutover values gate predates PR2 — its templates cannot
+        // render the previous-build selectors or the Job, so pinning values alone would
+        // produce a bundle that LOOKS job-mode while behaving as mode none.
+        throw new Error(
+          `--cutover job requires a chart with the cutover values gate, but this build's ` +
+            `values.yaml has no "cutover" key. Rebuild with the current adapter version ` +
+            `(the chart templates render the gate), or emit with --cutover none.`,
+        );
+      }
+      cutoverValues.mode = "job";
+      assertDigestPinnedCutoverImage(preflightCutoverImage);
+      cutoverValues.image = preflightCutoverImage;
+      // Invariant 3's mismatch clause verbatim on the new render path: the selector value
+      // must pass through sanitizeK8sName exactly as activeBuildId does.
+      values.previousBuildId = sanitizeK8sName(previousBuildId ?? buildId);
+      const jobDefaultPool = previousBuildId
+        ? (previousDefaultPool ?? (defaultPool as string))
+        : (defaultPool as string);
+      values.previousDefaultPool = jobDefaultPool;
+      if (previousBuildId) pinnedDefaultPool = jobDefaultPool;
+    } else {
+      values.activeBuildId = sanitizeK8sName(previousBuildId ?? buildId);
+      if (values.activeDefaultPool !== undefined) {
+        values.activeDefaultPool = previousBuildId
+          ? (previousDefaultPool ?? (values.activeDefaultPool as string))
+          : (defaultPool as string);
+        if (previousBuildId) pinnedDefaultPool = values.activeDefaultPool as string;
+      }
+    }
+    const valuesPath = path.join(stageDir, "values", "values.yaml");
+    writeFileSync(valuesPath, header + JSON.stringify(values, null, 2));
+
+    // 7b-bis (--cutover job): render the in-cluster cutover Job, its namespace-scoped
+    // RBAC, and the per-build emit-metadata ConfigMap INTO THE BUNDLE CHART, before the
+    // helm-template step below so manifests/all.yaml carries them too. In the chart (not
+    // only a cutover/ sidecar directory) because an Argo Application sourcing chart/ never
+    // applies files outside its source path — a Job that only lived beside the chart would
+    // silently never run (§4.2). Each template is values-gated on cutover.mode, so the
+    // SAME chart flipped to mode none renders none of them. The Job is a PLAIN versioned
+    // Job (Flux-native, gap #4): applied with the bundle, runs once per build name, no
+    // hook annotations — Argo PostSync sugar is PR3 recipe scope.
+    if (cutoverMode === "job") {
+      // The metadata the Job's gates consume — the same facts as the bundle-root
+      // emit-metadata.json plus the Job-only fields (the three chart-template existence
+      // probes deploy performs on disk, the portable-origin fact, and projectId for CDN
+      // invalidation). Derived from the BUILD's chart (chartFiles), not the bundle copy —
+      // the bundle chart under external/sops modes omits secret templates but never these.
+      const jobMetadata: EmitMetadata = {
+        emitVersion: EMIT_VERSION,
+        buildId,
+        previousBuildId,
+        ...(pinnedDefaultPool !== null ? { previousDefaultPool: pinnedDefaultPool } : {}),
+        releaseName,
+        namespace,
+        registry,
+        digests: Object.fromEntries(
+          Object.keys(imageDigests)
+            .sort()
+            .map((k) => [k, imageDigests[k]!]),
+        ),
+        cdnTag: cdnTagForBuildId(buildId),
+        poolTopology: pools,
+        defaultPool: defaultPool as string,
+        targetPlatforms: { [buildId]: builtTargetPlatform },
+        secretsMode,
+        ...(imagePullSecrets.length > 0 ? { imagePullSecrets } : {}),
+        cutover: "job",
+        hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
+        hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
+        cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
+        hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
+        hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
+        hasHealthCheckPolicy,
+        ...(infra.projectId ? { projectId: infra.projectId } : {}),
+      };
+      const templatesDir = path.join(stageDir, "chart", "templates");
+      writeFileSync(
+        path.join(templatesDir, "cutover-job.yaml"),
+        renderCutoverJob({
+          releaseName,
+          buildId,
+          ...(imagePullSecrets.length > 0 ? { pullSecrets: imagePullSecrets } : {}),
+        }),
+      );
+      writeFileSync(
+        path.join(templatesDir, "cutover-rbac.yaml"),
+        renderCutoverRbac({
+          releaseName,
+          namespace,
+          readiness: compositionSnapshot?.plan.operations.resources.readiness ?? [],
+          hasEnvoyExtensionPolicy: jobMetadata.hasEnvoyExtensionPolicy === true,
+          hasHealthCheckPolicy,
+        }),
+      );
+      writeFileSync(
+        path.join(templatesDir, "emit-metadata-configmap.yaml"),
+        renderEmitMetadataConfigMap({
+          releaseName,
+          buildId,
+          emitMetadataJson: JSON.stringify(jobMetadata, null, 2),
+        }),
+      );
+      console.log(
+        `    Cutover: job — rendered templates/cutover-job.yaml, templates/cutover-rbac.yaml, ` +
+          `templates/emit-metadata-configmap.yaml (values cutover.mode: job; selectors render ` +
+          `from previousBuildId; keep-at-birth annotations on every per-build resource).`,
+      );
+    }
+
+    // 7c. manifests/all.yaml — `helm template` of chart+values, for raw-YAML appliers. Helm
+    // is optional at emit time: absent ⇒ skip with a note in emit-metadata.json; present but
+    // FAILING ⇒ hard error (a bundle whose chart cannot render should never be committed).
+    let manifestsNote: { skipped: true; note: string } | undefined;
+    const helmProbe = await execCapture("helm", ["version", "--short"], {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    }).catch(() => null);
+    if (!helmProbe || helmProbe.exitCode !== 0) {
+      manifestsNote = {
+        skipped: true,
+        note:
+          "helm was not available at emit time, so manifests/all.yaml was not rendered. " +
+          "The chart/ + values/ pair is complete; re-run emit with helm on PATH to add the " +
+          "pre-rendered manifests.",
+      };
+      console.warn(`    ! ${manifestsNote.note}`);
+    } else {
+      const rendered = await execCapture(
+        "helm",
+        [
+          "template",
+          releaseName,
+          path.join(stageDir, "chart"),
+          "--namespace",
+          namespace,
+          "-f",
+          valuesPath,
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (rendered.exitCode !== 0) {
+        throw new Error(
+          `helm template failed on the emitted bundle (exit ${rendered.exitCode}): ` +
+            `${sanitizeForTerminal(rendered.stderr.trim())}. The bundle is incomplete — fix ` +
+            `the render error before committing anything.`,
+        );
+      }
+      mkdirSync(path.join(stageDir, "manifests"), { recursive: true });
+      const manifestsAllPath = path.join(stageDir, "manifests", "all.yaml");
+      if (secretsMode === "inline") {
+        // Inline mode renders Secret credentials directly into manifests/all.yaml — enforce
+        // owner-only mode (0600) independent of process umask.
+        writeFileSync(manifestsAllPath, rendered.stdout, { mode: 0o600 });
+        chmodSync(manifestsAllPath, 0o600);
+      } else {
+        writeFileSync(manifestsAllPath, rendered.stdout);
+      }
+      console.log(`    Rendered manifests/all.yaml (helm template)`);
+    }
+
+    // 7d. emit-metadata.json — the per-bundle facts (and the NEXT emit's previous-build
+    // source). Keys are written in a fixed order and digests sorted, so a re-emit of the
+    // same inputs is byte-identical (no timestamps anywhere in the bundle — the same N68
+    // determinism rule values.yaml follows).
+    const emitMetadata: EmitMetadata = {
       emitVersion: EMIT_VERSION,
       buildId,
       previousBuildId,
@@ -1178,154 +1329,78 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       defaultPool: defaultPool as string,
       targetPlatforms: { [buildId]: builtTargetPlatform },
       secretsMode,
+      ...(sopsFiles ? { sopsFiles } : {}),
       ...(imagePullSecrets.length > 0 ? { imagePullSecrets } : {}),
-      cutover: "job",
-      hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
-      hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
-      cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
-      hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
-      hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
-      hasHealthCheckPolicy,
-      ...(infra.projectId ? { projectId: infra.projectId } : {}),
+      ...(manifestsNote ? { manifests: manifestsNote } : {}),
+      // Job mode records the cutover model and the Job-only facts in the bundle root too,
+      // so a reviewer (and the NEXT emit's prior-bundle read) sees the same facts the
+      // chart's emit-metadata ConfigMap mounts. Absent under mode none — PR1 bundles stay
+      // byte-identical.
+      ...(cutoverMode === "job"
+        ? {
+            cutover: "job" as const,
+            hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
+            hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
+            cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
+            hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
+            hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
+            hasHealthCheckPolicy,
+            ...(infra.projectId ? { projectId: infra.projectId } : {}),
+          }
+        : {}),
     };
-    const templatesDir = path.join(bundleDir, "chart", "templates");
     writeFileSync(
-      path.join(templatesDir, "cutover-job.yaml"),
-      renderCutoverJob({
-        releaseName,
-        buildId,
-        ...(imagePullSecrets.length > 0 ? { pullSecrets: imagePullSecrets } : {}),
-      }),
+      path.join(stageDir, "emit-metadata.json"),
+      JSON.stringify(emitMetadata, null, 2) + "\n",
     );
+
+    // 7e. renovate.json5 — the update-bot fence (real-cluster gap #6). 78% of the target
+    // population runs Renovate (often automerge), and Flux image-automation writes
+    // $imagepolicy-marked fields; a bot edit to any image tag/digest INSIDE the bundle
+    // desyncs the routing tier's manifest-digest check (it refuses a manifest that does not
+    // byte-match its image — by design) → crashloop after automerge. The artifact is a COPY
+    // SOURCE for the repo's existing Renovate config, not a file Renovate discovers here.
+    const bundleDirPosix = bundleDirRelative.split(path.sep).join("/");
+    writeFileSync(path.join(stageDir, "renovate.json5"), renderRenovateFence(bundleDirPosix));
+
+    // 7f. README.md — what a reviewer of the bundle PR needs, including (under external
+    // secrets) the exact Secret names/keys the operator must make exist.
     writeFileSync(
-      path.join(templatesDir, "cutover-rbac.yaml"),
-      renderCutoverRbac({
-        releaseName,
-        namespace,
-        readiness: compositionSnapshot?.plan.operations.resources.readiness ?? [],
-        hasEnvoyExtensionPolicy: jobMetadata.hasEnvoyExtensionPolicy === true,
-        hasHealthCheckPolicy,
-      }),
+      path.join(stageDir, "README.md"),
+      renderBundleReadme(emitMetadata, bundleDirPosix),
     );
-    writeFileSync(
-      path.join(templatesDir, "emit-metadata-configmap.yaml"),
-      renderEmitMetadataConfigMap({
-        releaseName,
-        buildId,
-        emitMetadataJson: JSON.stringify(jobMetadata, null, 2),
-      }),
-    );
-    console.log(
-      `    Cutover: job — rendered templates/cutover-job.yaml, templates/cutover-rbac.yaml, ` +
-        `templates/emit-metadata-configmap.yaml (values cutover.mode: job; selectors render ` +
-        `from previousBuildId; keep-at-birth annotations on every per-build resource).`,
-    );
+  } catch (err) {
+    rmSync(stageDir, { recursive: true, force: true });
+    throw err;
   }
 
-  // 7c. manifests/all.yaml — `helm template` of chart+values, for raw-YAML appliers. Helm
-  // is optional at emit time: absent ⇒ skip with a note in emit-metadata.json; present but
-  // FAILING ⇒ hard error (a bundle whose chart cannot render should never be committed).
-  let manifestsNote: { skipped: true; note: string } | undefined;
-  const helmProbe = await execCapture("helm", ["version", "--short"], {
-    timeoutMs: EXEC_TIMEOUTS.kubectl,
-  }).catch(() => null);
-  if (!helmProbe || helmProbe.exitCode !== 0) {
-    manifestsNote = {
-      skipped: true,
-      note:
-        "helm was not available at emit time, so manifests/all.yaml was not rendered. " +
-        "The chart/ + values/ pair is complete; re-run emit with helm on PATH to add the " +
-        "pre-rendered manifests.",
-    };
-    console.warn(`    ! ${manifestsNote.note}`);
-  } else {
-    const rendered = await execCapture(
-      "helm",
-      [
-        "template",
-        releaseName,
-        path.join(bundleDir, "chart"),
-        "--namespace",
-        namespace,
-        "-f",
-        valuesPath,
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (rendered.exitCode !== 0) {
-      throw new Error(
-        `helm template failed on the emitted bundle (exit ${rendered.exitCode}): ` +
-          `${sanitizeForTerminal(rendered.stderr.trim())}. The bundle is incomplete — fix ` +
-          `the render error before committing anything.`,
-      );
+  // Atomic commit: backup prior bundle -> rename stageDir into place -> remove backup.
+  const hadPrior = existsSync(bundleDir);
+  const backupDir = hadPrior
+    ? path.join(
+        bundleParentDir,
+        `.${path.basename(bundleDir)}.backup-${randomBytes(4).toString("hex")}`,
+      )
+    : null;
+  try {
+    if (hadPrior && backupDir) {
+      renameSync(bundleDir, backupDir);
     }
-    mkdirSync(path.join(bundleDir, "manifests"), { recursive: true });
-    writeFileSync(path.join(bundleDir, "manifests", "all.yaml"), rendered.stdout);
-    console.log(`    Rendered manifests/all.yaml (helm template)`);
+    renameSync(stageDir, bundleDir);
+  } catch (swapErr) {
+    if (backupDir && existsSync(backupDir) && !existsSync(bundleDir)) {
+      try {
+        renameSync(backupDir, bundleDir);
+      } catch {
+        // Best-effort restore; rethrow the original swap failure.
+      }
+    }
+    rmSync(stageDir, { recursive: true, force: true });
+    throw swapErr;
   }
-
-  // 7d. emit-metadata.json — the per-bundle facts (and the NEXT emit's previous-build
-  // source). Keys are written in a fixed order and digests sorted, so a re-emit of the
-  // same inputs is byte-identical (no timestamps anywhere in the bundle — the same N68
-  // determinism rule values.yaml follows).
-  const emitMetadata: EmitMetadata = {
-    emitVersion: EMIT_VERSION,
-    buildId,
-    previousBuildId,
-    ...(pinnedDefaultPool !== null ? { previousDefaultPool: pinnedDefaultPool } : {}),
-    releaseName,
-    namespace,
-    registry,
-    digests: Object.fromEntries(
-      Object.keys(imageDigests)
-        .sort()
-        .map((k) => [k, imageDigests[k]!]),
-    ),
-    cdnTag: cdnTagForBuildId(buildId),
-    poolTopology: pools,
-    defaultPool: defaultPool as string,
-    targetPlatforms: { [buildId]: builtTargetPlatform },
-    secretsMode,
-    ...(sopsFiles ? { sopsFiles } : {}),
-    ...(imagePullSecrets.length > 0 ? { imagePullSecrets } : {}),
-    ...(manifestsNote ? { manifests: manifestsNote } : {}),
-    // Job mode records the cutover model and the Job-only facts in the bundle root too,
-    // so a reviewer (and the NEXT emit's prior-bundle read) sees the same facts the
-    // chart's emit-metadata ConfigMap mounts. Absent under mode none — PR1 bundles stay
-    // byte-identical.
-    ...(cutoverMode === "job"
-      ? {
-          cutover: "job" as const,
-          hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
-          hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
-          cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
-          hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
-          hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
-          hasHealthCheckPolicy,
-          ...(infra.projectId ? { projectId: infra.projectId } : {}),
-        }
-      : {}),
-  };
-  writeFileSync(
-    path.join(bundleDir, "emit-metadata.json"),
-    JSON.stringify(emitMetadata, null, 2) + "\n",
-  );
-
-  // 7e. renovate.json5 — the update-bot fence (real-cluster gap #6). 78% of the target
-  // population runs Renovate (often automerge), and Flux image-automation writes
-  // $imagepolicy-marked fields; a bot edit to any image tag/digest INSIDE the bundle
-  // desyncs the routing tier's manifest-digest check (it refuses a manifest that does not
-  // byte-match its image — by design) → crashloop after automerge. The artifact is a COPY
-  // SOURCE for the repo's existing Renovate config, not a file Renovate discovers here.
-  const bundleDirPosix = bundleDirRelative.split(path.sep).join("/");
-  writeFileSync(path.join(bundleDir, "renovate.json5"), renderRenovateFence(bundleDirPosix));
-
-  // 7f. README.md — what a reviewer of the bundle PR needs, including (under external
-  // secrets) the exact Secret names/keys the operator must make exist.
-  writeFileSync(
-    path.join(bundleDir, "README.md"),
-    renderBundleReadme(emitMetadata, bundleDirPosix),
-  );
+  if (backupDir) {
+    rmSync(backupDir, { recursive: true, force: true });
+  }
 
   console.log(
     cutoverMode === "job"

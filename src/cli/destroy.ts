@@ -1,5 +1,6 @@
 // src/cli/destroy.ts
 import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { cliServiceAccountEmail, deployExtRoleId, deployServiceAccountEmail } from "./init.js";
@@ -485,6 +486,18 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
   }
 }
 
+const SAFE_UNQUOTED_SHELL_ARG_RE = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+function shellQuoteArg(arg: string): string {
+  const clean = sanitizeForTerminal(arg);
+  if (clean.length > 0 && SAFE_UNQUOTED_SHELL_ARG_RE.test(clean)) return clean;
+  return `'${clean.replace(/'/g, "'\\''")}'`;
+}
+
+function formatShellCommand(command: string, args: string[]): string {
+  return [command, ...args].map(shellQuoteArg).join(" ");
+}
+
 function retainedResourceGuidance(resource: RetainedExternalResource): {
   description: string;
   command: string;
@@ -496,10 +509,17 @@ function retainedResourceGuidance(resource: RetainedExternalResource): {
       assertSafeProjectId(resource.projectId);
       const locationFlag = resource.location.kind === "zone" ? "--zone" : "--region";
       return {
-        description: `GKE cluster "${resource.clusterName}"`,
-        command:
-          `gcloud container clusters delete ${resource.clusterName} ${locationFlag} ` +
-          `${resource.location.name} --project ${resource.projectId}`,
+        description: `GKE cluster "${sanitizeForTerminal(resource.clusterName)}"`,
+        command: formatShellCommand("gcloud", [
+          "container",
+          "clusters",
+          "delete",
+          resource.clusterName,
+          locationFlag,
+          resource.location.name,
+          "--project",
+          resource.projectId,
+        ]),
       };
     }
     case "gcp-artifact-registry":
@@ -507,19 +527,31 @@ function retainedResourceGuidance(resource: RetainedExternalResource): {
       assertSafeRegion(resource.region);
       assertSafeProjectId(resource.projectId);
       return {
-        description: `Artifact Registry "${resource.repository}"`,
-        command:
-          `gcloud artifacts repositories delete ${resource.repository} --location ` +
-          `${resource.region} --project ${resource.projectId}`,
+        description: `Artifact Registry "${sanitizeForTerminal(resource.repository)}"`,
+        command: formatShellCommand("gcloud", [
+          "artifacts",
+          "repositories",
+          "delete",
+          resource.repository,
+          "--location",
+          resource.region,
+          "--project",
+          resource.projectId,
+        ]),
       };
     case "gcp-certificate-manager":
       assertSafeReleaseName(resource.releasePrefix);
       assertSafeProjectId(resource.projectId);
       return {
-        description: `Certificate Manager resources prefixed "${resource.releasePrefix}"`,
-        command:
-          `gcloud certificate-manager maps list --project ${resource.projectId} ` +
+        description: `Certificate Manager resources prefixed "${sanitizeForTerminal(resource.releasePrefix)}"`,
+        command: formatShellCommand("gcloud", [
+          "certificate-manager",
+          "maps",
+          "list",
+          "--project",
+          resource.projectId,
           `--filter=name:${resource.releasePrefix}`,
+        ]),
       };
   }
 }
@@ -1199,8 +1231,12 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
         operations.set(JSON.stringify(operation), operation);
       }
     }
+    let hasPlannedMemorystoreCleanup = false;
     for (const [operationKey, operation] of operations) {
       const cleanup = buildExternalCleanupCommand(operation);
+      if (operation.kind === "gcp-memorystore") {
+        hasPlannedMemorystoreCleanup = true;
+      }
       if (!locallyAuthorizedExternalOperations.has(operationKey)) {
         skippedExternalCleanup.push(cleanup);
         continue;
@@ -1242,6 +1278,17 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     }
     if (operations.size === 0) {
       console.log("  → No adapter-owned external cleanup operations in the composition plan");
+    }
+    if (infra?.cacheProjectId && !hasPlannedMemorystoreCleanup) {
+      const orphanRegion = infra.cacheRegion ?? infra.region;
+      console.warn(
+        `\n  ! WARNING: ${path.relative(projectDir, infraPath)} records managed-cache coordinates ` +
+          `(${sanitizeForTerminal(infra.cacheProjectId)}` +
+          `${orphanRegion ? `/${sanitizeForTerminal(orphanRegion)}` : ""}), ` +
+          `but the composition plan contained no gcp-memorystore cleanup operation. ` +
+          `If a Memorystore instance was previously provisioned for "${releaseName}", delete it ` +
+          `manually to avoid orphaned billing.`,
+      );
     }
   } else if (infra) {
     if (infra.gcsBucket) {
@@ -1375,7 +1422,9 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
         `belongs to release "${releaseName}" before running these commands manually:`,
     );
     for (const cleanup of skippedExternalCleanup) {
-      console.warn(`    • ${cleanup.desc}: ${cleanup.command} ${cleanup.args.join(" ")}`);
+      console.warn(
+        `    • ${sanitizeForTerminal(cleanup.desc)}: ${formatShellCommand(cleanup.command, cleanup.args)}`,
+      );
     }
   }
 

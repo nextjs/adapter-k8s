@@ -2892,3 +2892,38 @@ describe("revertRoutingServiceToBuild — digest pinning", () => {
     warn.mockRestore();
   });
 });
+
+describe("runRollback — unpinned kubectl context confirmation guard", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(existsSync).mockImplementation((p) => p === infraPath);
+    vi.mocked(readFileSync).mockImplementation((p) => {
+      if (p === infraPath) return JSON.stringify({ namespace: "default" });
+      return "";
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it("refuses legacy rollback without projectId/region unless --yes is passed, displaying sanitized context", async () => {
+    vi.mocked(execCapture).mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: "kind-\x1b[31mprod\x1b[0m\n",
+      stderr: "",
+    });
+
+    await expect(runRollback({ projectDir: PROJECT, releaseName: RELEASE })).rejects.toThrow(
+      /unpinned kubectl context[\s\S]*--yes/,
+    );
+    expect(readState).not.toHaveBeenCalled();
+    const warned = vi
+      .mocked(console.warn)
+      .mock.calls.map((c) => String(c[0]))
+      .join("\n");
+    expect(warned).toContain("kind-[31mprod[0m");
+    expect(warned).not.toContain("\x1b");
+  });
+});

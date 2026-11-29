@@ -19,6 +19,7 @@ import { sanitizeForTerminal } from "./terminal.js";
 import {
   assertCompositionPlanInvocation,
   compositionPlanNeedsExplicitConfirmation,
+  currentKubeContext,
   inspectKubernetesRequirements,
   loadDeployedCompositionPlan,
   loadProjectCompositionPlan,
@@ -119,9 +120,11 @@ export async function runRollback(options: {
   // state only.
   if (!dryRun && localComposition) {
     if (compositionPlanNeedsExplicitConfirmation(localComposition.plan) && !yes) {
+      const context = await currentKubeContext();
       throw new Error(
-        `Rollback target access is not independently verifiable. Confirm the current kubectl ` +
-          `context, then re-run with --yes. No cluster state was read or changed.`,
+        `Rollback target access is not independently verifiable. Current kubectl context: ` +
+          `${context ?? "(no current context / kubectl unavailable)"}. Confirm the current ` +
+          `kubectl context, then re-run with --yes. No cluster state was read or changed.`,
       );
     }
     const preflight = await preflightCompositionPlan(localComposition.plan, {
@@ -152,6 +155,22 @@ export async function runRollback(options: {
       throw new Error(
         `Failed to connect to cluster "${releaseName}-cluster": ` +
           `${sanitizeForTerminal(credResult.stderr.trim())}`,
+      );
+    }
+  } else if (!dryRun) {
+    // Legacy/partial infrastructure.json without GKE projectId/region cannot pin kubectl;
+    // surface the sanitized current context and require --yes before touching cluster state.
+    const context = await currentKubeContext();
+    console.warn(
+      `\n  !!! WARNING: infrastructure.json is missing projectId/region, so rollback cannot ` +
+        `pin kubectl to this release's cluster.\n      Current context: ` +
+        `${context ?? "(no current context / kubectl unavailable)"}\n`,
+    );
+    if (!yes) {
+      throw new Error(
+        "Refusing to roll back against an unpinned kubectl context. Confirm the context above " +
+          "and re-run with --yes (or restore projectId/region in .k8s-adapter/infrastructure.json). " +
+          "No cluster state was read or changed.",
       );
     }
   }
