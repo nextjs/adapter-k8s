@@ -133,6 +133,8 @@ flag resumes normal cleanup. Use it explicitly on both legs of a retention exerc
 
 The routing pod refuses to start on a manifest that does not match its own image, so a mismatched image/manifest pair fails loudly rather than serving another build's route classification.
 
+When rolling back against an unpinned or unverified kubectl context (such as a generic cluster without a cluster-identity UID check), `rollback` displays the current kubectl context and prompts for confirmation on an interactive terminal; pass `--yes` in non-interactive shells after confirming the active context.
+
 ### Why not `helm rollback`
 
 Use `npx adapter-k8s rollback`, not `helm rollback`. Helm revisions are reconciliation snapshots captured before the adapter's verified Service-selector cutover, not application release checkpoints. A raw Helm rollback does not restore adapter state, routing state, pool capacity, or CDN state, and can restore a pre-cutover stable Service selector. On Helm 4 it can also conflict with HPA-owned Deployment replicas; `--force-conflicts` bypasses that conflict but does not make the rollback safe.

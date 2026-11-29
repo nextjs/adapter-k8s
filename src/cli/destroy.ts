@@ -622,8 +622,9 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
   assertSafeReleaseName(releaseName);
   const infraPath = infrastructurePath(projectDir);
   const infra = existsSync(infraPath) ? JSON.parse(readFileSync(infraPath, "utf-8")) : undefined;
-  // S13: validate before any of these reach a gcloud/kubectl argv.
-  assertSafeInfrastructure(infra);
+  // S13: validate before any of these reach a gcloud/kubectl argv. Skip `hosts` (unused by
+  // destroy) so a hand-edited hostname entry can never block resource teardown.
+  assertSafeInfrastructure(infra, { skipHosts: true });
   if (Boolean(infra?.cacheRegion) !== Boolean(infra?.cacheProjectId)) {
     throw new Error(
       `infrastructure.json has an incomplete managed-cache identity: cacheRegion=${JSON.stringify(

@@ -1830,4 +1830,52 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     const allPath = path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml");
     expect(statSync(allPath).mode & 0o777).toBe(0o600);
   });
+
+  it("recovers an orphaned backup directory and cleans stale stage dirs left by an interrupted emit", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    // Simulate a crash between `renameSync(bundleDir, backup)` and `renameSync(stageDir, bundleDir)`.
+    const k8sDir = path.join(projectDir, ".k8s-adapter");
+    const backupDir = path.join(k8sDir, ".gitops.backup-deadbeef");
+    const staleStage = path.join(k8sDir, ".gitops.stage-stale123");
+    mkdirSync(backupDir, { recursive: true });
+    mkdirSync(staleStage, { recursive: true });
+    writeFileSync(
+      path.join(backupDir, "emit-metadata.json"),
+      JSON.stringify({
+        emitVersion: EMIT_VERSION,
+        buildId: PREV_BUILD,
+        previousBuildId: null,
+        releaseName: RELEASE,
+        namespace: "default",
+        registry: REGISTRY,
+        digests: {},
+        cdnTag: "t",
+        poolTopology: ["ssr"],
+        defaultPool: "ssr",
+        targetPlatforms: { [PREV_BUILD]: "linux/amd64" },
+        secretsMode: "external",
+      }),
+    );
+
+    await runEmit({ ...baseOptions() });
+    expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
+    expect(existsSync(backupDir)).toBe(false);
+    expect(existsSync(staleStage)).toBe(false);
+  });
+
+  it("refuses sops older than 3.7 (missing --filename-override support)", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "test-stable-key";
+    writeFileSync(path.join(projectDir, ".sops.yaml"), "creation_rules: []\n");
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "sops" && args.includes("--version")) {
+        return { exitCode: 0, stdout: "sops 3.6.1 (latest)\n", stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "" };
+    });
+
+    await expect(runEmit({ ...baseOptions(), firstDeploy: true, secrets: "sops" })).rejects.toThrow(
+      /requires sops >= 3\.7/,
+    );
+  });
 });

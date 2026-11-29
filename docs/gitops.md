@@ -188,7 +188,7 @@ Add `<release>/ks.yaml` to the namespace/category Kustomization that already dis
 objects in your cluster repository. In repositories where the top-level Flux `Kustomization`
 recursively discovers those objects, no additional parent entry is needed.
 
-SOPS encryption happens in the app checkout **before** the bundle is copied. The app repo's
+SOPS encryption happens in the app checkout **before** the bundle is copied (requires `sops` >= 3.7 for `--filename-override`). The app repo's
 `.sops.yaml` must therefore match the emitted source path, even when the cluster repo has its own
 rule for `kubernetes/**`. An age recipient is public and can safely be shared between the two
 configs:

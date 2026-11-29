@@ -1,6 +1,7 @@
 // src/cli/rollback.ts
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import readline from "node:readline";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { readState, type AdapterState } from "./state.js";
 import { discoverBuildPools, recordedBuildPools } from "./pool-topology.js";
@@ -36,6 +37,16 @@ import { runRevert } from "../cutover/run.js";
 import { CutoverExitError } from "../cutover/inputs.js";
 
 type RollbackCompositionRole = "current" | "target";
+
+function promptConfirmation(question: string): Promise<string> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(answer);
+    });
+  });
+}
 
 /**
  * A checkout may contain either side of a two-way rollback. Bind its plan to the matching
@@ -99,8 +110,9 @@ export async function runRollback(options: {
 
   const infraPath = infrastructurePath(projectDir);
   const infra = existsSync(infraPath) ? JSON.parse(readFileSync(infraPath, "utf-8")) : undefined;
-  // S13: validate before these reach a gcloud/kubectl argv.
-  assertSafeInfrastructure(infra);
+  // S13: validate before these reach a gcloud/kubectl argv. Skip `hosts` (unused by rollback)
+  // so a hand-edited hostname entry cannot block an emergency rollback.
+  assertSafeInfrastructure(infra, { skipHosts: true });
   const localComposition = loadProjectCompositionPlan(projectDir);
   if (localComposition && localComposition.plan.metadata.releaseName !== releaseName) {
     throw new Error(
@@ -119,16 +131,34 @@ export async function runRollback(options: {
   // not mutate the operator's kubeconfig (L13), so it skips this and reads local
   // state only.
   if (!dryRun && localComposition) {
-    if (compositionPlanNeedsExplicitConfirmation(localComposition.plan) && !yes) {
+    let explicitlyConfirmed = yes === true;
+    if (compositionPlanNeedsExplicitConfirmation(localComposition.plan) && !explicitlyConfirmed) {
       const context = await currentKubeContext();
-      throw new Error(
-        `Rollback target access is not independently verifiable. Current kubectl context: ` +
-          `${context ?? "(no current context / kubectl unavailable)"}. Confirm the current ` +
-          `kubectl context, then re-run with --yes. No cluster state was read or changed.`,
+      if (!process.stdin.isTTY) {
+        throw new Error(
+          `Rollback target access is not independently verifiable. Current kubectl context: ` +
+            `${context ?? "(no current context / kubectl unavailable)"}. Confirm the current ` +
+            `kubectl context, then re-run with --yes. No cluster state was read or changed.`,
+        );
+      }
+      console.warn(
+        `\n  !!! WARNING: rollback target access is not independently verifiable.\n` +
+          `      Current kubectl context: ${context ?? "(no current context / kubectl unavailable)"}\n`,
       );
+      const answer = await promptConfirmation(
+        `  Type "yes" to confirm this kubectl context is the intended cluster: `,
+      );
+      if (answer.trim() !== "yes") {
+        throw new Error(
+          "Rollback aborted: the current kubectl context was not confirmed as the intended " +
+            "cluster. No cluster state was read or changed.",
+        );
+      }
+      explicitlyConfirmed = true;
+      console.log("");
     }
     const preflight = await preflightCompositionPlan(localComposition.plan, {
-      explicitlyConfirmed: yes === true,
+      explicitlyConfirmed,
     });
     console.log(
       `  → Composition plan verified: ${preflight.clusterIdentity}; Kubernetes ` +
@@ -158,20 +188,32 @@ export async function runRollback(options: {
       );
     }
   } else if (!dryRun) {
-    // Legacy/partial infrastructure.json without GKE projectId/region cannot pin kubectl;
-    // surface the sanitized current context and require --yes before touching cluster state.
+    // Targets without GKE coordinates cannot pin kubectl automatically; surface the sanitized
+    // current context and require confirmation (interactive TTY prompt or --yes) before touching
+    // cluster state.
     const context = await currentKubeContext();
     console.warn(
-      `\n  !!! WARNING: infrastructure.json is missing projectId/region, so rollback cannot ` +
-        `pin kubectl to this release's cluster.\n      Current context: ` +
+      `\n  !!! WARNING: this target has no GKE coordinates to pin, so rollback will run ` +
+        `against your CURRENT kubectl context.\n      Current context: ` +
         `${context ?? "(no current context / kubectl unavailable)"}\n`,
     );
     if (!yes) {
-      throw new Error(
-        "Refusing to roll back against an unpinned kubectl context. Confirm the context above " +
-          "and re-run with --yes (or restore projectId/region in .k8s-adapter/infrastructure.json). " +
-          "No cluster state was read or changed.",
+      if (!process.stdin.isTTY) {
+        throw new Error(
+          "Refusing to roll back against an unpinned kubectl context non-interactively. " +
+            "Confirm the context above and re-run with --yes. No cluster state was read or changed.",
+        );
+      }
+      const answer = await promptConfirmation(
+        `  Type "yes" to confirm this kubectl context is the intended cluster: `,
       );
+      if (answer.trim() !== "yes") {
+        throw new Error(
+          "Rollback aborted: the current kubectl context was not confirmed as the intended " +
+            "cluster. No cluster state was read or changed.",
+        );
+      }
+      console.log("");
     }
   }
 

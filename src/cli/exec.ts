@@ -242,7 +242,7 @@ export function spawnStreaming(
   const child = spawn(plan.command, plan.args, {
     stdio: options?.stdio ?? ["ignore", "pipe", "pipe"],
     cwd: options?.cwd,
-    ...(options?.env ? { env: options.env } : {}),
+    ...(options?.env ? { env: { ...process.env, ...options.env } } : {}),
     shell: false, // M2: never a shell we don't escape for (see buildWindowsCmdInvocation)
     windowsVerbatimArguments: plan.windowsVerbatimArguments,
     ...(options?.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
@@ -292,10 +292,15 @@ export function exec(command: string, args: string[], options?: ExecOptions): Pr
         }
         if (pending.length > MAX_PENDING_LINE_BYTES) {
           const lastEsc = pending.lastIndexOf("\x1b");
-          const splitAt =
+          let splitAt =
             lastEsc > 0 && pending.length - lastEsc <= ESC_HOLD_BACK_BYTES
               ? lastEsc
               : pending.length;
+          // Avoid splitting a UTF-16 surrogate pair across flush boundaries.
+          if (splitAt > 0) {
+            const lastUnit = pending.charCodeAt(splitAt - 1);
+            if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) splitAt -= 1;
+          }
           dest.write(sanitizeForTerminal(pending.slice(0, splitAt)));
           pending = pending.slice(splitAt);
         }

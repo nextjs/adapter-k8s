@@ -711,6 +711,40 @@ export async function runEmit(options: EmitOptions): Promise<void> {
 
   const bundleDirRelative = path.join(".k8s-adapter", gitopsDirName());
   const bundleDir = path.join(projectDir, bundleDirRelative);
+  const bundleParentDir = path.dirname(bundleDir);
+  const bundleBase = path.basename(bundleDir);
+
+  // Crash recovery for an interrupted prior swap: if a previous emit was killed between
+  // `renameSync(bundleDir, backup)` and `renameSync(stageDir, bundleDir)`, restore the
+  // single surviving backup (or fail closed if multiple backups exist) and remove stale
+  // staging directories (which may hold inline credentials).
+  if (existsSync(bundleParentDir)) {
+    const entries = readdirSync(bundleParentDir, { withFileTypes: true }).filter((e) =>
+      e.isDirectory(),
+    );
+    const stageDirs = entries
+      .filter((e) => e.name.startsWith(`.${bundleBase}.stage-`))
+      .map((e) => path.join(bundleParentDir, e.name));
+    const backupDirs = entries
+      .filter((e) => e.name.startsWith(`.${bundleBase}.backup-`))
+      .map((e) => path.join(bundleParentDir, e.name));
+
+    if (!existsSync(bundleDir) && backupDirs.length === 1) {
+      renameSync(backupDirs[0]!, bundleDir);
+      console.warn(
+        `  ! Recovered ${bundleDirRelative}/ from interrupted emit backup (${path.basename(backupDirs[0]!)}).`,
+      );
+    } else if (!existsSync(bundleDir) && backupDirs.length > 1) {
+      throw new Error(
+        `${bundleDirRelative}/ is missing, but multiple interrupted-emit backup directories ` +
+          `exist (${backupDirs.map((d) => path.basename(d)).join(", ")}). Restore the intended ` +
+          `backup to ${bundleDirRelative}/ and remove the others before re-running emit.`,
+      );
+    }
+    for (const staleStage of stageDirs) {
+      rmSync(staleStage, { recursive: true, force: true });
+    }
+  }
 
   // --secrets sops preflight — BEFORE the build/push so a refusal costs nothing. Both
   // prerequisites are fail-closed: a missing binary and a missing config are hard errors,
@@ -733,6 +767,19 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           `. Install sops (https://github.com/getsops/sops) or pick another --secrets ` +
           `mode — emit never falls back to writing plaintext secrets.`,
       );
+    }
+    // Atomic staging passes `--filename-override` (added in sops 3.7.0) so `.sops.yaml`
+    // creation_rules.path_regex matches the final logical bundle path.
+    const verMatch = /sops\s+(\d+)\.(\d+)/i.exec(`${probe.stdout}\n${probe.stderr}`);
+    if (verMatch) {
+      const major = Number(verMatch[1]);
+      const minor = Number(verMatch[2]);
+      if (major < 3 || (major === 3 && minor < 7)) {
+        throw new Error(
+          `--secrets sops requires sops >= 3.7 (for --filename-override), found ${major}.${minor}. ` +
+            `Upgrade sops (https://github.com/getsops/sops) before emitting.`,
+        );
+      }
     }
     if (options.sopsConfig !== undefined) {
       const explicit = path.resolve(projectDir, options.sopsConfig);
@@ -1008,9 +1055,8 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       }
     }
   }
-  const bundleParentDir = path.dirname(bundleDir);
   mkdirSync(bundleParentDir, { recursive: true });
-  const stageDir = mkdtempSync(path.join(bundleParentDir, `.${path.basename(bundleDir)}.stage-`));
+  const stageDir = mkdtempSync(path.join(bundleParentDir, `.${bundleBase}.stage-`));
   try {
     mkdirSync(path.join(stageDir, "chart"), { recursive: true });
     mkdirSync(path.join(stageDir, "values"), { recursive: true });
@@ -1374,13 +1420,16 @@ export async function runEmit(options: EmitOptions): Promise<void> {
     throw err;
   }
 
+  // Non-inline bundles carry no plaintext secrets; relax mkdtemp's 0700 directory mode so
+  // non-root CI/Docker readers can read the committed bundle directory normally.
+  if (secretsMode !== "inline") {
+    chmodSync(stageDir, 0o755);
+  }
+
   // Atomic commit: backup prior bundle -> rename stageDir into place -> remove backup.
   const hadPrior = existsSync(bundleDir);
   const backupDir = hadPrior
-    ? path.join(
-        bundleParentDir,
-        `.${path.basename(bundleDir)}.backup-${randomBytes(4).toString("hex")}`,
-      )
+    ? path.join(bundleParentDir, `.${bundleBase}.backup-${randomBytes(4).toString("hex")}`)
     : null;
   try {
     if (hadPrior && backupDir) {
@@ -1399,7 +1448,15 @@ export async function runEmit(options: EmitOptions): Promise<void> {
     throw swapErr;
   }
   if (backupDir) {
-    rmSync(backupDir, { recursive: true, force: true });
+    try {
+      rmSync(backupDir, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      console.warn(
+        `  ! Bundle was updated, but removing backup directory ${path.basename(backupDir)} ` +
+          `failed (${sanitizeForTerminal(cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr))}). ` +
+          `Remove it manually when convenient.`,
+      );
+    }
   }
 
   console.log(

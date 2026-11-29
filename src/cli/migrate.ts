@@ -76,8 +76,10 @@ function promptConfirmation(question: string): Promise<string> {
   });
 }
 
-const MISSING_RESOURCE_TYPE_RE =
-  /(?:the server doesn't have a resource type|no matches for kind|could not find the requested resource)/i;
+// Narrow discovery-miss matcher: only match kubectl's explicit "CRD not installed" messages
+// (never generic HTTP 404 bodies like "could not find the requested resource", which an API
+// proxy or aggregated API can return transiently).
+const MISSING_RESOURCE_TYPE_RE = /(?:the server doesn't have a resource type|no matches for kind)/i;
 
 /** One annotate sweep: list by label selector, annotate each object found. */
 async function annotateByLabel(opts: {
@@ -87,8 +89,9 @@ async function annotateByLabel(opts: {
   dryRun: boolean;
   failures: string[];
   optionalCrd?: boolean;
+  skippedOptional?: string[];
 }): Promise<string[]> {
-  const { kind, labelSelector, namespace, dryRun, failures, optionalCrd } = opts;
+  const { kind, labelSelector, namespace, dryRun, failures, optionalCrd, skippedOptional } = opts;
   if (dryRun) {
     console.log(
       `  [dry-run] selector sweep: kubectl annotate ${kind} -n ${namespace} ` +
@@ -113,9 +116,10 @@ async function annotateByLabel(opts: {
   if (list.exitCode !== 0) {
     // Optional CRDs (ExternalSecrets) are absent on clusters without External Secrets Operator;
     // skip ONLY when kubectl specifically reports the resource type is not installed. RBAC
-    // denials, auth failures, and connectivity errors still fail closed below.
+    // denials, auth failures, and generic 404/connectivity errors still fail closed below.
     if (optionalCrd && MISSING_RESOURCE_TYPE_RE.test(list.stderr)) {
-      console.log(`    (skipping ${kind}: CRD not installed on cluster)`);
+      console.warn(`  ! skipping ${kind}: CRD not installed on cluster`);
+      skippedOptional?.push(kind);
       return [];
     }
     // Fail-closed accounting (N20 family): an unreadable list is NOT "nothing to
@@ -269,6 +273,7 @@ export async function runMigrate(options: MigrateOptions): Promise<void> {
 
   const failures: string[] = [];
   const annotated: string[] = [];
+  const skippedOptional: string[] = [];
   const releaseSelector = `app.kubernetes.io/name=${releaseName}`;
 
   // Per-build workloads and versioned Services: every Deployment/HPA/Service carrying a
@@ -334,6 +339,7 @@ export async function runMigrate(options: MigrateOptions): Promise<void> {
       dryRun,
       failures,
       optionalCrd: true,
+      skippedOptional,
     })),
     // The state ConfigMap: kubectl-created (not in any manifest), so a pruning
     // reconciler configured over the namespace would delete the release's only durable
@@ -362,12 +368,16 @@ export async function runMigrate(options: MigrateOptions): Promise<void> {
         `object annotated — an unannotated parked build is deleted on the first sync.`,
     );
   }
+  const skippedNote =
+    skippedOptional.length > 0
+      ? ` (skipped absent optional CRD(s): ${skippedOptional.join(", ")})`
+      : "";
   console.log(
     dryRun
       ? `\n[dry-run] Planned 8 selector sweeps. Object counts were not read because dry-run ` +
           `does not contact the cluster.`
       : `\n  ✓ Migration complete: ${annotated.length} object(s) carry the keep-at-birth ` +
-          `annotations. The release is safe to manage with a GitOps reconciler ` +
+          `annotations${skippedNote}. The release is safe to manage with a GitOps reconciler ` +
           `(cutover.mode: job bundles annotate new builds at birth from here on).`,
   );
 }

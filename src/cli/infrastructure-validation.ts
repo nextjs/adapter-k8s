@@ -40,7 +40,10 @@ export interface InfrastructureArgvFields {
  * Fields are optional because these commands tolerate a partial file (they degrade to
  * unpinned behavior with their own warnings); a PRESENT value must always be well-formed.
  */
-export function assertSafeInfrastructure(infra: InfrastructureArgvFields | null | undefined): void {
+export function assertSafeInfrastructure(
+  infra: InfrastructureArgvFields | null | undefined,
+  options?: { skipHosts?: boolean },
+): void {
   if (!infra) return;
   if (infra.projectId) assertSafeProjectId(infra.projectId);
   if (infra.region) assertSafeRegion(infra.region);
@@ -49,7 +52,7 @@ export function assertSafeInfrastructure(infra: InfrastructureArgvFields | null 
   if (infra.cacheProjectId) assertSafeProjectId(infra.cacheProjectId);
   // A region-shaped value; same charset as `region` (lowercase alnum + hyphen).
   if (infra.cacheRegion) assertSafeRegion(infra.cacheRegion);
-  if (infra.hosts !== undefined) {
+  if (!options?.skipHosts && infra.hosts !== undefined) {
     if (!Array.isArray(infra.hosts)) {
       throw new Error(`Unsafe infrastructure.json hosts: expected an array of DNS-1123 hostnames.`);
     }

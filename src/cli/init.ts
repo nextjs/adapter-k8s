@@ -694,7 +694,8 @@ export async function runInit(options: InitOptions): Promise<void> {
   if (dryRun) {
     console.log(`    [dry-run] gcloud iam roles create ${extRoleId} ${extRoleArgs.join(" ")}`);
     console.log(
-      `    [dry-run]   (on "already exists": gcloud iam roles update ${extRoleId} with the same permissions)`,
+      `    [dry-run]   (on "already exists": gcloud iam roles update ${extRoleId} with the same permissions; ` +
+        `if soft-deleted: gcloud iam roles undelete ${extRoleId} --project ${projectId} --quiet first)`,
     );
   } else {
     const created = await execCapture(
@@ -712,7 +713,12 @@ export async function runInit(options: InitOptions): Promise<void> {
         // GCP custom IAM roles stay soft-deleted for 7 days after `destroy`, during which
         // `roles create` returns ALREADY_EXISTS and `roles update` refuses a deleted role.
         // Undelete it automatically and retry the update so destroy -> re-init works cleanly.
-        if (updated.exitCode !== 0 && /deleted|undelete/i.test(updated.stderr)) {
+        // Note: after 7 days GCP purges the role and reserves its role ID for ~30 more days
+        // (up to 37 days total), during which undelete also fails.
+        if (
+          updated.exitCode !== 0 &&
+          /deleted role|is deleted|deleted state|undelete/i.test(updated.stderr)
+        ) {
           const undeleted = await execCapture(
             "gcloud",
             ["iam", "roles", "undelete", extRoleId, "--project", projectId, "--quiet"],
@@ -720,7 +726,10 @@ export async function runInit(options: InitOptions): Promise<void> {
           );
           if (undeleted.exitCode !== 0) {
             throw new Error(
-              `Undeleting custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(undeleted.stderr)}`,
+              `Undeleting custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(undeleted.stderr)}\n` +
+                `Note: GCP reserves a deleted custom role ID for up to 37 days (7 days soft-deleted + ` +
+                `~30 days post-purge). Wait for the reservation to expire, or re-run init with a different ` +
+                `--release-name.`,
             );
           }
           updated = await execCapture(

@@ -7,6 +7,7 @@
 // same flags docker does. The hardcoded `"docker"` string was therefore the only thing tying
 // the adapter to one runtime, and this module removes it.
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
+import { sanitizeForTerminal } from "./terminal.js";
 export {
   DEFAULT_TARGET_PLATFORM as TARGET_PLATFORM,
   parseTargetPlatform,
@@ -157,14 +158,15 @@ export async function checkContainerRuntime(): Promise<{
     resetContainerCliCache();
     selected = await resolveContainerCli();
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
+    const detail = sanitizeForTerminal(err instanceof Error ? err.message : String(err));
     const override = process.env.ADAPTER_K8S_CONTAINER_CLI?.trim();
+    const safeOverride = override ? sanitizeForTerminal(override) : "";
     return {
       name: "container runtime",
       status: "fail",
-      message: override ? detail : `none of ${CONTAINER_CLI_CANDIDATES.join(", ")} can build`,
-      fix: override
-        ? `Fix ${override} or unset ADAPTER_K8S_CONTAINER_CLI to auto-detect (${CONTAINER_CLI_CANDIDATES.join(", ")})`
+      message: detail || `none of ${CONTAINER_CLI_CANDIDATES.join(", ")} can build`,
+      fix: safeOverride
+        ? `Fix ${safeOverride} or unset ADAPTER_K8S_CONTAINER_CLI to auto-detect (${CONTAINER_CLI_CANDIDATES.join(", ")})`
         : `Install and start one of: ${CONTAINER_CLI_CANDIDATES.join(", ")} ` +
           `(nerdctl also requires a reachable buildkitd; or set ADAPTER_K8S_CONTAINER_CLI)`,
     };

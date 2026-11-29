@@ -14,6 +14,7 @@ import {
   assertSafeInfrastructure,
   infrastructurePath,
   outputDirName,
+  validatedVariant,
 } from "./infrastructure-validation.js";
 import {
   describeCompositionPlan,
@@ -163,7 +164,18 @@ async function checkDomainForHost(opts: {
 
   // CNAME for DNS authorization (Certificate Manager)
   if (projectId) {
-    const authName = gcpDnsAuthorizationName(releaseName, host);
+    let authName: string;
+    try {
+      authName = gcpDnsAuthorizationName(releaseName, normalizedHost);
+    } catch (err) {
+      results.push({
+        name: `  Hostname`,
+        status: "fail",
+        message: sanitizeForTerminal(err instanceof Error ? err.message : String(err)),
+        fix: "Fix the invalid hostname in .k8s-adapter/infrastructure.json",
+      });
+      return results;
+    }
     const authResult = await execCapture(
       "gcloud",
       [
@@ -352,10 +364,16 @@ export async function runDoctor(options: {
     });
   }
 
+  const variant = validatedVariant();
+  const configBase = variant ? `adapter.config.${variant}` : "adapter.config";
   const configExists =
-    existsSync(path.join(projectDir, "adapter.config.mjs")) ||
-    existsSync(path.join(projectDir, "adapter.config.ts")) ||
-    existsSync(path.join(projectDir, "adapter.config.js"));
+    existsSync(path.join(projectDir, `${configBase}.mjs`)) ||
+    existsSync(path.join(projectDir, `${configBase}.ts`)) ||
+    existsSync(path.join(projectDir, `${configBase}.js`)) ||
+    (variant !== undefined &&
+      (existsSync(path.join(projectDir, "adapter.config.mjs")) ||
+        existsSync(path.join(projectDir, "adapter.config.ts")) ||
+        existsSync(path.join(projectDir, "adapter.config.js"))));
   results.push(
     configExists
       ? { name: "adapter.config", status: "pass", message: "Found" }

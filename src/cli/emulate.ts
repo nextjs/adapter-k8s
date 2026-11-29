@@ -20,7 +20,7 @@ import {
 import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { outputDirName } from "./infrastructure-validation.js";
+import { outputDirName, validatedVariant } from "./infrastructure-validation.js";
 import { EXEC_TIMEOUTS, execCapture, execOrThrow, spawnStreaming } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { resolveContainerCli, CONTAINER_CLI_CANDIDATES } from "./container-runtime.js";
@@ -244,8 +244,13 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     }
   }
 
-  // --- 2. Stage configs under .k8s-adapter/emulate-config (gitignored; never pollute projectDir/config) ---
-  const configDir = path.join(projectDir, ".k8s-adapter", "emulate-config");
+  // --- 2. Stage configs under .k8s-adapter/emulate-config (variant-scoped, gitignored; never pollute projectDir/config) ---
+  const variant = validatedVariant();
+  const configDir = path.join(
+    projectDir,
+    ".k8s-adapter",
+    variant ? `emulate-config.${variant}` : "emulate-config",
+  );
   {
     rmSync(configDir, { recursive: true, force: true });
     mkdirSync(configDir, { recursive: true });

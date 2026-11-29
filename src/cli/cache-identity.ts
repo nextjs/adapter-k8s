@@ -130,13 +130,16 @@ export async function claimManagedCacheIdentity(
     data: { projectId: expected.projectId, region: expected.region },
   });
 
+  // The identity must precede paid provisioning, which precedes Helm's --create-namespace.
   // Attempt ConfigMap creation FIRST so namespace-scoped RBAC (without cluster-level
-  // `create namespaces`) succeeds when the namespace already exists. Only create the
-  // namespace on a namespace-specific NotFound, then retry the ConfigMap create.
+  // `create namespaces`) succeeds when the namespace already exists. Bootstrap the namespace
+  // without adopting or changing an existing one ONLY when Kubernetes specifically reports our
+  // validated namespace is NotFound; concurrent creates may race to AlreadyExists.
   let created = await execCaptureStdin("kubectl", ["create", "-f", "-"], manifest, {
     timeoutMs: EXEC_TIMEOUTS.kubectl,
   });
-  if (created.exitCode !== 0 && /namespaces?\s+"[^"]+"\s+not found/i.test(created.stderr)) {
+  const namespaceNotFoundRe = new RegExp(`namespaces?\\s+"${namespace}"\\s+not found`, "i");
+  if (created.exitCode !== 0 && namespaceNotFoundRe.test(created.stderr)) {
     const namespaceCreated = await execCapture("kubectl", ["create", "namespace", namespace], {
       timeoutMs: EXEC_TIMEOUTS.kubectl,
     });

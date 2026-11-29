@@ -495,7 +495,33 @@ describe("runMigrate — unpinnable kubectl context (destroy's C1 guard idiom)",
 
     await runMigrate({ projectDir: tmpDir, releaseName: RELEASE, yes: true });
     expect(printed()).toContain("CRD not installed on cluster");
+    expect(printed()).toContain(
+      "skipped absent optional CRD(s): externalsecrets.external-secrets.io",
+    );
     expect(printed()).toContain("11 object(s) carry the keep-at-birth annotations");
+  });
+
+  it("still fails closed on generic HTTP 404 ('could not find the requested resource') for ExternalSecrets", async () => {
+    writeInfra(PINNED_INFRA);
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
+      if (args[0] === "get" && args[1] === "externalsecrets.external-secrets.io") {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Error from server (NotFound): the server could not find the requested resource",
+        };
+      }
+      if (args[0] === "get") {
+        const key = `${args[1]}|${args[args.indexOf("-l") + 1]}`;
+        const names = RETAINED[key] ?? [];
+        return { exitCode: 0, stdout: names.length ? `${names.join("\n")}\n` : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }) as never);
+
+    await expect(
+      runMigrate({ projectDir: tmpDir, releaseName: RELEASE, yes: true }),
+    ).rejects.toThrow(/Migration incomplete/);
   });
 
   it("still fails closed when listing ExternalSecrets fails with an RBAC or connectivity error", async () => {

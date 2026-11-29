@@ -125,4 +125,35 @@ describe("published package consumer surface", () => {
     }
     expect(leaks).toEqual([]);
   });
+
+  it("only references real exported target/adapter functions in published skills", async () => {
+    const publicExports = new Set(Object.keys(await import("../src/index.js")));
+    const knownNonExports = new Set(["describe", "get", "connect", "on", "log", "exit", "require"]);
+    const missing: string[] = [];
+    for (const file of markdownFiles(path.join(repoRoot, "skills"))) {
+      const content = readFileSync(file, "utf8");
+      // Match backticked camelCase function invocations like `envoyGatewayIngressSources(...)`.
+      // Requiring an internal uppercase letter avoids matching English prose like `node(s)`.
+      for (const match of content.matchAll(/`([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\(/g)) {
+        const name = match[1]!;
+        if (knownNonExports.has(name)) continue;
+        if (!publicExports.has(name)) {
+          missing.push(
+            `${path.relative(repoRoot, file)}: \`${name}(...)\` is not exported from src/index.ts`,
+          );
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+
+    const configSurface = readFileSync(
+      path.join(repoRoot, "skills", "configure", "references", "config-surface.md"),
+      "utf8",
+    );
+    expect(configSurface).toContain(
+      "envoyGatewayIngressSources({ namespace, gateways?, gatewayClasses? })",
+    );
+    expect(configSurface).toContain("backendHealth: gkeHealthCheckPolicy()");
+    expect(configSurface).not.toContain("gkeHealthCheckPolicy(opts");
+  });
 });

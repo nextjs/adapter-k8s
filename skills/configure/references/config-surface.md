@@ -75,8 +75,8 @@ cache: {
 | cluster   | `kubernetesCluster(options?)`, `gkeCluster(options?)`                                                  | `defineClusterComponent`  |
 | exposure  | `gatewayApiExposure(opts)`, `httpRouteExposure(opts)`, `ingressExposure(opts)`, `manualExposure(opts)` | `defineExposureComponent` |
 | routing   | `portableRouting()` (default), `envoyNativeRouting(opts?)`, `gkeNativeRouting(opts?)`                  | `defineRoutingComponent`  |
-| resources | `gkeHealthCheckPolicy(opts?)` (optional)                                                               | `defineResourceComponent` |
-| helpers   | `gkeIngressSources()`, `envoyGatewayIngressSources(opts?)`                                             | —                         |
+| resources | none required                                                                                          | `defineResourceComponent` |
+| helpers   | `gkeIngressSources()`, `envoyGatewayIngressSources(opts)`, `gkeHealthCheckPolicy()`                    | —                         |
 
 ### `kubernetesCluster(options?)`
 
@@ -116,7 +116,8 @@ gatewayApiExposure({
   addresses: [{ type: 'IPAddress', value: '1.2.3.4' }],
   requestTimeout: '0s',          // optional; whole-response limit, omitted uses controller default
   releaseAddresses: [{ type: 'NamedAddress', nameSuffix: '-ip' }],
-  ingressSources: { cidrs: [], podSelectors: [{ namespace: 'envoy-gateway-system', labels: {...} }] }, // or gkeIngressSources() / envoyGatewayIngressSources({ gatewayNamespace?, gatewayClassName?, gatewayName?, gatewayOwnerNamespace? })
+  backendHealth: gkeHealthCheckPolicy(), // optional (GKE): emits HealthCheckPolicy per pool
+  ingressSources: { cidrs: [], podSelectors: [{ namespace: 'envoy-gateway-system', labels: {...} }] }, // or gkeIngressSources() / envoyGatewayIngressSources({ namespace, gateways?, gatewayClasses? })
 })
 ```
 
@@ -148,10 +149,11 @@ Attaches to a Gateway someone else owns: emits **HTTPRoutes only** — no Gatewa
 
 `{ className, hosts, tlsSecretName?, certManager?, annotations?, ingressSources }` — `tlsSecretName` or `certManager` required when any host has TLS; `ingressSources` is required.
 
-### Ingress-source helpers
+### Exposure and ingress-source helpers
 
-- `gkeIngressSources()` — returns the Google Cloud external/internal LB health-check and proxy CIDR ranges for GKE `gatewayApiExposure`.
-- `envoyGatewayIngressSources({ gatewayNamespace?, gatewayClassName?, gatewayName?, gatewayOwnerNamespace? })` — returns both per-gateway (`owning-gateway-name` + `owning-gateway-namespace`) and merged-gateway (`owning-gatewayclass`) pod selectors for Envoy Gateway.
+- `gkeIngressSources()` — returns the Google Frontend (GFE) proxy and health-check CIDR ranges for the GKE global external Gateway preset.
+- `envoyGatewayIngressSources({ namespace, gateways?, gatewayClasses? })` — requires the Envoy proxy `namespace` plus at least one `gateways` (`[{ name, namespace }]` for non-merged proxies) or `gatewayClasses` (`string[]` for merged proxies) entry; returns only the selector mode(s) you pass.
+- `gkeHealthCheckPolicy()` — takes no arguments; pass to `backendHealth` on `gatewayApiExposure` or `httpRouteExposure` when targeting GKE to emit per-pool `HealthCheckPolicy` objects.
 
 ### `manualExposure(options)`
 
