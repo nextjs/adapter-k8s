@@ -8,7 +8,7 @@ import {
 } from "../../src/pool-server/dispatch.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ResolveResult } from "../../src/pool-server/resolve.js";
-import { writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -3689,4 +3689,186 @@ describe("getContentType", () => {
       expect(getContentType(p)).toBe(expected);
     });
   }
+});
+
+describe("PR 2b dispatch parity, stale ISR, basePath strictDynamicRoutes, edge https & direct-serve", () => {
+  it("bypasses stored + seed direct-serve when stored ISR prerender is stale so live handler regenerates", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dispatch-stale-isr-"));
+    try {
+      const seedFile = path.join(tmpDir, "post.html");
+      writeFileSync(seedFile, "<html>build-seed</html>");
+      const invoked = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          has: (p: string) => p === "/post",
+          get: () => ({ id: "/post", pathname: "/post", filePath: "post.js", type: "APP_PAGE" }),
+          load: vi.fn().mockResolvedValue(vi.fn()),
+        } as any,
+        poolName: "default",
+        buildId: "b1",
+        staticAssets: [
+          {
+            pathname: "/post",
+            filePath: seedFile,
+            contentType: "text/html; charset=utf-8",
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+          },
+        ],
+        localHandlerInvoker: invoked,
+        platformCache: {
+          read: vi.fn().mockResolvedValue(null),
+          readStored: vi.fn().mockResolvedValue({
+            isStale: true,
+            value: { kind: "APP_PAGE", html: "<html>stale-stored</html>", status: 200 },
+          }),
+        },
+      });
+
+      const req = mockReq("/post");
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "route",
+        pool: "default",
+        matchedPathname: "/post",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+
+      expect(invoked).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces strictDynamicRoutes under basePath by stripping basePath before regex check", async () => {
+    const invoked = vi.fn().mockResolvedValue(undefined);
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        has: (p: string) => p === "/docs/blog/[slug]",
+        get: () => ({
+          id: "/blog/[slug]",
+          pathname: "/docs/blog/[slug]",
+          filePath: "b.js",
+          type: "APP_PAGE",
+        }),
+        load: vi.fn().mockResolvedValue(vi.fn()),
+      } as any,
+      poolName: "default",
+      buildId: "b1",
+      basePath: "/docs",
+      staticAssets: [],
+      strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
+      prerenderedPaths: new Set(["/blog/known"]),
+      localHandlerInvoker: invoked,
+    });
+
+    const req = mockReq("/docs/blog/unknown");
+    const res = mockRes();
+    await dispatcher.dispatch(req, res, {
+      kind: "route",
+      pool: "default",
+      matchedPathname: "/docs/blog/[slug]",
+      routeMatches: { slug: "unknown" },
+      resolvedHeaders: undefined,
+    });
+
+    expect(invoked).not.toHaveBeenCalled();
+    expect(res._status).toBe(404);
+  });
+
+  it("passes https protocol from x-forwarded-proto to edge route runners", async () => {
+    let seenUrl = "";
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        has: (p: string) => p === "/api/edge",
+        get: () => ({
+          id: "/api/edge",
+          pathname: "/api/edge",
+          filePath: "edge.js",
+          type: "APP_ROUTE",
+          runtime: "edge",
+        }),
+        load: vi.fn(),
+      } as any,
+      poolName: "default",
+      buildId: "b1",
+      staticAssets: [],
+      edgeRouteRunner: async (params) => {
+        seenUrl = params.request.url;
+        return { response: new Response("ok", { status: 200 }) };
+      },
+    });
+
+    const req = mockReq("/api/edge?foo=1", {
+      host: "app.example.com",
+      "x-forwarded-proto": "https",
+    });
+    const res = mockRes();
+    await dispatcher.dispatch(req, res, {
+      kind: "route",
+      pool: "default",
+      matchedPathname: "/api/edge",
+      routeMatches: null,
+      resolvedHeaders: undefined,
+    });
+
+    expect(seenUrl).toBe("https://app.example.com/api/edge?foo=1");
+  });
+
+  it("sets content-length, strips cache-tag, and omits body on HEAD for direct-served stored prerenders", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dispatch-head-stored-"));
+    try {
+      const seedFile = path.join(tmpDir, "about.html");
+      writeFileSync(seedFile, "<html>seed</html>");
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          has: () => false,
+          get: () => undefined,
+          load: vi.fn(),
+        } as any,
+        poolName: "default",
+        buildId: "b1",
+        staticAssets: [
+          {
+            pathname: "/about",
+            filePath: seedFile,
+            contentType: "text/html; charset=utf-8",
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+          },
+        ],
+        platformCache: {
+          read: vi.fn().mockResolvedValue(null),
+          readStored: vi.fn().mockResolvedValue({
+            isStale: false,
+            value: {
+              kind: "APP_PAGE",
+              html: "<html>fresh</html>",
+              status: 200,
+              headers: { "cache-tag": "stale-tag", "x-next-cache-tags": "_N_T_/about" },
+            },
+          }),
+        },
+      });
+
+      const req = Object.assign(mockReq("/about"), { method: "HEAD" });
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "route",
+        pool: "default",
+        matchedPathname: "/about",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+
+      expect(res._status).toBe(200);
+      expect(res._headers["content-length"]).toBe(String(Buffer.byteLength("<html>fresh</html>")));
+      expect(res._headers["cache-tag"]).toBeUndefined();
+      expect(res._headers["x-next-cache-tags"]).toBeUndefined();
+      expect(res._body).toBe("");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

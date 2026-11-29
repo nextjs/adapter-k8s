@@ -189,4 +189,41 @@ describe("retained build HTTP boundary", () => {
     expect(response.status).toBe(404);
     expect(facts().invocations).toBe(0);
   });
+
+  it("answers 504 on timeout and strips cache-tag / x-next-cache-tags from retained responses", async () => {
+    const slow = await listen(
+      createServer(() => {
+        // Never reply so timeout fires.
+      }),
+    );
+    const tagged = await listen(
+      createServer((_req, res) => {
+        res.writeHead(200, {
+          "cache-control": "public, max-age=3600",
+          "cache-tag": "deploy-old",
+          "x-next-cache-tags": "_N_T_/page",
+        });
+        res.end("ok");
+      }),
+    );
+    const proxy = await listen(
+      createServer(async (req, res) => {
+        if (req.url === "/slow") {
+          await proxyRetainedBuild(req, res, slow, 40);
+        } else {
+          await proxyRetainedBuild(req, res, tagged, 1000);
+        }
+      }),
+    );
+
+    const timedOutRes = await fetch(proxy + "/slow");
+    expect(timedOutRes.status).toBe(504);
+    expect(timedOutRes.headers.get("cache-control")).toBe("no-store");
+
+    const okRes = await fetch(proxy + "/tagged");
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("cache-control")).toBe("no-store");
+    expect(okRes.headers.get("cache-tag")).toBeNull();
+    expect(okRes.headers.get("x-next-cache-tags")).toBeNull();
+  });
 });

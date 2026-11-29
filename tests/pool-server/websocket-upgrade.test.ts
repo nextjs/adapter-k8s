@@ -873,4 +873,80 @@ describe("handleWebSocketUpgrade", () => {
       errorSpy.mockRestore();
     }
   });
+
+  it("strips x-adapter-middle-cache and x-adapter-asset headers on incoming upgrades", async () => {
+    let seenHeaders: Record<string, unknown> = {};
+    const upgradeHandler = vi.fn(
+      async (_ctx: unknown, runtime: { node: { req: IncomingMessage; socket: Duplex } }) => {
+        seenHeaders = { ...runtime.node.req.headers };
+        runtime.node.socket.end(
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        return { upgraded: true };
+      },
+    );
+    const { deps } = dependencies({ upgradeHandler });
+    const { socket } = captureSocket();
+    const req = request("/rooms/alpha", {
+      "x-adapter-middle-cache": "1",
+      "x-adapter-asset": "spoofed",
+    });
+    await expect(handleWebSocketUpgrade(deps, req, socket, Buffer.alloc(0))).resolves.toBe(
+      "accepted-local",
+    );
+    expect(seenHeaders["x-adapter-middle-cache"]).toBeUndefined();
+    expect(seenHeaders["x-adapter-asset"]).toBeUndefined();
+  });
+
+  it("answers 504 (not 502) and flushes the response when a cross-pool WS handshake times out", async () => {
+    const silentSibling = createServer(() => undefined);
+    silentSibling.on("upgrade", () => {
+      // Hold open until deadline fires.
+    });
+    await new Promise<void>((resolve) => silentSibling.listen(0, "127.0.0.1", resolve));
+    const port = (silentSibling.address() as { port: number }).port;
+    const { deps } = dependencies({
+      handshakeTimeoutMs: 40,
+      resolution: {
+        kind: "route",
+        pool: "other",
+        matchedPathname: "/ws",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      },
+      resolvePoolEndpoint: () => ({ hostname: "127.0.0.1", port }),
+    });
+    const { socket, text } = captureSocket();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0))).resolves.toBe(
+        "rejected",
+      );
+      expect(text()).toContain("HTTP/1.1 504 Gateway Timeout");
+    } finally {
+      errorSpy.mockRestore();
+      socket.destroy();
+      await new Promise<void>((resolve) => silentSibling.close(() => resolve()));
+    }
+  });
+
+  it("emits Upgrade without duplicating Connection on a 426 rejection response", async () => {
+    const { deps } = dependencies({
+      resolution: {
+        kind: "middleware-response",
+        response: new Response("upgrade required", {
+          status: 426,
+          headers: { upgrade: "websocket", connection: "Upgrade" },
+        }),
+      },
+    });
+    const { socket, text } = captureSocket();
+    await expect(handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0))).resolves.toBe(
+      "rejected",
+    );
+    const raw = text();
+    expect(raw).toContain("HTTP/1.1 426 Upgrade Required\r\n");
+    expect(raw).toContain("upgrade: websocket\r\n");
+    expect(raw.match(/^connection:/gim)).toHaveLength(1);
+  });
 });

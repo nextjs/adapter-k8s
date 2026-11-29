@@ -1,4 +1,4 @@
-import { REQUEST_HEAD_TIMEOUT_MS } from "./dispatch.js";
+import { guardStreamErrors, REQUEST_HEAD_TIMEOUT_MS } from "./dispatch.js";
 import {
   request,
   type IncomingHttpHeaders,
@@ -11,6 +11,10 @@ import {
   INTERNAL_SECRET_HEADER,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
 } from "../routing-common.js";
+
+// Absolute post-header cap matching dispatch's PROXY_ABSOLUTE_DEADLINE_MS so a trickling
+// retained pod cannot pin sockets/FDs indefinitely.
+const RETENTION_ABSOLUTE_DEADLINE_MS = 300_000;
 
 const hopHeaders = [
   "connection",
@@ -37,8 +41,20 @@ export function proxyRetainedBuild(
   res: ServerResponse,
   origin: string,
   timeoutMs = REQUEST_HEAD_TIMEOUT_MS,
+  absoluteDeadlineMs = RETENTION_ABSOLUTE_DEADLINE_MS,
 ): Promise<void> {
   return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let upstreamRes: IncomingMessage | undefined;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(absoluteTimer);
+      resolve();
+    };
+
     const headers = clean(req.headers);
     for (const name of [
       ...INTERNAL_DISPATCH_HEADERS,
@@ -49,39 +65,65 @@ export function proxyRetainedBuild(
       "x-adapter-asset",
     ])
       delete headers[name];
+
     const upstream = request(
       origin,
       { path: req.url, method: req.method, headers, agent: false },
       (response) => {
+        upstreamRes = response;
         clearTimeout(timer);
-        // An old response must not populate the active build's CDN key. The retained
-        // pool still evaluates its own middleware and may cache asset bytes locally.
+        // An old response must not populate the active build's CDN key or inherit its cache
+        // tags. Strip cache-tag / x-next-cache-tags alongside forcing `cache-control: no-store`.
+        const responseHeaders = clean(response.headers);
+        delete responseHeaders["cache-tag"];
+        delete responseHeaders["x-next-cache-tags"];
         res.writeHead(response.statusCode ?? 502, {
-          ...clean(response.headers),
+          ...responseHeaders,
           "cache-control": "no-store",
         });
-        response.on("error", (error) => res.destroy(error));
+        response.on("error", (error) => {
+          res.destroy(error);
+          finish();
+        });
+        response.once("end", finish);
         response.pipe(res);
       },
     );
-    const timer = setTimeout(
-      () => upstream.destroy(new Error("Retained build timed out")),
-      timeoutMs,
-    );
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      upstream.destroy(new Error("Retained build timed out"));
+    }, timeoutMs);
+    timer.unref?.();
+
+    const absoluteTimer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error("Retained build response exceeded absolute deadline");
+      upstreamRes?.destroy(err);
+      upstream.destroy(err);
+      if (res.headersSent && !res.writableEnded) res.destroy(err);
+    }, absoluteDeadlineMs);
+    absoluteTimer.unref?.();
+
     upstream.on("error", () => {
       clearTimeout(timer);
+      clearTimeout(absoluteTimer);
       if (res.headersSent) res.destroy();
       else {
-        res.writeHead(502, { "cache-control": "no-store" });
-        res.end("Retained build unavailable");
+        res.writeHead(timedOut ? 504 : 502, { "cache-control": "no-store" });
+        res.end(timedOut ? "Retained build timed out" : "Retained build unavailable");
       }
-      resolve();
+      finish();
     });
     res.on("close", () => {
-      clearTimeout(timer);
+      upstreamRes?.destroy();
       upstream.destroy();
-      resolve();
+      finish();
     });
+    // Guard incoming request stream errors without using destructive `pipeline(req, upstream)`
+    // (which would tear down `req` before a 502/504 could finish cleanly).
+    guardStreamErrors(req);
+    req.on("error", () => upstream.destroy());
     req.on("aborted", () => upstream.destroy());
     req.pipe(upstream);
   });

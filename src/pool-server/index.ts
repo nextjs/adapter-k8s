@@ -242,7 +242,9 @@ async function readRequestBody(
         }
         chunks.push(buf);
       };
+      let ended = false;
       const onEnd = (): void => {
+        ended = true;
         cleanup();
         resolve();
       };
@@ -250,14 +252,21 @@ async function readRequestBody(
         cleanup();
         reject(err);
       };
+      const onClose = (): void => {
+        if (ended) return;
+        cleanup();
+        reject(new Error("request closed before body completed"));
+      };
       const cleanup = (): void => {
         stream.off("data", onData);
         stream.off("end", onEnd);
         stream.off("error", onError);
+        stream.off("close", onClose);
       };
       stream.on("data", onData);
       stream.once("end", onEnd);
       stream.once("error", onError);
+      stream.once("close", onClose);
     });
   } catch (err) {
     // Nothing is retained on a failed read — release immediately.
@@ -769,6 +778,7 @@ function hasRegisteredCacheHandler(distDir: string): boolean {
  * 404 stays a 404 rather than becoming an error.
  */
 function resolveWithinRoot(root: string, relPath: string): string | null {
+  if (relPath.includes("\0")) return null;
   const rel = relPath.startsWith("/") ? relPath : `/${relPath}`;
   const resolved = path.resolve(root, `.${rel}`);
   if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
@@ -1110,6 +1120,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   }
 
   const port = parseInt(process.env.PORT ?? "3000", 10);
+  // Updated from `server.start()` when PORT=0 so internal loopback fetches (e.g. /_next/image)
+  // dial the actual kernel-assigned listening port rather than port 0.
+  let boundPort = port;
   const releaseName = process.env.RELEASE_NAME ?? "nextjs";
   const configDir = process.env.CONFIG_DIR ?? "/config";
 
@@ -2144,7 +2157,15 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         path.join(distDir, "static"),
         staticPathname.slice("/_next/static/".length),
       );
-      if (filePath && existsSync(filePath)) {
+      let staticStat: ReturnType<typeof statSync> | null = null;
+      if (filePath) {
+        try {
+          staticStat = statSync(filePath);
+        } catch {
+          staticStat = null;
+        }
+      }
+      if (filePath && staticStat?.isFile()) {
         // N31: a build asset answers GET/HEAD only. `next start`'s router-server sets
         // `Allow: GET, HEAD` and 405s every other method BEFORE serveStatic (measured:
         // POST/PUT/DELETE on a chunk → 405; the adapter used to answer 200 with the full body
@@ -2170,7 +2191,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // S14: memoized per file — see staticAssetEtagForFile. Build chunks are immutable
         // within a build, so re-hashing them per request was pure waste (and a full
         // synchronous read of a multi-hundred-KiB chunk on the event loop each time).
-        const staticStat = statSync(filePath);
         const etag = staticAssetEtagForFile(filePath, staticStat, () => readFileSync(filePath));
         const responseHeaders = {
           "content-type": getContentType(staticPathname),
@@ -2263,12 +2283,25 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // previewModeId, same gate as the strict-404 yield in dispatch.ts) must fall through
         // to a live render, exactly as `next start` does. An invalid cookie value changes
         // nothing — honoring arbitrary values would let any client bust this tier.
+        let dataStat: ReturnType<typeof statSync> | null = null;
+        if (filePath) {
+          try {
+            dataStat = statSync(filePath);
+          } catch {
+            dataStat = null;
+          }
+        }
         if (
           dataPageIsPrerendered &&
           filePath &&
-          existsSync(filePath) &&
+          dataStat?.isFile() &&
           !isVerifiedPreviewRequest(req)
         ) {
+          // Scope 405 strictly to static/SSG data files (not handler-owned getServerSideProps POST).
+          if (!isReadMethod(req.method)) {
+            methodNotAllowed(res);
+            return;
+          }
           const content = readFileSync(filePath);
           res.writeHead(200, {
             "content-type": "application/json; charset=utf-8",
@@ -2556,7 +2589,16 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             ? resolveWithinRoot(staticRoot, filesystemImagePath.slice("/_next/static/".length))
             : null;
 
-          // A null result means the path escaped its root — reject traversal.
+          // A null result means the path escaped its root (or contained NUL). For NUL bytes,
+          // match `next start` parity ("The requested resource isn't a valid image.") rather than
+          // hitting fs APIs with NUL or reporting a traversal wording.
+          if (filesystemImagePath.includes("\0")) {
+            return {
+              kind: "error",
+              status: 400,
+              body: "The requested resource isn't a valid image.",
+            };
+          }
           if (
             publicFile === null ||
             (filesystemImagePath.startsWith("/_next/static/") && staticFile === null)
@@ -2636,7 +2678,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             // exactly when the decoded-pathname check above decided it was missing.
             const loopbackUrl =
               publicImagePath === decodedImagePath ? urlParam.url : `${basePath}${urlParam.url}`;
-            const selfUrl = `http://127.0.0.1:${port}${loopbackUrl}`;
+            const selfUrl = `http://127.0.0.1:${boundPort}${loopbackUrl}`;
             const imgRes = await fetch(selfUrl, {
               signal: AbortSignal.timeout(5000),
               // The EXTERNAL path re-validates every redirect hop against the SSRF
@@ -2646,6 +2688,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
               redirect: "manual",
             });
             if (imgRes.status >= 300 && imgRes.status < 400) {
+              void imgRes.body?.cancel().catch(() => {});
               // Adapter-specific, so the adapter's own wording stays: upstream's internal
               // fetch is in-process and has no redirect to refuse, and 502 says what
               // happened (an upstream we would not follow) better than upstream's generic
@@ -2667,6 +2710,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             // page's bytes from ever being served back.
             const declaredLen = parseInt(imgRes.headers.get("content-length") ?? "", 10);
             if (Number.isFinite(declaredLen) && declaredLen > imageByteLimit) {
+              void imgRes.body?.cancel().catch(() => {});
               return {
                 kind: "error",
                 status: 413,
@@ -2756,48 +2800,97 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         }
       };
 
+      const getImageCache = async () => {
+        const pending = (imageCache ??= createImageCache({
+          projectDir: imageProjectDir,
+          distDir,
+          buildId,
+          config: imageRuntime.config,
+        }));
+        try {
+          return await pending;
+        } catch (err) {
+          // Clear ONLY the failed promise so transient cache init errors never poison all
+          // subsequent image requests for the lifetime of the pod.
+          if (imageCache === pending) imageCache = undefined;
+          throw err;
+        }
+      };
+
       const optimizeKey = JSON.stringify([distDir, imageVariantKey(params)]);
 
       let outcome: ImageOptimizationOutcome;
       try {
         outcome = await runOrJoinImageOptimization(optimizeKey, async () => {
-          // S32(a): admission BEFORE the source read, so a queued request holds nothing but its
-          // request state. Only the request that actually runs the work takes a slot; the ones
-          // that join an in-flight key hold no source memory at all and so need none.
-          const admission = await acquireImageAdmission();
-          if (!admission) {
-            // Shed rather than park: same 503 the encode semaphore used to answer with, now
-            // answered before a single byte of source has been read.
-            return { kind: "error", status: 503, body: "Image optimization unavailable" };
+          if (sourceCoveredByMiddleware) {
+            // S32(a): admission BEFORE the source read for uncached middleware-covered images.
+            const admission = await acquireImageAdmission();
+            if (!admission) {
+              return { kind: "error", status: 503, body: "Image optimization unavailable" };
+            }
+            try {
+              return await optimizeImage(admission);
+            } catch (error) {
+              if (error instanceof imageRuntime.upstream.ImageError) {
+                return { kind: "error", status: error.statusCode, body: error.message };
+              }
+              throw error;
+            } finally {
+              admission.release();
+            }
           }
-          let backgroundWork: Promise<unknown> | undefined;
+
+          // Move admission INSIDE the miss/SWR loader so cache HITs never acquire admission
+          // and are never shed with 503 when upstream fetches/encodes are saturated.
+          const pendingWaitUntil = new Set<Promise<unknown>>();
+          let loaderAdmission: ImageAdmission | undefined;
+          let released = false;
+          const releaseLoaderAdmission = () => {
+            if (released || !loaderAdmission) return;
+            released = true;
+            loaderAdmission.release();
+          };
+          let loaderCompleted = false;
+          let cacheGetSettled = false;
+          const maybeReleaseAdmission = () => {
+            if (cacheGetSettled && loaderCompleted && pendingWaitUntil.size === 0) {
+              releaseLoaderAdmission();
+            }
+          };
+
           try {
-            if (sourceCoveredByMiddleware) return await optimizeImage(admission);
-            imageCache ??= createImageCache({
-              projectDir: imageProjectDir,
-              distDir,
-              buildId,
-              config: imageRuntime.config,
-            });
-            const cache = await imageCache;
+            const cache = await getImageCache();
             const cached = await cache.get(
               params,
               async (previous) => {
-                const generated = await optimizeImage(admission, previous);
-                if (generated.kind === "error") {
-                  throw new imageRuntime.upstream.ImageError(generated.status, generated.body);
+                const admission = await acquireImageAdmission();
+                if (!admission) {
+                  throw new imageRuntime.upstream.ImageError(503, "Image optimization unavailable");
                 }
-                return generated.image;
+                loaderAdmission = admission;
+                try {
+                  const generated = await optimizeImage(admission, previous);
+                  if (generated.kind === "error") {
+                    throw new imageRuntime.upstream.ImageError(generated.status, generated.body);
+                  }
+                  return generated.image;
+                } finally {
+                  loaderCompleted = true;
+                  maybeReleaseAdmission();
+                }
               },
               (work) => {
-                // ResponseCache resolves STALE before refresh and writes complete. Hold
-                // admission through that lifetime so background encodes cannot bypass S32.
-                backgroundWork = work.then(
-                  () => admission.release(),
-                  () => admission.release(),
-                );
-                imageCacheWork.add(backgroundWork);
-                void backgroundWork.then(() => imageCacheWork.delete(backgroundWork!));
+                // Track EVERY background promise (cache writes & SWR refreshes) in a per-invocation
+                // Set and in global imageCacheWork; release admission idempotently once all settle.
+                const tracked = Promise.resolve(work)
+                  .catch(() => undefined)
+                  .finally(() => {
+                    pendingWaitUntil.delete(tracked);
+                    imageCacheWork.delete(tracked);
+                    maybeReleaseAdmission();
+                  });
+                pendingWaitUntil.add(tracked);
+                imageCacheWork.add(tracked);
               },
             );
             return {
@@ -2812,7 +2905,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             }
             throw error;
           } finally {
-            if (!backgroundWork) admission.release();
+            cacheGetSettled = true;
+            if (!loaderAdmission && pendingWaitUntil.size === 0) {
+              // Cache HIT or cache init failure — no admission was ever acquired.
+            } else {
+              maybeReleaseAdmission();
+            }
           }
         });
       } catch {
@@ -3065,7 +3163,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       staticManifestCovers(pathname),
   });
 
-  await server.start();
+  boundPort = (await server.start()).port;
 
   // Verify the executable path after listen. The pod answers liveness during this work while
   // readiness withholds traffic. Node imports are cached. Edge modules must not be imported into

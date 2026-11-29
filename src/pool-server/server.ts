@@ -324,7 +324,9 @@ export function applyRequestTrustBoundary(
   // Attach the no-op socket-error guard at the single per-request choke point: every
   // downstream write (the index.ts static/public/image fast paths, dispatch, and the
   // 500 fallback in createPoolServer) is then safe from a mid-response client disconnect
-  // crashing the process with an unhandled 'error' event.
+  // crashing the process with an unhandled 'error' event. Guard `req` too so a client
+  // abort while streaming into a proxy never turns into an uncaught stream error.
+  guardStreamErrors(req);
   guardStreamErrors(res);
 }
 
@@ -349,6 +351,7 @@ function isInternalResponseHeader(name: string): boolean {
   const lower = name.toLowerCase();
   if (PUBLIC_MIDDLEWARE_RESPONSE_HEADERS.has(lower)) return false;
   return (
+    lower === "x-next-cache-tags" ||
     lower === MIDDLE_CACHE_ASSET_HEADER ||
     lower === MIDDLE_CACHE_REQUEST_HEADER ||
     INTERNAL_RESPONSE_HEADERS.includes(lower) ||
@@ -751,6 +754,10 @@ export function createPoolServer(options: PoolServerOptions) {
         trustInternalHeaders,
         proofHeaderNames,
       });
+      // Strip private middle-cache sidecar handoff headers on WebSocket upgrades too (HTTP
+      // requests strip these in acceptMiddleCacheRequest; upgrades never hand off to sidecar).
+      delete req.headers[MIDDLE_CACHE_REQUEST_HEADER];
+      delete req.headers[MIDDLE_CACHE_ASSET_HEADER];
       const socketState: { ownership: "handshake" | "local" | "tunnel"; serverSignalled: boolean } =
         { ownership: "handshake", serverSignalled: false };
       upgradedSockets.set(socket, socketState);

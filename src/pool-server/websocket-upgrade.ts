@@ -149,6 +149,8 @@ function isPrivateResponseHeader(name: string): boolean {
   const lower = name.toLowerCase();
   return (
     lower === "x-next-cache-tags" ||
+    lower === "x-adapter-middle-cache" ||
+    lower === "x-adapter-asset" ||
     lower === INTERNAL_SECRET_HEADER ||
     lower === INTERNAL_DISPATCH_PROOF_HEADER ||
     (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
@@ -342,9 +344,17 @@ function removePrivateRawRequestHeaders(req: IncomingMessage): void {
   const privateNames = new Set<string>([
     INTERNAL_SECRET_HEADER,
     INTERNAL_DISPATCH_PROOF_HEADER,
+    "x-adapter-middle-cache",
+    "x-adapter-asset",
     ...INTERNAL_DISPATCH_HEADERS,
     ...UNTRUSTED_NEXT_REQUEST_HEADERS,
   ]);
+  for (const name of Object.keys(req.headers)) {
+    const lower = name.toLowerCase();
+    if (lower === "x-adapter-middle-cache" || lower === "x-adapter-asset") {
+      delete req.headers[name];
+    }
+  }
   const isPrivate = (name: string) => {
     const lower = name.toLowerCase();
     return privateNames.has(lower) || lower.startsWith("x-middleware-");
@@ -485,14 +495,14 @@ function appendHeader(
   lines: string[],
   name: string,
   value: string,
-  options: { allowUpgrade?: boolean } = {},
+  options: { allowUpgrade?: boolean; allowUpgradeHandshake?: boolean } = {},
 ): void {
   const lower = name.toLowerCase();
   if (isPrivateResponseHeader(lower)) return;
-  if (
-    HOP_BY_HOP_RESPONSE_HEADERS.has(lower) &&
-    !(options.allowUpgrade && (lower === "connection" || lower === "upgrade"))
-  ) {
+  const permittedHopByHop =
+    (options.allowUpgradeHandshake && (lower === "connection" || lower === "upgrade")) ||
+    (options.allowUpgrade && lower === "upgrade");
+  if (HOP_BY_HOP_RESPONSE_HEADERS.has(lower) && !permittedHopByHop) {
     return;
   }
   // Node already rejected CR/LF in parsed response headers, but keep this serializer safe for
@@ -604,12 +614,15 @@ async function writeHttpResponse(
   ];
   for (const [name, value] of mergedResponseHeaderEntries(response.headers, resolvedHeaders)) {
     appendHeader(lines, name, value, {
-      // RFC 9110's 426 response advertises the required protocol in Upgrade. Every other
-      // hop-by-hop field is transport state owned by this socket and stays stripped.
-      allowUpgrade: response.status === 426 && name.toLowerCase() === "upgrade",
+      // RFC 9110's 426 response advertises the required protocol in Upgrade (never duplicate
+      // Connection — `Connection: close` was already emitted above).
+      allowUpgrade: response.status === 426,
     });
   }
   lines.push("\r\n");
+  // Give a rejection response (especially a 504 emitted after the handshake deadline expired) a
+  // bounded post-timeout flush window so the status line reaches the client before teardown.
+  const writeDeadlineAt = Math.max(deadlineAt, Date.now() + 1_000);
   try {
     await beforeDeadline(
       new Promise<void>((resolve) => {
@@ -618,7 +631,7 @@ async function writeHttpResponse(
         socket.once("error", done);
         socket.end(Buffer.concat([Buffer.from(lines.join("")), body]), done);
       }),
-      deadlineAt,
+      writeDeadlineAt,
       "rejection response write",
     );
   } catch (error) {
@@ -665,7 +678,7 @@ function sanitizedUpgradeResponseHead(res: IncomingMessage): Buffer {
   ];
   for (let index = 0; index + 1 < res.rawHeaders.length; index += 2) {
     appendHeader(lines, res.rawHeaders[index]!, res.rawHeaders[index + 1]!, {
-      allowUpgrade: true,
+      allowUpgradeHandshake: true,
     });
   }
   lines.push("\r\n");
@@ -693,6 +706,8 @@ function forwardedUpgradeHeaders(
     if (
       lower === INTERNAL_SECRET_HEADER ||
       lower === INTERNAL_DISPATCH_PROOF_HEADER ||
+      lower === "x-adapter-middle-cache" ||
+      lower === "x-adapter-asset" ||
       (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
       HOP_BY_HOP_REQUEST_HEADERS.has(lower) ||
       nominated.has(lower)
@@ -756,6 +771,7 @@ async function proxyUpgradeToPool(
       port: 3000,
     };
     let settled = false;
+    let timedOut = false;
     const finish = (result: UpgradeDisposition) => {
       if (settled) return;
       settled = true;
@@ -771,6 +787,7 @@ async function proxyUpgradeToPool(
     });
     const deadline = setTimeout(
       () => {
+        timedOut = true;
         proxyReq.destroy(new Error("cross-pool WebSocket handshake deadline exceeded"));
       },
       Math.max(1, deadlineAt - Date.now()),
@@ -818,12 +835,21 @@ async function proxyUpgradeToPool(
 
     proxyReq.once("response", (proxyRes) => {
       socket.off("close", abortProxy);
+      const abortRejectionBody = () => {
+        proxyRes.destroy();
+      };
+      socket.once("close", abortRejectionBody);
+      const cleanupRejection = () => {
+        socket.off("close", abortRejectionBody);
+      };
       const lines = [
         `HTTP/1.1 ${proxyRes.statusCode ?? 502} ${proxyRes.statusMessage ?? STATUS_CODES[proxyRes.statusCode ?? 502] ?? ""}\r\n`,
         "Connection: close\r\n",
       ];
       for (let index = 0; index + 1 < proxyRes.rawHeaders.length; index += 2) {
-        appendHeader(lines, proxyRes.rawHeaders[index]!, proxyRes.rawHeaders[index + 1]!);
+        appendHeader(lines, proxyRes.rawHeaders[index]!, proxyRes.rawHeaders[index + 1]!, {
+          allowUpgrade: proxyRes.statusCode === 426,
+        });
       }
       lines.push("\r\n");
       if (!socket.destroyed) socket.write(lines.join(""));
@@ -831,6 +857,7 @@ async function proxyUpgradeToPool(
       proxyRes.on("data", (chunk: Buffer) => {
         relayedBytes += chunk.length;
         if (relayedBytes > MAX_REJECTION_BODY_BYTES) {
+          cleanupRejection();
           proxyRes.destroy(new Error("cross-pool WebSocket rejection exceeded 1 MiB"));
           if (!socket.destroyed) socket.destroy();
           finish("rejected");
@@ -839,10 +866,12 @@ async function proxyUpgradeToPool(
         if (!socket.destroyed) socket.write(chunk);
       });
       proxyRes.once("end", () => {
+        cleanupRejection();
         if (!socket.destroyed) socket.end();
         finish("rejected");
       });
       proxyRes.once("error", () => {
+        cleanupRejection();
         if (!socket.destroyed) socket.destroy();
         finish("rejected");
       });
@@ -855,7 +884,9 @@ async function proxyUpgradeToPool(
           `[pool-server] cross-pool WebSocket handshake to pool "${resolution.pool}" failed:`,
           error,
         );
-        void rejectUpgrade(socket, 502, deadlineAt).finally(() => finish("rejected"));
+        void rejectUpgrade(socket, timedOut ? 504 : 502, deadlineAt).finally(() =>
+          finish("rejected"),
+        );
       }
     });
     proxyReq.end();

@@ -521,6 +521,20 @@ describe("pool-server request-boundary hardening", () => {
       expect(res.status).toBe(404);
     });
 
+    it("404s a directory path under /_next/static/ instead of crashing with EISDIR", async () => {
+      const res = await fetch(url("/_next/static/chunks"));
+      expect(res.status).toBe(404);
+    });
+
+    it("405s POST to a static SSG /_next/data/*.json file while preserving handler-owned POST", async () => {
+      const ssgPost = await fetch(url(`/_next/data/${BUILD_ID}/ssg.json`), {
+        method: "POST",
+        body: "x",
+      });
+      expect(ssgPost.status).toBe(405);
+      expect(ssgPost.headers.get("allow")).toBe("GET, HEAD");
+    });
+
     it("S30: never follows a symlink that escapes .next/static", async () => {
       // The percent-encoded request path makes lexical traversal impossible, but a bare
       // path.join follows SYMLINKS — and under emulate/local dev the server runs against a

@@ -21,6 +21,7 @@ import {
   encodeNodeOutgoingDispatchHeaders,
   timingSafeStringEqual,
   localeAlignedRouteParamPathname,
+  parseRequestUrl,
   queryFromUrl,
   requestTargetPathname,
   rscParentCandidates,
@@ -600,6 +601,31 @@ function sanitizeStoredEntryHeaders(
   return out;
 }
 
+/**
+ * Shared direct-serve helper for prerendered/stored/not-found buffers: strips internal cache
+ * tags, strips `cache-tag` whenever `cache-control` is `PRERENDER_DEPLOY_CACHE_CONTROL`, sets
+ * `content-length`, and omits the body on `HEAD`.
+ */
+function sendDirectBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  headers: Record<string, string | string[]>,
+  body: Buffer,
+): void {
+  const out: Record<string, string | string[]> = { ...headers };
+  deleteHeaderCaseInsensitive(out, "x-next-cache-tags");
+  const ccKey = Object.keys(out).find((k) => k.toLowerCase() === "cache-control");
+  if (ccKey && out[ccKey] === PRERENDER_DEPLOY_CACHE_CONTROL) {
+    deleteHeaderCaseInsensitive(out, "cache-tag");
+  }
+  const clKey = Object.keys(out).find((k) => k.toLowerCase() === "content-length");
+  if (clKey && clKey !== "content-length") delete out[clKey];
+  out["content-length"] = String(body.length);
+  res.writeHead(status, out);
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
 // Restate honest framing headers on a forwarded request: drop any client-supplied
 // content-length/transfer-encoding, then set content-length from the ACTUAL buffered
 // body when there is one. Forwarding the client's declared length without the bytes
@@ -975,7 +1001,25 @@ function captureResponseForStore(res: ServerResponse, maxBytes: number) {
   (res as any).writeHead = function (s: number, ...args: unknown[]) {
     status = s;
     const headersArg = typeof args[0] === "string" ? args[1] : args[0];
-    if (headersArg && typeof headersArg === "object" && !Array.isArray(headersArg)) {
+    if (Array.isArray(headersArg)) {
+      const appendHead = (rawName: unknown, rawVal: unknown) => {
+        const name = String(rawName).toLowerCase();
+        const val = String(rawVal);
+        const existing = headHeaders[name];
+        if (existing === undefined) headHeaders[name] = val;
+        else if (Array.isArray(existing)) existing.push(val);
+        else headHeaders[name] = [existing, val];
+      };
+      if (headersArg.length > 0 && !Array.isArray(headersArg[0])) {
+        for (let i = 0; i + 1 < headersArg.length; i += 2) {
+          appendHead(headersArg[i], headersArg[i + 1]);
+        }
+      } else {
+        for (const entry of headersArg) {
+          if (Array.isArray(entry) && entry.length >= 2) appendHead(entry[0], entry[1]);
+        }
+      }
+    } else if (headersArg && typeof headersArg === "object") {
       Object.assign(headHeaders, headersArg as Record<string, string | string[]>);
     }
     return origWriteHead(s, ...(args as [never]));
@@ -1208,13 +1252,18 @@ async function writeWebResponseToNode(
   res.writeHead(forceStatus ?? response.status, webHeadersToNodeHeaders(response.headers));
   if (response.body) {
     const reader = response.body.getReader();
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          completed = true;
+          break;
+        }
         if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
       }
     } finally {
+      if (!completed) void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   }
@@ -1423,14 +1472,13 @@ export async function invokeLocalHandlerOverHttp({
             // at the load balancer, so hardcoding `http://` here made every absolute redirect a
             // generated App Route entry derives from request.url/nextUrl (initURL below) escape
             // to `http://` on an https deployment (live 307 form-redirect regression).
-            const publicRequestUrl = new URL(
-              req.url ?? "/",
-              `${requestProtocol(req)}://${req.headers.host ?? "localhost"}`,
-            );
+            const publicRequestUrl = parseRequestUrl(req.url ?? "/", req.headers.host);
+            const publicProto = requestProtocol(req);
+            if (publicProto !== "http") publicRequestUrl.protocol = `${publicProto}:`;
             const publicRequestPathname = publicRequestUrl.pathname;
             const concreteInvocationPath = manifestPathname(
               invocationPath
-                ? new URL(invocationPath, "http://localhost").pathname
+                ? requestTargetPathname(invocationPath)
                 : (pagesDataRequestPathnameToPagePath(publicRequestPathname, i18nLocales) ??
                     publicRequestPathname),
             );
@@ -1457,11 +1505,11 @@ export async function invokeLocalHandlerOverHttp({
               ...(invokeStatus !== undefined ? { invokeStatus } : {}),
             };
             if (params) invocationMeta.params = params;
-            if (new URL(req.url ?? "/", "http://localhost").pathname.includes("/_next/data/")) {
+            if (publicRequestPathname.includes("/_next/data/")) {
               invocationMeta.isNextDataReq = true;
             }
             if (invocationPath) {
-              const target = new URL(invocationPath, `http://${req.headers.host ?? "localhost"}`);
+              const target = parseRequestUrl(invocationPath, req.headers.host);
               const targetPathname = manifestPathname(target.pathname);
               // Shared with both resolvers (routing-common.ts) — this was a byte-identical
               // third copy of the repeated-key accumulation, the same duplication class that
@@ -1532,7 +1580,9 @@ export async function invokeLocalHandlerOverHttp({
               innerRes.statusCode = 500;
               innerRes.end("Internal Server Error");
             } else if (!innerRes.writableEnded) {
-              innerRes.end();
+              // Destroy rather than end cleanly on mid-stream throw so the client/loopback
+              // observes an interrupted stream instead of a silently truncated 200 OK.
+              innerRes.destroy(error instanceof Error ? error : new Error(String(error)));
             }
             finishReject(error instanceof Error ? error : new Error(String(error)));
           }
@@ -1610,6 +1660,12 @@ export async function invokeLocalHandlerOverHttp({
     let invocationTimedOut = false;
     let executionTimedOut = false;
     let activeClientRes: IncomingMessage | undefined;
+    let activeResumeReq: ReturnType<typeof httpRequest> | undefined;
+    let activeResumeRes: IncomingMessage | undefined;
+    const destroyActiveResume = (err?: Error) => {
+      activeResumeReq?.destroy(err);
+      activeResumeRes?.destroy(err);
+    };
     const invocationDeadline = setTimeout(() => {
       invocationTimedOut = true;
       console.error(
@@ -1685,9 +1741,11 @@ export async function invokeLocalHandlerOverHttp({
               },
               (resumeRes) => {
                 clearTimeout(resumeDeadline);
+                activeResumeRes = resumeRes;
                 resolveResume(resumeRes);
               },
             );
+            activeResumeReq = resumeReq;
             resumeReq.once("error", () => {
               clearTimeout(resumeDeadline);
               resolveResume(null);
@@ -1713,7 +1771,9 @@ export async function invokeLocalHandlerOverHttp({
         )
           .then(() => closeThenSettle(finishReject))
           .catch((error) => {
-            if (executionTimedOut) finishResolve();
+            if (executionDeadline) clearTimeout(executionDeadline);
+            destroyActiveResume(error instanceof Error ? error : new Error(String(error)));
+            if (executionTimedOut || error instanceof ClientAbortError) finishResolve();
             else finishReject(error);
           });
       },
@@ -1731,6 +1791,7 @@ export async function invokeLocalHandlerOverHttp({
               `handler execution timed out after ${executionTimeoutMs}ms`,
             );
             activeClientRes?.destroy(error);
+            destroyActiveResume(error);
             clientReq.destroy(error);
             if (!discardResponse && !res.headersSent) {
               res.writeHead(504, { "content-type": "text/plain; charset=utf-8" });
@@ -1751,6 +1812,12 @@ export async function invokeLocalHandlerOverHttp({
       // had already 504'd and re-destroyed the settled invocation. Clearing a timer that
       // already fired (executionTimedOut) is a no-op.
       if (executionDeadline) clearTimeout(executionDeadline);
+      destroyActiveResume(error instanceof Error ? error : new Error(String(error)));
+      // Client disconnect is clean cancellation, not an entrypoint crash — settle quietly.
+      if (error instanceof ClientAbortError) {
+        finishResolve();
+        return;
+      }
       // N37: a deadline abort is the adapter's own teardown, not an entrypoint crash — answer
       // 504 and settle, rather than rejecting into the generic 500 path. `discardResponse`
       // invocations share the outer `res` with a response already sent to the client, so they
@@ -1774,9 +1841,11 @@ export async function invokeLocalHandlerOverHttp({
     // detached background work (E2E PPR shell fill) that shares the outer res
     // object and must outlive the client response.
     if (!discardResponse) {
-      abortOnClientClose(res, () =>
-        clientReq.destroy(new Error("client disconnected during handler invocation")),
-      );
+      abortOnClientClose(res, () => {
+        const abortErr = new ClientAbortError();
+        destroyActiveResume(abortErr);
+        clientReq.destroy(abortErr);
+      });
     }
 
     if (bufferedBody && bufferedBody.length > 0) {
@@ -2029,11 +2098,16 @@ async function serveNotFound(
     ];
     for (const fullPath of candidates) {
       if (existsSync(fullPath) && !res.writableEnded) {
-        res.writeHead(404, {
-          "content-type": "text/html; charset=utf-8",
-          ...(prerenderedNotFound?.headers as Record<string, string> | undefined),
-        });
-        res.end(readFileSync(fullPath));
+        sendDirectBody(
+          req,
+          res,
+          404,
+          {
+            "content-type": "text/html; charset=utf-8",
+            ...(prerenderedNotFound?.headers as Record<string, string> | undefined),
+          },
+          readFileSync(fullPath),
+        );
         return;
       }
     }
@@ -2086,11 +2160,16 @@ async function serveNotFound(
   if (prerendered404) {
     const fullPath = path.resolve(process.cwd(), prerendered404.filePath);
     if (existsSync(fullPath) && !res.writableEnded) {
-      res.writeHead(404, {
-        "content-type": "text/html; charset=utf-8",
-        ...(prerendered404.headers as Record<string, string> | undefined),
-      });
-      res.end(readFileSync(fullPath));
+      sendDirectBody(
+        req,
+        res,
+        404,
+        {
+          "content-type": "text/html; charset=utf-8",
+          ...(prerendered404.headers as Record<string, string> | undefined),
+        },
+        readFileSync(fullPath),
+      );
       return;
     }
   }
@@ -2657,7 +2736,7 @@ export function createDispatcher(options: DispatcherOptions) {
         req.headers[options.rscConfig?.header ?? "rsc"] === "1" &&
         req.url.includes("_rsc=")
       ) {
-        const u = new URL(req.url, "http://localhost");
+        const u = parseRequestUrl(req.url, req.headers.host);
         if (u.searchParams.has("_rsc")) {
           u.searchParams.delete("_rsc");
           req.url = `${u.pathname}${u.search}`;
@@ -2958,6 +3037,11 @@ export function createDispatcher(options: DispatcherOptions) {
           });
         }
 
+        // Track when a soft-stale STORED entry was observed for a handler-backed route so we
+        // bypass BOTH the stored direct serve AND the static-asset build seed / fallback skeleton
+        // below, routing cleanly to the live handler for SWR regeneration.
+        let bypassSeedForStaleRegen = false;
+
         // A STORED platform-cache entry (written by an on-demand revalidation after deploy)
         // supersedes the build seed for document serves — the seed is the cold-start answer
         // only. Measured: revalidate-reason's res.revalidate() rendered 'on-demand' and
@@ -2974,7 +3058,7 @@ export function createDispatcher(options: DispatcherOptions) {
           // Same key contract as the PPR ladder: Next writes under the resolved invocation
           // pathname (rewrite destination), so read under it too — never the public URL.
           const storedConcrete = manifestPathname(
-            new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
+            requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
           );
           const storedKey = storedConcrete === "/" ? "/index" : storedConcrete;
           const stored = await platformCache
@@ -2983,20 +3067,31 @@ export function createDispatcher(options: DispatcherOptions) {
           const sv = stored?.value as
             | { kind?: string; html?: unknown; headers?: Record<string, string>; status?: number }
             | undefined;
-          if (
+          if (stored?.isStale === true && !serveHandlerlessPrerender) {
+            // Stale stored entry with a live handler: bypass direct-serve + seed so Next's
+            // handler runs SWR regeneration. Handlerless prerenders have no handler and keep
+            // serving the stored entry.
+            bypassSeedForStaleRegen = true;
+          } else if (
             (sv?.kind === "PAGES" || sv?.kind === "APP_PAGE") &&
             sv.html !== undefined &&
             sv.html !== null
           ) {
-            res.writeHead(sv.status ?? 200, {
-              "content-type": "text/html; charset=utf-8",
-              ...sanitizeStoredEntryHeaders(sv.headers),
-              // Incremental-cache values keep their revalidate window outside `value.headers`.
-              // This direct serve bypasses Next's response pipe, so restate the deploy-facing
-              // policy here just like a generated prerender response would.
-              "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
-            });
-            res.end(Buffer.isBuffer(sv.html) ? sv.html : Buffer.from(String(sv.html)));
+            const body = Buffer.isBuffer(sv.html) ? sv.html : Buffer.from(String(sv.html));
+            sendDirectBody(
+              req,
+              res,
+              sv.status ?? 200,
+              {
+                "content-type": "text/html; charset=utf-8",
+                ...sanitizeStoredEntryHeaders(sv.headers),
+                // Incremental-cache values keep their revalidate window outside `value.headers`.
+                // This direct serve bypasses Next's response pipe, so restate the deploy-facing
+                // policy here just like a generated prerender response would.
+                "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
+              },
+              body,
+            );
             return;
           }
         }
@@ -3027,28 +3122,37 @@ export function createDispatcher(options: DispatcherOptions) {
               | { kind?: string; segmentData?: Map<string, unknown> }
               | undefined;
             const segPath = req.headers["next-router-segment-prefetch"];
-            if (
+            if (storedSeg?.isStale === true && hasHandler) {
+              bypassSeedForStaleRegen = true;
+            } else if (
               sv?.kind === "APP_PAGE" &&
               sv.segmentData instanceof Map &&
               sv.segmentData.has(segPath)
             ) {
               const seg = sv.segmentData.get(segPath) as Buffer | string;
-              res.writeHead(200, {
-                "content-type": "text/x-component",
-                "cache-control": "no-store",
-                vary: RSC_VARY_HEADER,
-                // The Segment Cache selects its tree-prefetch decoder from this header.
-                // Omitting it makes a valid `/_tree` payload look like legacy Flight data, so
-                // the client rejects the tree and never requests its child segments.
-                "x-nextjs-postponed": "2",
-              });
-              res.end(Buffer.isBuffer(seg) ? seg : Buffer.from(String(seg)));
+              const body = Buffer.isBuffer(seg) ? seg : Buffer.from(String(seg));
+              sendDirectBody(
+                req,
+                res,
+                200,
+                {
+                  "content-type": "text/x-component",
+                  "cache-control": "no-store",
+                  vary: RSC_VARY_HEADER,
+                  // The Segment Cache selects its tree-prefetch decoder from this header.
+                  // Omitting it makes a valid `/_tree` payload look like legacy Flight data, so
+                  // the client rejects the tree and never requests its child segments.
+                  "x-nextjs-postponed": "2",
+                },
+                body,
+              );
               return;
             }
           }
         }
 
         if (
+          !bypassSeedForStaleRegen &&
           staticAsset &&
           (serveStaticFile ||
             serveHandlerlessPrerender ||
@@ -3057,6 +3161,7 @@ export function createDispatcher(options: DispatcherOptions) {
             serveRscPrerenderVariant)
         ) {
           const fullPath = path.resolve(process.cwd(), staticAsset.filePath);
+          let fallbackStaleBypass = false;
           if (existsSync(fullPath)) {
             if (servePagesDynamicFallbackShell && emulatePlatformCache) {
               // NEXT_ENABLE_ADAPTER's deploy harness has no Valkey. Model one platform cache miss
@@ -3074,7 +3179,7 @@ export function createDispatcher(options: DispatcherOptions) {
               // once it exists the STORED page supersedes the skeleton — without this rung
               // documents would serve the skeleton forever.
               const fallbackConcrete = manifestPathname(
-                new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
+                requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
               );
               const fallbackKey = fallbackConcrete === "/" ? "/index" : fallbackConcrete;
               const stored = await platformCache!.readStored!(fallbackKey, {
@@ -3088,16 +3193,28 @@ export function createDispatcher(options: DispatcherOptions) {
                     status?: number;
                   }
                 | undefined;
-              if ((sv?.kind === "PAGES" || sv?.kind === "APP_PAGE") && sv.html != null) {
-                res.writeHead(sv.status ?? 200, {
-                  "content-type": "text/html; charset=utf-8",
-                  ...sanitizeStoredEntryHeaders(sv.headers),
-                  "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
-                });
-                res.end(Buffer.isBuffer(sv.html) ? sv.html : Buffer.from(String(sv.html)));
+              if (stored?.isStale === true) {
+                // Stale materialized Pages fallback: bypass both stored serve and the build
+                // skeleton so the live handler runs SWR regeneration.
+                fallbackStaleBypass = true;
+              } else if ((sv?.kind === "PAGES" || sv?.kind === "APP_PAGE") && sv.html != null) {
+                const body = Buffer.isBuffer(sv.html) ? sv.html : Buffer.from(String(sv.html));
+                sendDirectBody(
+                  req,
+                  res,
+                  sv.status ?? 200,
+                  {
+                    "content-type": "text/html; charset=utf-8",
+                    ...sanitizeStoredEntryHeaders(sv.headers),
+                    "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
+                  },
+                  body,
+                );
                 return;
               }
             }
+          }
+          if (!fallbackStaleBypass && existsSync(fullPath)) {
             const staticStat = statSync(fullPath);
             const assetHeaders = staticAsset.headers;
             const headers: Record<string, string | string[]> = Object.assign(
@@ -3143,15 +3260,18 @@ export function createDispatcher(options: DispatcherOptions) {
               if (varyKey && varyKey !== "vary") delete headers[varyKey];
               headers.vary = [...varyTokens].join(", ");
             }
+            const effectiveStaticStatus = resolution.responseStatus ?? staticAsset.status ?? 200;
+            const effectiveStaticCacheControl =
+              resolution.resolvedHeaders?.get("cache-control") ??
+              String(headers["cache-control"] ?? staticAsset.cacheControl);
             // Resolution and response-header wrappers are already installed. Hand off only
-            // immutable build-file bytes, before Node reads/hashes them. Prerenders keep
-            // their ISR/PPR invalidation path and never enter this cache.
-            if (serveStaticFile) {
+            // immutable 200 build-file bytes, before Node reads/hashes them. Non-200 static
+            // rewrites (e.g. middleware rewrite with status 403/410) must NOT hand off to the
+            // middle-cache sidecar because sidecar handoff forces 200. Prerenders keep their
+            // ISR/PPR invalidation path and never enter this cache.
+            if (serveStaticFile && effectiveStaticStatus === 200) {
               deleteHeaderCaseInsensitive(headers, "x-next-cache-tags");
-              Object.assign(
-                headers,
-                cdnCacheTag(String(headers["cache-control"] ?? staticAsset.cacheControl), buildId),
-              );
+              Object.assign(headers, cdnCacheTag(effectiveStaticCacheControl, buildId));
               if (handOffStaticAsset(req, res, staticAsset, headers)) return;
             }
             // Next's generated service-worker chunks are deliberately mutable and revalidated.
@@ -3188,12 +3308,17 @@ export function createDispatcher(options: DispatcherOptions) {
             // `Cache-Tag`) — a literal lowercase delete leaks the internal header to
             // clients whenever the build cased it differently.
             deleteHeaderCaseInsensitive(headers, "x-next-cache-tags");
-            // Stamp the CDN cache tag from the EFFECTIVE cache-control (after assetHeaders
-            // may have overridden it), and apply it last so it can't itself be overridden.
-            // Mutable static (SSG HTML / public files) → tagged; immutable/max-age=0 → not.
+            // Stamp the CDN cache tag from the EFFECTIVE cache-control (reconciled with
+            // resolvedHeaders for static files, or PRERENDER_DEPLOY_CACHE_CONTROL for prerenders),
+            // and apply it last so it can't itself be overridden.
             Object.assign(
               headers,
-              cdnCacheTag(String(headers["cache-control"] ?? staticAsset.cacheControl), buildId),
+              cdnCacheTag(
+                staticAsset.prerender
+                  ? PRERENDER_DEPLOY_CACHE_CONTROL
+                  : effectiveStaticCacheControl,
+                buildId,
+              ),
             );
             if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
               res.writeHead(304, headers);
@@ -3260,13 +3385,18 @@ export function createDispatcher(options: DispatcherOptions) {
           res.writeHead(mwRes.status, webHeadersToNodeHeaders(mwRes.headers));
           if (mwRes.body) {
             const reader = mwRes.body.getReader();
+            let completed = false;
             try {
               while (true) {
                 const { done, value } = await reader.read();
-                if (done) break;
+                if (done) {
+                  completed = true;
+                  break;
+                }
                 if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
               }
             } finally {
+              if (!completed) void reader.cancel().catch(() => undefined);
               reader.releaseLock();
             }
           }
@@ -3422,11 +3552,11 @@ export function createDispatcher(options: DispatcherOptions) {
           // declared must 404. See isVerifiedPreviewRequest for the upstream
           // credential scheme this mirrors.
           if (strictDynamicRoutes.length > 0) {
-            const reqPath = (resolution.invokePath || req.url || "/").split("?")[0] ?? "/";
+            const reqPath = requestTargetPathname(resolution.invokePath || req.url || "/");
             const dataPrefix = `${basePath}/_next/data/${buildIdForData}/`;
             const encodedPagePath = reqPath.startsWith(dataPrefix)
               ? "/" + reqPath.slice(dataPrefix.length).replace(/\.json$/, "")
-              : reqPath;
+              : stripBasePath(reqPath, basePath);
             let pagePath = decodeNextPathname(encodedPagePath);
             // i18n requests arrive locale-prefixed (/en/blog/x — including data URLs
             // converted above), while the strict-route regexes and prerendered set are
@@ -3532,7 +3662,9 @@ export function createDispatcher(options: DispatcherOptions) {
             // Edge Pages/API entrypoints observe the public request pathname,
             // even after a rewrite, but receive the rewrite-added query. Do
             // not replace req.url with the internal invocation target.
-            const fullUrl = new URL(req.url!, `http://${req.headers.host ?? "localhost"}`);
+            const fullUrl = parseRequestUrl(req.url ?? "/", req.headers.host);
+            const edgeProto = requestProtocol(req);
+            if (edgeProto !== "http") fullUrl.protocol = `${edgeProto}:`;
             if (resolution.invocationQuery) {
               for (const [key, value] of Object.entries(resolution.invocationQuery)) {
                 fullUrl.searchParams.delete(key);
@@ -3664,13 +3796,18 @@ export function createDispatcher(options: DispatcherOptions) {
               res.writeHead(edgeRes.status, webHeadersToNodeHeaders(edgeRes.headers));
               if (edgeRes.body) {
                 const reader = edgeRes.body.getReader();
+                let completed = false;
                 try {
                   while (true) {
                     const { done, value } = await withinExecution(reader.read());
-                    if (done) break;
+                    if (done) {
+                      completed = true;
+                      break;
+                    }
                     if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
                   }
                 } finally {
+                  if (!completed) void reader.cancel().catch(() => undefined);
                   reader.releaseLock();
                 }
               }
@@ -3920,7 +4057,7 @@ export function createDispatcher(options: DispatcherOptions) {
             // the same derivation), never the public URL. `/alias -> /posts/1` writes
             // /posts/1; reading /alias would miss forever and double-schedule regens.
             const concreteReadPath = manifestPathname(
-              new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
+              requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
             );
             const platformKey = concreteReadPath === "/" ? "/index" : concreteReadPath;
             const templateKey =
@@ -4030,13 +4167,18 @@ export function createDispatcher(options: DispatcherOptions) {
               entryValue.segmentData.has(segmentPrefetchPath)
             ) {
               const seg = entryValue.segmentData.get(segmentPrefetchPath) as Buffer | string;
-              res.writeHead(200, {
-                "content-type": "text/x-component",
-                "cache-control": "no-store",
-                vary: RSC_VARY_HEADER,
-                "x-nextjs-postponed": "2",
-              });
-              res.end(Buffer.isBuffer(seg) ? seg : Buffer.from(String(seg)));
+              sendDirectBody(
+                req,
+                res,
+                200,
+                {
+                  "content-type": "text/x-component",
+                  "cache-control": "no-store",
+                  vary: RSC_VARY_HEADER,
+                  "x-nextjs-postponed": "2",
+                },
+                Buffer.isBuffer(seg) ? seg : Buffer.from(String(seg)),
+              );
               return;
             }
 
@@ -4065,11 +4207,16 @@ export function createDispatcher(options: DispatcherOptions) {
               entryPostponed === undefined &&
               isPprDocumentRequest
             ) {
-              res.writeHead(entryValue.status ?? 200, {
-                "content-type": "text/html; charset=utf-8",
-                ...sanitizeStoredEntryHeaders(entryValue.headers),
-              });
-              res.end(entryHtml);
+              sendDirectBody(
+                req,
+                res,
+                entryValue.status ?? 200,
+                {
+                  "content-type": "text/html; charset=utf-8",
+                  ...sanitizeStoredEntryHeaders(entryValue.headers),
+                },
+                entryHtml,
+              );
               return;
             }
 
