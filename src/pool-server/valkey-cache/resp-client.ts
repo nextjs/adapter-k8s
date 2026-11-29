@@ -84,12 +84,19 @@ export interface RespClientOptions {
    * length or array that would exceed this is a protocol error: the connection is destroyed and
    * all in-flight commands fail (we never buffer an unbounded/untrustworthy advertised length). */
   maxReplyBytes?: number;
+  /** Pre-enqueue cap on concurrent queued commands (default 2048). Excess commands fail fast
+   * without closing the socket or tripping the circuit breaker. */
+  maxPendingCommands?: number;
+  /** Pre-enqueue cap on outbound buffered bytes on the socket (default 32 MiB). */
+  maxWritableBytes?: number;
 }
 
 const CRLF = Buffer.from("\r\n");
 
 /** Default cap for one reply frame (M6b). Entries are capped at 16 MiB, so 64 MiB is generous. */
 const DEFAULT_MAX_REPLY_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_PENDING_COMMANDS = 2048;
+const DEFAULT_MAX_WRITABLE_BYTES = 32 * 1024 * 1024;
 /**
  * N72: hard cap on ONE RESP header/inline line (the bytes up to the first CRLF). Real Valkey
  * lines are tiny — a bulk/array header is `$<digits>`, and simple-string/error replies are short
@@ -199,7 +206,11 @@ function encodeCommand(args: Arg[]): Buffer {
 // prefix, so binary values containing CRLF parse correctly. Callers must have validated the frame
 // with `scanFrameEnd` first (which rejects malformed lengths), so the length fields seen here are
 // already known-good.
-function parseReply(buf: Buffer, offset: number): [Reply, number] | null {
+function parseReply(
+  buf: Buffer,
+  offset: number,
+  budget: { remaining: number } = { remaining: MAX_ARRAY_ELEMENTS },
+): [Reply, number] | null {
   if (offset >= buf.length) return null;
   const lineEnd = buf.indexOf(CRLF, offset);
   if (lineEnd === -1) return null;
@@ -210,39 +221,46 @@ function parseReply(buf: Buffer, offset: number): [Reply, number] | null {
       return [line, after];
     case 0x2d: // '-' error
       return [new RespError(line), after];
-    case 0x3a: // ':' integer
-      return [Number(line), after];
+    case 0x3a: {
+      // ':' integer
+      const parsed = parseRespInteger(line);
+      if (parsed === undefined) {
+        throw new RespError(`RESP protocol error: invalid integer ${JSON.stringify(line)}`);
+      }
+      return [parsed, after];
+    }
     case 0x24: {
       // '$' bulk string
-      const len = Number(line);
+      const len = parseRespLength(line);
+      if (len === undefined) {
+        throw new RespError(`RESP protocol error: invalid bulk length ${JSON.stringify(line)}`);
+      }
       if (len < 0) return [null, after];
       const end = after + len;
       if (end + 2 > buf.length) return null; // payload + trailing CRLF not fully arrived
+      if (buf[end] !== 0x0d || buf[end + 1] !== 0x0a) {
+        throw new RespError("RESP protocol error: bulk string missing trailing CRLF");
+      }
       return [buf.subarray(after, end), end + 2];
     }
     case 0x2a: {
       // '*' array
-      const count = Number(line);
+      const count = parseRespLength(line);
+      if (count === undefined) {
+        throw new RespError(`RESP protocol error: invalid array count ${JSON.stringify(line)}`);
+      }
       if (count < 0) return [null, after];
-      // S21 (AVAILABILITY). The wire-size cap (maxReplyBytes) bounds BYTES, not ELEMENTS —
-      // `$-1\r\n` is 5 bytes, so a hostile or compromised Valkey fits ~13M null elements
-      // inside a 64 MiB reply and this loop allocates a JS slot for every one of them,
-      // synchronously, on a pod whose default limit is 512 MiB. Bound the count too. The
-      // legitimate ceiling is an HMGET over the tag manifest, itself capped at 1024 tags
-      // (incremental-cache-handler.ts), so this leaves three orders of magnitude of headroom.
-      // Unreachable in the client path — scanFrameEnd rejects an oversized count first, inside
-      // the guarded region. Kept because parseReply is also called directly by tests and any
-      // future caller, and a RespError here still reaches failAll rather than the process.
-      if (count > MAX_ARRAY_ELEMENTS) {
+      // S21 (AVAILABILITY): cumulative element cap across nested arrays, not just per-array.
+      if (count > budget.remaining) {
         throw new RespError(
-          `RESP protocol error: array of ${count} elements exceeds the ` +
-            `${MAX_ARRAY_ELEMENTS}-element cap`,
+          `RESP protocol error: array elements exceed the ${MAX_ARRAY_ELEMENTS}-element cap`,
         );
       }
+      budget.remaining -= count;
       const items: Reply[] = [];
       let cursor = after;
       for (let i = 0; i < count; i++) {
-        const next = parseReply(buf, cursor);
+        const next = parseReply(buf, cursor, budget);
         if (!next) return null;
         items.push(next[0]);
         cursor = next[1];
@@ -272,7 +290,7 @@ function parseReply(buf: Buffer, offset: number): [Reply, number] | null {
 // with a stack overflow via `*1\r\n*1\r\n...` — cap the depth far above anything legitimate.
 const MAX_FRAME_DEPTH = 32;
 /**
- * L8 + N73: a RESP length/count must be a plain decimal integer. `Number.isInteger(Number(line))`
+ * L8 + N73: a RESP length/count/integer must be a plain decimal integer. `Number.isInteger(Number(line))`
  * accepted hex (`$0x10` → a 16-byte read, measured), exponent (`$1e1` → 10 bytes), a leading space
  * (`$ 3`), a leading `+`, and `3.0`. No queue desync resulted (the scanner and the parser share the
  * same coercion, and `drainInbound`'s `parsed[1] !== scan.end` cross-check catches any drift), but
@@ -280,16 +298,21 @@ const MAX_FRAME_DEPTH = 32;
  * hardening exists to remove: the byte stream is only trustworthy while it is EXACTLY RESP2.
  */
 const DECIMAL_INTEGER = /^-?\d+$/;
-function parseRespLength(line: string): number | undefined {
+function parseRespInteger(line: string): number | undefined {
   if (!DECIMAL_INTEGER.test(line)) return undefined;
   const value = Number(line);
-  return Number.isInteger(value) && value >= -1 ? value : undefined;
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+function parseRespLength(line: string): number | undefined {
+  const value = parseRespInteger(line);
+  return value !== undefined && value >= -1 ? value : undefined;
 }
 function scanFrameEnd(
   buf: Buffer,
   offset: number,
   limit: number,
   depth = 0,
+  budget: { remaining: number } = { remaining: MAX_ARRAY_ELEMENTS },
 ): { end: number } | { need: number } {
   if (depth > MAX_FRAME_DEPTH) {
     throw new RespError(`RESP frame nested past ${MAX_FRAME_DEPTH} levels`);
@@ -311,13 +334,23 @@ function scanFrameEnd(
   switch (type) {
     case 0x2b: // '+' simple string
     case 0x2d: // '-' error
-    case 0x3a: // ':' integer
       // N72: inline frames count against the frame cap like bulk ones do. They were exempt, so a
       // `maxReplyBytes` of 1 KiB did not stop a multi-KiB inline line.
       if (after > limit) {
         throw new RespError(`RESP inline reply of ${after} bytes exceeds the ${limit}-byte cap`);
       }
       return { end: after };
+    case 0x3a: {
+      // ':' integer
+      if (after > limit) {
+        throw new RespError(`RESP inline reply of ${after} bytes exceeds the ${limit}-byte cap`);
+      }
+      const line = buf.toString("utf8", offset + 1, lineEnd);
+      if (parseRespInteger(line) === undefined) {
+        throw new RespError(`RESP protocol error: invalid integer ${JSON.stringify(line)}`);
+      }
+      return { end: after };
+    }
     case 0x24: {
       // '$' bulk string
       const len = parseRespLength(buf.toString("utf8", offset + 1, lineEnd));
@@ -331,7 +364,11 @@ function scanFrameEnd(
       if (end > limit) {
         throw new RespError(`RESP reply frame of ${len} bytes exceeds the ${limit}-byte cap`);
       }
-      return buf.length >= end ? { end } : { need: end };
+      if (buf.length < end) return { need: end };
+      if (buf[end - 2] !== 0x0d || buf[end - 1] !== 0x0a) {
+        throw new RespError("RESP protocol error: bulk string missing trailing CRLF");
+      }
+      return { end };
     }
     case 0x2a: {
       // '*' array
@@ -342,21 +379,33 @@ function scanFrameEnd(
         );
       }
       if (count === -1) return { end: after };
-      // S21: the ELEMENT cap belongs HERE, in the framing pass, not only in parseReply.
-      // `$-1\r\n` is 5 bytes, so ~13M null elements fit under a 64 MiB byte cap; scanFrameEnd
-      // would then report the frame COMPLETE and parseReply — which runs OUTSIDE
-      // drainInbound's try/catch — would throw and take the process down, instead of the
-      // RespError path that calls failAll and lets callers fall back to a cache miss.
-      if (count > MAX_ARRAY_ELEMENTS) {
+      // S21: cumulative element cap across nested arrays inside the framing pass.
+      if (count > budget.remaining) {
         throw new RespError(
-          `RESP protocol error: array of ${count} elements exceeds the ` +
-            `${MAX_ARRAY_ELEMENTS}-element cap`,
+          `RESP protocol error: array elements exceed the ${MAX_ARRAY_ELEMENTS}-element cap`,
         );
       }
+      // Every RESP2 element requires at least 3 bytes on the wire (e.g. `+\r\n`), so an array of
+      // `count` elements needs at least `after + count * 3` bytes. Checking this up front both
+      // rejects byte-cap-exceeding arrays immediately and avoids rescanning chunk-by-chunk.
+      const minArrayEnd = after + count * 3;
+      if (minArrayEnd > limit) {
+        throw new RespError(`RESP reply frame exceeds the ${limit}-byte cap`);
+      }
+      if (buf.length < minArrayEnd) {
+        return { need: minArrayEnd };
+      }
+      budget.remaining -= count;
       let cursor = after;
       for (let i = 0; i < count; i++) {
-        const sub = scanFrameEnd(buf, cursor, limit, depth + 1);
-        if ("need" in sub) return sub;
+        const remainingMinBytes = (count - 1 - i) * 3;
+        if (cursor + remainingMinBytes > limit) {
+          throw new RespError(`RESP reply frame exceeds the ${limit}-byte cap`);
+        }
+        const sub = scanFrameEnd(buf, cursor, limit, depth + 1, budget);
+        if ("need" in sub) {
+          return { need: Math.min(limit + 1, sub.need + remainingMinBytes) };
+        }
         cursor = sub.end;
       }
       if (cursor > limit) {
@@ -404,6 +453,8 @@ class RespClient implements ValkeyClient {
   private readonly circuitBreakerMs: number;
   private readonly maxReplyBytes: number;
   private readonly maxBufferedBytes: number;
+  private readonly maxPendingCommands: number;
+  private readonly maxWritableBytes: number;
   /** L17: while the wall clock (wallClockNow, N8) is below this, commands fail fast instead of reconnecting. */
   private circuitOpenUntil = 0;
 
@@ -418,13 +469,15 @@ class RespClient implements ValkeyClient {
       this.target = undefined;
       this.urlError = error instanceof Error ? error : new Error("invalid Valkey URL (redacted)");
     }
-    this.password = options.password;
-    this.caCert = options.caCert;
+    this.password = options.password || undefined;
+    this.caCert = options.caCert || undefined;
     this.commandTimeoutMs = options.commandTimeoutMs ?? 5000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5000;
     this.circuitBreakerMs = options.circuitBreakerMs ?? DEFAULT_CIRCUIT_BREAKER_MS;
     this.maxReplyBytes = options.maxReplyBytes ?? DEFAULT_MAX_REPLY_BYTES;
     this.maxBufferedBytes = this.maxReplyBytes * MAX_BUFFERED_FACTOR;
+    this.maxPendingCommands = options.maxPendingCommands ?? DEFAULT_MAX_PENDING_COMMANDS;
+    this.maxWritableBytes = options.maxWritableBytes ?? DEFAULT_MAX_WRITABLE_BYTES;
   }
 
   private onData(chunk: Buffer, generation: number): void {
@@ -574,6 +627,9 @@ class RespClient implements ValkeyClient {
     }
     if (socket) {
       socket.removeAllListeners();
+      // Keep a no-op error listener so late async socket errors after destroy() never
+      // become uncaughtException and crash the pool process.
+      socket.on("error", () => undefined);
       socket.destroy();
     }
     while (this.queue.length) {
@@ -654,7 +710,6 @@ class RespClient implements ValkeyClient {
         })
       : net.connect({ host, port });
     socket.setNoDelay(true);
-    socket.on("data", (chunk: Buffer) => this.onData(chunk, generation));
 
     // Wait for the TCP/TLS connection with a bounded timeout, and reject on a pre-connect error or
     // close — DNS/TCP/TLS have no timeout of their own, so a blackholed endpoint would otherwise
@@ -678,11 +733,12 @@ class RespClient implements ValkeyClient {
         if (settled) return;
         settled = true;
         cleanup();
+        socket.on("error", () => undefined);
+        socket.destroy();
         reject(error);
       };
       const onClose = () => onError(new Error("Valkey connection closed during connect"));
       const timer = setTimeout(() => {
-        socket.destroy();
         onError(new Error("Valkey connect timed out"));
       }, this.connectTimeoutMs);
       timer.unref?.();
@@ -691,9 +747,19 @@ class RespClient implements ValkeyClient {
       socket.once("close", onClose);
     });
 
-    // Connected. Expose the socket and wire persistent failure handling only now — before this point
+    // If quit() or a superseding reconnect ran while TCP/TLS handshake was in flight,
+    // destroy this stale socket cleanly rather than leaking or exposing it.
+    if (this.ended || generation !== this.generation) {
+      socket.removeAllListeners();
+      socket.on("error", () => undefined);
+      socket.destroy();
+      throw new Error("Valkey client closed");
+    }
+
+    // Connected. Expose the socket and wire persistent listeners only now — before this point
     // no command may reach the half-open socket (ensureConnected gates them on `this.connecting`).
     this.socket = socket;
+    socket.on("data", (chunk: Buffer) => this.onData(chunk, generation));
     socket.on("error", (error: Error) => this.failAll(error, false, generation));
     socket.on("close", () =>
       this.failAll(new Error("Valkey connection closed"), false, generation),
@@ -706,9 +772,17 @@ class RespClient implements ValkeyClient {
     // password — the server accepts it for `nopass` users; previously the username was silently
     // dropped and no AUTH was sent at all, so the connection ran as `default` (N7).
     if (userinfoUsername) {
-      await this.write(["AUTH", userinfoUsername, password ?? ""]);
+      await this.write(["AUTH", userinfoUsername, password ?? ""], { bypassBackpressure: true });
     } else if (password) {
-      await this.write(["AUTH", password]);
+      await this.write(["AUTH", password], { bypassBackpressure: true });
+    }
+
+    if (this.ended || generation !== this.generation) {
+      if (this.socket === socket) this.socket = undefined;
+      socket.removeAllListeners();
+      socket.on("error", () => undefined);
+      socket.destroy();
+      throw new Error("Valkey client closed");
     }
   }
 
@@ -733,25 +807,53 @@ class RespClient implements ValkeyClient {
     const generation = ++this.generation;
     this.connecting = this.connect(generation).then(
       () => {
+        if (this.ended || generation !== this.generation) {
+          throw new Error("Valkey client closed");
+        }
         this.connecting = undefined;
         this.circuitOpenUntil = 0;
       },
       (error: unknown) => {
         // Connect failures open the breaker even with an empty queue (see failAll).
-        this.failAll(error instanceof Error ? error : new Error(String(error)), true, generation);
+        if (generation === this.generation) {
+          this.failAll(error instanceof Error ? error : new Error(String(error)), true, generation);
+        }
         throw error;
       },
     );
     return this.connecting;
   }
 
+  private checkBackpressure(additionalCommands = 1): Error | undefined {
+    const socket = this.socket;
+    if (!socket) return new Error("Valkey not connected");
+    if (this.queue.length + additionalCommands > this.maxPendingCommands) {
+      return new Error(
+        `Valkey client backpressure: ${this.queue.length} commands already queued (cap ${this.maxPendingCommands})`,
+      );
+    }
+    if (socket.writableLength >= this.maxWritableBytes) {
+      return new Error(
+        `Valkey client backpressure: ${socket.writableLength} outbound bytes buffered (cap ${this.maxWritableBytes})`,
+      );
+    }
+    return undefined;
+  }
+
   // Queue a command and write it now. Requires an established socket (callers await ensureConnected).
-  private write(args: Arg[]): Promise<Reply> {
+  private write(args: Arg[], options?: { bypassBackpressure?: boolean }): Promise<Reply> {
     return new Promise<Reply>((resolve, reject) => {
       const socket = this.socket;
       if (!socket) {
         reject(new Error("Valkey not connected"));
         return;
+      }
+      if (!options?.bypassBackpressure) {
+        const pressure = this.checkBackpressure(1);
+        if (pressure) {
+          reject(pressure);
+          return;
+        }
       }
       const pending: Pending = { resolve, reject, timer: undefined };
       if (this.commandTimeoutMs > 0) {
@@ -774,6 +876,15 @@ class RespClient implements ValkeyClient {
     return this.write(args);
   }
 
+  private assertIntegerReply(command: string, reply: Reply): number {
+    if (typeof reply !== "number") {
+      throw new RespError(
+        `${command} returned a ${describeReply(reply)} reply; expected an integer`,
+      );
+    }
+    return reply;
+  }
+
   async get(key: string): Promise<string | null> {
     const reply = await this.send(["GET", key]);
     if (reply === null) return null;
@@ -791,19 +902,24 @@ class RespClient implements ValkeyClient {
 
   async set(key: string, value: string | Buffer, ...args: Arg[]): Promise<string | null> {
     const reply = await this.send(["SET", key, value, ...args]);
-    return reply === null ? null : String(reply);
+    if (reply === null) return null;
+    if (typeof reply === "string") return reply;
+    if (Buffer.isBuffer(reply)) return reply.toString("utf8");
+    throw new RespError(
+      `SET returned a ${describeReply(reply)} reply; expected a simple/bulk string or null`,
+    );
   }
 
   async del(...keys: string[]): Promise<number> {
-    return Number(await this.send(["DEL", ...keys]));
+    return this.assertIntegerReply("DEL", await this.send(["DEL", ...keys]));
   }
 
   async expire(key: string, seconds: number): Promise<number> {
-    return Number(await this.send(["EXPIRE", key, seconds]));
+    return this.assertIntegerReply("EXPIRE", await this.send(["EXPIRE", key, seconds]));
   }
 
   async ttl(key: string): Promise<number> {
-    return Number(await this.send(["TTL", key]));
+    return this.assertIntegerReply("TTL", await this.send(["TTL", key]));
   }
 
   async eval(script: string, numkeys: number, ...args: Arg[]): Promise<unknown> {
@@ -828,7 +944,7 @@ class RespClient implements ValkeyClient {
   }
 
   async hset(key: string, ...args: Arg[]): Promise<number> {
-    return Number(await this.send(["HSET", key, ...args]));
+    return this.assertIntegerReply("HSET", await this.send(["HSET", key, ...args]));
   }
 
   async hgetallBuffer(key: string): Promise<Record<string, Buffer>> {
@@ -858,7 +974,9 @@ class RespClient implements ValkeyClient {
   async quit(): Promise<void> {
     this.ended = true;
     try {
-      if (this.socket && !this.socket.destroyed) await this.write(["QUIT"]);
+      if (!this.connecting && this.socket && !this.socket.destroyed) {
+        await this.write(["QUIT"], { bypassBackpressure: true });
+      }
     } catch {
       // best-effort graceful close
     }
@@ -869,8 +987,11 @@ class RespClient implements ValkeyClient {
   _ensureConnected(): Promise<void> {
     return this.ensureConnected();
   }
-  _write(args: Arg[]): Promise<Reply> {
-    return this.write(args);
+  _checkBackpressure(additionalCommands: number): Error | undefined {
+    return this.checkBackpressure(additionalCommands);
+  }
+  _write(args: Arg[], options?: { bypassBackpressure?: boolean }): Promise<Reply> {
+    return this.write(args, options);
   }
 }
 
@@ -953,13 +1074,16 @@ class RespMulti implements ValkeyMulti {
   }
 
   async exec(): Promise<unknown[]> {
-    // Connect first, then dispatch MULTI / commands / EXEC synchronously so they're written in
-    // order on the wire (RESP replies come back FIFO; only the EXEC result matters to callers).
+    // Connect first, then verify the whole transaction fits under backpressure BEFORE
+    // sending MULTI so a rejected mid-transaction write can never leave the connection
+    // stuck in MULTI mode.
     await this.client._ensureConnected();
+    const pressure = this.client._checkBackpressure(this.commands.length + 2);
+    if (pressure) throw pressure;
     const replies = await Promise.all([
-      this.client._write(["MULTI"]),
-      ...this.commands.map((command) => this.client._write(command)),
-      this.client._write(["EXEC"]),
+      this.client._write(["MULTI"], { bypassBackpressure: true }),
+      ...this.commands.map((command) => this.client._write(command, { bypassBackpressure: true })),
+      this.client._write(["EXEC"], { bypassBackpressure: true }),
     ]);
     const exec = replies[replies.length - 1];
     // N75: a NULL EXEC reply (`*-1`) means the transaction was DISCARDED — nothing ran. The old

@@ -1261,4 +1261,143 @@ describe("scheduled tag expiry in the local front", () => {
       expect(await preparedGet(h, "k", softTags)).toBeDefined();
     });
   });
+
+  it("admits parallel set() calls on distinct keys without clobbering each other via a global generation", async () => {
+    const client = new FakeValkeyClient();
+    const h = new ValkeyCacheHandler({ client, buildId: "parallel-set", now: () => 1000 });
+    const run = await h.prepareForInvocation();
+    let releaseFirst!: () => void;
+    const gateFirst = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const origEval = client.eval.bind(client);
+    let evalCalls = 0;
+    vi.spyOn(client, "eval").mockImplementation(async (...args) => {
+      evalCalls++;
+      if (evalCalls === 1) await gateFirst;
+      return origEval(...args);
+    });
+
+    await run(async () => {
+      const p1 = h.set("key-a", Promise.resolve(makeEntry("val-a", { timestamp: 1000 })));
+      const p2 = h.set("key-b", Promise.resolve(makeEntry("val-b", { timestamp: 1000 })));
+      await p2;
+      releaseFirst();
+      await p1;
+    });
+
+    const hitA = await preparedGet(h, "key-a", []);
+    const hitB = await preparedGet(h, "key-b", []);
+    expect(hitA && (await readStream(hitA.value))).toBe("val-a");
+    expect(hitB && (await readStream(hitB.value))).toBe("val-b");
+  });
+
+  it("enforces the 64-concurrent-warm cap even when rapid invalidation clears warming keys", async () => {
+    const client = new FakeValkeyClient();
+    const h = new ValkeyCacheHandler({ client, buildId: "warm-cap", now: () => 1000 });
+    for (let i = 0; i < 80; i++) {
+      await h.set(`k-${i}`, Promise.resolve(makeEntry(`v-${i}`, { timestamp: 1000 })));
+    }
+    const resolvers: Array<() => void> = [];
+    const origHgetall = client.hgetallBuffer.bind(client);
+    let inFlight = 0;
+    let peakInFlight = 0;
+    vi.spyOn(client, "hgetallBuffer").mockImplementation(async (key) => {
+      inFlight++;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise<void>((resolve) => resolvers.push(resolve));
+      inFlight--;
+      return origHgetall(key);
+    });
+
+    const run1 = await h.prepareForInvocation();
+    await run1(async () => {
+      for (let i = 0; i < 64; i++) {
+        await h.get(`k-${i}`, []);
+      }
+    });
+    expect(inFlight).toBe(64);
+    // Invalidate (clears warming map keys) and try to start more warms while the 64 are still in flight.
+    await h.updateTags(["some-tag"]);
+    const run2 = await h.prepareForInvocation();
+    await run2(async () => {
+      for (let i = 64; i < 80; i++) {
+        await h.get(`k-${i}`, []);
+      }
+    });
+    expect(peakInFlight).toBe(64);
+    for (const r of resolvers) r();
+    await vi.waitFor(() => expect(inFlight).toBe(0));
+  });
+
+  it("rejects undefined-epoch invocations and clears local entries on undefined->defined transitions", async () => {
+    const client = new FakeValkeyClient();
+    const h = new ValkeyCacheHandler({ client, buildId: "undef-epoch", now: () => 1000 });
+    const runOk = await h.prepareForInvocation();
+    await runOk(async () => {
+      await h.set("k", Promise.resolve(makeEntry("v", { timestamp: 1000 })));
+    });
+    expect(await preparedGet(h, "k", [])).toBeDefined();
+
+    // Failing preflight sets manifestEpoch = undefined and clears local entries.
+    vi.spyOn(client, "hmget").mockRejectedValueOnce(new Error("down"));
+    const runFailed = await h.prepareForInvocation();
+    // Even if a local entry were injected while epoch is undefined, an undefined-epoch invocation must miss.
+    (h as any).localEntries.set("k", {
+      tags: [],
+      verifiedSoftTags: [],
+      stale: 60,
+      timestamp: 1000,
+      tagExpiresAt: Number.POSITIVE_INFINITY,
+      expire: 3600,
+      revalidate: 60,
+      value: Buffer.from("stale"),
+    });
+    expect(await runFailed(() => h.get("k", []))).toBeUndefined();
+
+    // Recovery (undefined -> defined) must clear any stale local entries too.
+    const runRecovered = await h.prepareForInvocation();
+    expect(await runRecovered(() => h.get("k", []))).toBeUndefined();
+  });
+
+  it("detaches pooled/oversized backing slabs in putLocalEntry and returns a defensive copy of tags", async () => {
+    const client = new FakeValkeyClient();
+    const h = new ValkeyCacheHandler({ client, buildId: "slab-detach", now: () => 1000 });
+    const run = await h.prepareForInvocation();
+    // Small Buffer.from shares Node's 8 KiB pool slab (`buffer.byteLength > byteLength`).
+    const pooled = Buffer.alloc(64 * 1024, 0x41).subarray(0, 12);
+    expect(pooled.buffer.byteLength).toBeGreaterThan(pooled.byteLength);
+    await run(async () => {
+      await h.set(
+        "k",
+        Promise.resolve({
+          ...makeEntry("ignored", { tags: ["t1", "t2"], timestamp: 1000 }),
+          value: new ReadableStream({
+            start(c) {
+              c.enqueue(pooled);
+              c.close();
+            },
+          }),
+        }),
+      );
+    });
+    const stored = (h as any).localEntries.get("k") as { value: Buffer; tags: string[] };
+    expect(stored.value.byteLength).toBe(12);
+    expect(stored.value.buffer.byteLength).toBe(12);
+
+    const hit1 = await run(() => h.get("k", []));
+    expect(hit1?.tags).toEqual(["t1", "t2"]);
+    hit1!.tags.push("mutated");
+    const hit2 = await run(() => h.get("k", []));
+    expect(hit2?.tags).toEqual(["t1", "t2"]);
+  });
+
+  it("refuses non-finite timestamp and stale before writing to Valkey", async () => {
+    const client = new FakeValkeyClient();
+    const evalSpy = vi.spyOn(client, "eval");
+    const h = new ValkeyCacheHandler({ client, buildId: "nonfinite-ts", now: () => 1000 });
+    await h.set("k1", Promise.resolve(makeEntry("v", { timestamp: Number.NaN })));
+    await h.set("k2", Promise.resolve(makeEntry("v", { stale: Number.POSITIVE_INFINITY })));
+    expect(evalSpy).not.toHaveBeenCalled();
+  });
 });

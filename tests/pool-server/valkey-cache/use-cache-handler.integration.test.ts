@@ -539,4 +539,27 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
     expect(expiration).toBeLessThanOrEqual(clock.t + HANDLER_CLOCK_TOLERANCE_MS);
     expect(await h.get("k", [])).toBeUndefined();
   });
+
+  it("UPDATE_TAGS_SCRIPT preserves stored watermarks over explicit JSON null and survives backward clock steps", async () => {
+    const raw = newClient();
+    const key = "k8s:lua-edge:tags";
+    const futureAt = Date.now() + 60_000;
+    // Seed a stored state whose `at` is ahead of Valkey's TIME (simulating a backward NTP step
+    // or failover to a slightly lagging replica) with an existing hard `expired` watermark.
+    await raw.hset(key, "t", JSON.stringify({ expired: futureAt - 1000, at: futureAt }));
+    // Incoming profiled update with explicit `expired: null` (cjson.null in Lua).
+    await raw.eval(
+      UPDATE_TAGS_SCRIPT,
+      1,
+      key,
+      "t",
+      JSON.stringify({ stale: Date.now(), expired: null, at: Date.now() }),
+      "3600",
+    );
+    const stored = JSON.parse((await raw.hget(key, "t"))!);
+    expect(stored.at).toBe(futureAt);
+    expect(stored.stale).toBe(futureAt);
+    // Stored hard-expire watermark survived cjson.null!
+    expect(stored.expired).toBe(futureAt - 1000);
+  });
 });

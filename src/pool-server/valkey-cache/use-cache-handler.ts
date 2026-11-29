@@ -78,10 +78,16 @@ if string.sub(payload, 1, string.len(marker)) ~= marker then
 end
 local clientNow = tonumber(ARGV[5])
 local entryTimestamp = tonumber(ARGV[4])
-if not clientNow or not entryTimestamp then
+if not clientNow or not entryTimestamp
+  or clientNow ~= clientNow or entryTimestamp ~= entryTimestamp
+  or clientNow == math.huge or clientNow == -math.huge
+  or entryTimestamp == math.huge or entryTimestamp == -math.huge then
   return redis.error_reply('use-cache entry timestamp arguments invalid')
 end
 local storedTimestamp = now + entryTimestamp - clientNow
+if storedTimestamp ~= storedTimestamp or storedTimestamp == math.huge or storedTimestamp == -math.huge then
+  return redis.error_reply('use-cache entry timestamp arguments invalid')
+end
 local stamped = '{"timestamp":' .. storedTimestamp .. string.sub(payload, string.len(marker) + 1)
 redis.call('HSET', KEYS[1], 'm', stamped, 'v', ARGV[2])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
@@ -200,8 +206,11 @@ export class ValkeyCacheHandler implements CacheHandler {
   private localBytes = 0;
   private manifestEpoch: string | undefined;
   private backingAvailable = true;
-  private readonly warming = new Set<string>();
-  private writeGeneration = 0;
+  /** Per-key warm ownership tokens so a concurrent set() or invalidation supersedes only
+   * matching keys, paired with `activeWarmCount` so deleted tokens still count toward the
+   * 64-concurrent-warm Valkey read bound until their promises settle. */
+  private readonly warming = new Map<string, symbol>();
+  private activeWarmCount = 0;
   private readonly preparedInvocations = new AsyncLocalStorage<PreparedInvocation>();
 
   constructor(options: ValkeyCacheHandlerOptions) {
@@ -222,6 +231,7 @@ export class ValkeyCacheHandler implements CacheHandler {
   private clearLocalEntries(): void {
     this.localEntries.clear();
     this.localBytes = 0;
+    this.warming.clear();
   }
 
   private localEntrySize(cacheKey: string, entry: LocalEntry): number {
@@ -244,7 +254,15 @@ export class ValkeyCacheHandler implements CacheHandler {
     this.removeLocalEntry(cacheKey);
     const entrySize = this.localEntrySize(cacheKey, entry);
     if (entrySize > LOCAL_FRONT_MAX_BYTES) return;
-    this.localEntries.set(cacheKey, entry);
+    // Detach pooled/oversized backing slabs (RESP inbound slices or Node's 8 KiB Buffer pool)
+    // using Buffer.allocUnsafeSlow so cached values retain only their exact byte length.
+    let storedEntry = entry;
+    if (entry.value.buffer.byteLength > entry.value.byteLength) {
+      const detached = Buffer.allocUnsafeSlow(entry.value.byteLength);
+      entry.value.copy(detached);
+      storedEntry = { ...entry, value: detached };
+    }
+    this.localEntries.set(cacheKey, storedEntry);
     this.localBytes += entrySize;
     while (
       this.localBytes > LOCAL_FRONT_MAX_BYTES ||
@@ -275,7 +293,7 @@ export class ValkeyCacheHandler implements CacheHandler {
     this.localEntries.set(cacheKey, entry);
     return {
       value: bufferToStream(entry.value),
-      tags: entry.tags,
+      tags: [...entry.tags],
       stale: entry.stale,
       timestamp: entry.timestamp,
       expire: entry.expire,
@@ -287,17 +305,19 @@ export class ValkeyCacheHandler implements CacheHandler {
     const invocation = this.preparedInvocations.getStore();
     if (
       !invocation ||
+      invocation.epoch === undefined ||
       invocation.epoch !== this.manifestEpoch ||
       !this.backingAvailable ||
       this.pendingSets.has(cacheKey) ||
       this.warming.has(cacheKey) ||
-      this.warming.size >= LOCAL_FRONT_MAX_CONCURRENT_WARMS
+      this.activeWarmCount >= LOCAL_FRONT_MAX_CONCURRENT_WARMS
     ) {
       return;
     }
     const epoch = invocation.epoch;
-    const writeGeneration = this.writeGeneration;
-    this.warming.add(cacheKey);
+    const token = Symbol("warm");
+    this.warming.set(cacheKey, token);
+    this.activeWarmCount++;
     void this.readStored(cacheKey, softTags)
       .then((read) => {
         // A stale backing entry is useful to unprepared callers for SWR, but the staged front must
@@ -307,7 +327,8 @@ export class ValkeyCacheHandler implements CacheHandler {
           !read ||
           read.freshness.state !== "fresh" ||
           this.manifestEpoch !== epoch ||
-          this.writeGeneration !== writeGeneration
+          this.warming.get(cacheKey) !== token ||
+          this.pendingSets.has(cacheKey)
         ) {
           return;
         }
@@ -330,7 +351,10 @@ export class ValkeyCacheHandler implements CacheHandler {
         );
       })
       .finally(() => {
-        this.warming.delete(cacheKey);
+        if (this.warming.get(cacheKey) === token) {
+          this.warming.delete(cacheKey);
+        }
+        this.activeWarmCount--;
       });
   }
 
@@ -352,7 +376,7 @@ export class ValkeyCacheHandler implements CacheHandler {
       if (!/^(?:0|[1-9]\d*)$/.test(epoch)) {
         throw new Error("invalid Valkey tag-manifest epoch");
       }
-      if (this.manifestEpoch !== undefined && epoch !== this.manifestEpoch) {
+      if (epoch !== this.manifestEpoch) {
         this.clearLocalEntries();
       }
       this.manifestEpoch = epoch;
@@ -422,7 +446,9 @@ export class ValkeyCacheHandler implements CacheHandler {
   async get(cacheKey: string, softTags: string[]): Promise<CacheEntry | undefined> {
     const invocation = this.preparedInvocations.getStore();
     if (invocation) {
-      if (invocation.epoch !== this.manifestEpoch) return undefined;
+      if (invocation.epoch === undefined || invocation.epoch !== this.manifestEpoch) {
+        return undefined;
+      }
       const previousSoftTags = invocation.softTagsByCacheKey.get(cacheKey) ?? [];
       invocation.softTagsByCacheKey.set(cacheKey, capTags([...previousSoftTags, ...softTags]));
       const local = this.readLocalEntry(cacheKey, softTags);
@@ -469,10 +495,10 @@ export class ValkeyCacheHandler implements CacheHandler {
   }
 
   async set(cacheKey: string, pendingEntry: Promise<CacheEntry>): Promise<void> {
-    // A writer supersedes any local value and every in-flight backing warm. One coarse generation
-    // keeps that race bounded without retaining a per-key version map for attacker-chosen keys.
-    const writeGeneration = ++this.writeGeneration;
+    // A writer supersedes any local value and any in-flight warm for THIS cacheKey without
+    // invalidating unrelated keys writing concurrently.
     this.removeLocalEntry(cacheKey);
+    this.warming.delete(cacheKey);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -482,13 +508,17 @@ export class ValkeyCacheHandler implements CacheHandler {
     let stored = false;
     try {
       const entry = await pendingEntry;
-      // H4: a NON-FINITE lifetime would produce a NaN/Infinity EXPIRE argument, which Valkey
-      // rejects — while the HSET in the same transaction still applies, leaving the entry cached
-      // FOREVER. Refuse those: an uncacheable entry is a miss + recompute.
-      if (!Number.isFinite(entry.expire) || !Number.isFinite(entry.revalidate)) {
+      // H4: a NON-FINITE lifetime/timestamp/stale would produce NaN/Infinity in JSON or EXPIRE,
+      // which Valkey rejects or stores corrupt metadata for. Refuse those: uncacheable -> miss.
+      if (
+        !Number.isFinite(entry.expire) ||
+        !Number.isFinite(entry.revalidate) ||
+        !Number.isFinite(entry.timestamp) ||
+        !Number.isFinite(entry.stale)
+      ) {
         warnOnce(
           "nonfinite-lifetime-v2",
-          "[valkey-cache] refusing to cache a `use cache` entry with a non-finite expire/revalidate; treating it as uncacheable",
+          "[valkey-cache] refusing to cache a `use cache` entry with a non-finite expire/revalidate/timestamp/stale; treating it as uncacheable",
         );
         return;
       }
@@ -537,7 +567,13 @@ export class ValkeyCacheHandler implements CacheHandler {
       stored = true;
       warnOnClockSkewClamp(clamped);
       const invocation = this.preparedInvocations.getStore();
-      if (invocation && invocation.epoch === this.manifestEpoch && this.backingAvailable) {
+      if (
+        invocation &&
+        invocation.epoch !== undefined &&
+        invocation.epoch === this.manifestEpoch &&
+        this.backingAvailable &&
+        this.pendingSets.get(cacheKey) === gate
+      ) {
         // Preflight records only the epoch, not individual tag watermarks. Check explicit and
         // implicit tags before admitting a write, just as a backing warm does. This I/O belongs
         // to set(), never the staged get() callback, and does not download the stored body again.
@@ -553,9 +589,10 @@ export class ValkeyCacheHandler implements CacheHandler {
         );
         if (
           freshness.state === "fresh" &&
+          invocation.epoch !== undefined &&
           invocation.epoch === this.manifestEpoch &&
           this.backingAvailable &&
-          this.writeGeneration === writeGeneration
+          this.pendingSets.get(cacheKey) === gate
         ) {
           this.putLocalEntry(cacheKey, {
             tags: meta.tags,

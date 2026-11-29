@@ -97,6 +97,22 @@ describe("computeTagUpdate (mirrors default.js updateTags)", () => {
     expect(event).toEqual({ stale: NOW, at: NOW });
     expect("expired" in event).toBe(false);
   });
+
+  it("guards non-finite and negative durations.expire", () => {
+    expect(computeTagUpdate(undefined, NOW, { expire: Number.NaN })).toEqual({
+      stale: NOW,
+      at: NOW,
+    });
+    expect(computeTagUpdate(undefined, NOW, { expire: Number.POSITIVE_INFINITY })).toEqual({
+      stale: NOW,
+      at: NOW,
+    });
+    expect(computeTagUpdate(undefined, NOW, { expire: -30 })).toEqual({
+      stale: NOW,
+      expired: NOW,
+      at: NOW,
+    });
+  });
 });
 
 describe("maxExpiration (mirrors default.js getExpiration)", () => {
@@ -108,10 +124,11 @@ describe("maxExpiration (mirrors default.js getExpiration)", () => {
 });
 
 describe("UPDATE_TAGS_SCRIPT (L7: merge ordered on the server clock)", () => {
-  it("takes the merge timestamp from the server's TIME, not an ARGV-supplied `at`", () => {
+  it("takes the merge timestamp from the server's TIME and stays monotonic on backward steps", () => {
     expect(UPDATE_TAGS_SCRIPT).toContain("redis.call('TIME')");
-    // The incoming state's `at` is rewritten to the server time before comparing/storing.
-    expect(UPDATE_TAGS_SCRIPT).toContain("nw.at = now");
+    // The incoming state's `at` is rewritten to the monotonic effective server time `effNow`.
+    expect(UPDATE_TAGS_SCRIPT).toContain("if curAt > effNow then effNow = curAt end");
+    expect(UPDATE_TAGS_SCRIPT).toContain("nw.at = effNow");
     // The merge comparison is against the server clock, never a client-parsed `nw.at`.
     expect(UPDATE_TAGS_SCRIPT).not.toContain("nwAt");
   });
@@ -133,18 +150,20 @@ describe("UPDATE_TAGS_SCRIPT request preflight epoch", () => {
   it("increments one reserved scalar in the same atomic manifest update", () => {
     expect(UPDATE_TAGS_SCRIPT).toContain("redis.call('HINCRBY', KEYS[1]");
     expect(UPDATE_TAGS_SCRIPT).toContain(TAG_MANIFEST_EPOCH_FIELD);
-    expect(filterManifestTags([TAG_MANIFEST_EPOCH_FIELD, "app-tag"])).toEqual(["app-tag"]);
+    expect(filterManifestTags([TAG_MANIFEST_EPOCH_FIELD, "app-tag", "app-tag"])).toEqual([
+      "app-tag",
+    ]);
   });
 });
 
 describe("UPDATE_TAGS_SCRIPT (M12: per-dimension merge, not whole-field replace)", () => {
-  it("preserves stored watermarks the incoming event did not set", () => {
-    // A profiled event without `expire` (only `{stale, at}`) must not erase a stored
+  it("preserves stored watermarks when incoming fields are nil or cjson.null", () => {
+    // A profiled event without `expire` (or with explicit JSON null) must not erase a stored
     // hard-expire `expired` watermark, and a hard expire must not erase a stored `stale`.
-    expect(UPDATE_TAGS_SCRIPT).toContain("if nw.stale == nil then nw.stale = cur.stale end");
-    expect(UPDATE_TAGS_SCRIPT).toContain("if nw.expired == nil then nw.expired = cur.expired end");
-    // The merge only happens for the event that WINS the server-clock ordering.
-    expect(UPDATE_TAGS_SCRIPT).toContain("if now < curAt then");
+    expect(UPDATE_TAGS_SCRIPT).toContain("nw.stale == nil or nw.stale == cjson.null");
+    expect(UPDATE_TAGS_SCRIPT).toContain("nw.expired == nil or nw.expired == cjson.null");
+    // Backward Valkey clock steps advance to effNow rather than dropping the invalidation.
+    expect(UPDATE_TAGS_SCRIPT).not.toContain("if now < curAt then");
   });
 });
 
@@ -157,7 +176,7 @@ describe("UPDATE_TAGS_SCRIPT (N78: watermarks are rebased onto the Valkey server
     const bound = String(MAX_CLOCK_SKEW_MS);
     // The shift is derived from the event's own client timestamp...
     expect(UPDATE_TAGS_SCRIPT).toContain("local clientAt = tonumber(nw.at)");
-    expect(UPDATE_TAGS_SCRIPT).toContain("if clientAt then shift = now - clientAt end");
+    expect(UPDATE_TAGS_SCRIPT).toContain("if clientAt then shift = effNow - clientAt end");
     // ...and applied to BOTH watermarks, so a hard expire lands on the server's `now` and a
     // profiled event keeps its duration.
     expect(UPDATE_TAGS_SCRIPT).toContain(

@@ -89,10 +89,13 @@ const MAX_MANIFEST_TAGS_PER_CALL = 256;
  */
 export function filterManifestTags(tags: readonly string[]): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const tag of tags) {
     if (typeof tag !== "string" || tag.length === 0) continue;
     if (tag === TAG_MANIFEST_EPOCH_FIELD) continue;
     if (tag.length > maxTagLength(tag)) continue;
+    if (seen.has(tag)) continue;
+    seen.add(tag);
     out.push(tag);
   }
   return out;
@@ -170,9 +173,22 @@ while i <= pairCount do
   local field = ARGV[i]
   local incoming = ARGV[i + 1]
   local existing = redis.call('HGET', KEYS[1], field)
-  local write = true
   local okNew, nw = pcall(cjson.decode, incoming)
   if okNew and type(nw) == 'table' then
+    local cur = nil
+    local curAt = 0
+    if existing then
+      local okCur, decoded = pcall(cjson.decode, existing)
+      if okCur and type(decoded) == 'table' then
+        cur = decoded
+        curAt = tonumber(cur.at) or 0
+      end
+    end
+    -- Monotonic effective server clock: if Valkey's wall clock stepped backward (NTP step or
+    -- failover to a lagging replica), anchor the new event at max(now, curAt) rather than
+    -- silently dropping the invalidation.
+    local effNow = now
+    if curAt > effNow then effNow = curAt end
     -- N78: rebase EVERY client-computed watermark onto the Valkey server clock by shifting it by
     -- the client's offset from that clock. 'at' is the event's client timestamp, and both
     -- computeTagUpdate shapes are anchored to it (hard: expired == at; profiled: stale == at and
@@ -182,29 +198,28 @@ while i <= pairCount do
     -- bound so a broken pod clock stays observable.
     local clientAt = tonumber(nw.at)
     local shift = 0
-    if clientAt then shift = now - clientAt end
+    if clientAt then shift = effNow - clientAt end
     if shift > ${MAX_CLOCK_SKEW_MS} or shift < -${MAX_CLOCK_SKEW_MS} then
       clamped = clamped + 1
     end
+    if nw.stale == cjson.null then nw.stale = nil end
+    if nw.expired == cjson.null then nw.expired = nil end
     if type(nw.stale) == 'number' then nw.stale = nw.stale + shift end
     if type(nw.expired) == 'number' then nw.expired = nw.expired + shift end
-    nw.at = now
-    if existing then
-      local okCur, cur = pcall(cjson.decode, existing)
-      if okCur and type(cur) == 'table' then
-        local curAt = tonumber(cur.at) or 0
-        if now < curAt then
-          write = false
-        else
-          -- M12: per-dimension merge (see the TS docstring) — never whole-field replace.
-          if nw.stale == nil then nw.stale = cur.stale end
-          if nw.expired == nil then nw.expired = cur.expired end
-        end
+    nw.at = effNow
+    if cur then
+      -- M12: per-dimension merge (see the TS docstring) — never whole-field replace.
+      -- Treat cjson.null the same as nil so explicit JSON nulls never overwrite stored watermarks.
+      if (nw.stale == nil or nw.stale == cjson.null) and cur.stale ~= nil and cur.stale ~= cjson.null then
+        nw.stale = cur.stale
+      end
+      if (nw.expired == nil or nw.expired == cjson.null) and cur.expired ~= nil and cur.expired ~= cjson.null then
+        nw.expired = cur.expired
       end
     end
-    if write then incoming = cjson.encode(nw) end
+    incoming = cjson.encode(nw)
   end
-  if write then redis.call('HSET', KEYS[1], field, incoming) end
+  redis.call('HSET', KEYS[1], field, incoming)
   i = i + 2
 end
 -- The fixed-size epoch lets pool requests notice any peer invalidation without HGETALL-ing an
@@ -348,8 +363,8 @@ export function computeTagUpdate(
 ): TagState {
   if (durations) {
     const next: TagState = { ...existing, stale: now, at: now };
-    if (durations.expire !== undefined) {
-      next.expired = now + durations.expire * 1000;
+    if (typeof durations.expire === "number" && Number.isFinite(durations.expire)) {
+      next.expired = now + Math.max(0, durations.expire) * 1000;
     }
     return next;
   }

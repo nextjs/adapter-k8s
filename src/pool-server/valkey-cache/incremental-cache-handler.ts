@@ -145,10 +145,12 @@ function tagCostBytes(tag: string): number {
  */
 export function capTags(raw: readonly string[]): string[] {
   const wellFormed: string[] = [];
+  const seen = new Set<string>();
   let rootParamCount = 0;
   for (const tag of raw) {
     if (typeof tag !== "string" || tag.length === 0) continue;
     if (tag.length > maxTagLength(tag)) continue;
+    if (seen.has(tag)) continue;
     if (isRootParamTag(tag) && ++rootParamCount > MAX_ROOT_PARAM_TAGS) {
       // The one case where a marker IS dropped. Never silent: this is the shape that made the
       // reader serve a coarse entry's placeholder body as a hit.
@@ -160,6 +162,7 @@ export function capTags(raw: readonly string[]): string[] {
       );
       continue;
     }
+    seen.add(tag);
     wellFormed.push(tag);
   }
   // Reserve the root-param markers' bytes up front: they are load-bearing metadata (see
@@ -294,16 +297,26 @@ function staleByTagLastModified(
   allowNegative = false,
 ): number {
   const revalidate =
-    typeof currentRevalidate === "number" ? currentRevalidate : entry.revalidateSeconds;
-  if (typeof revalidate !== "number") return -1;
+    typeof currentRevalidate === "number" && Number.isFinite(currentRevalidate)
+      ? currentRevalidate
+      : entry.revalidateSeconds;
+  if (typeof revalidate !== "number" || !Number.isFinite(revalidate)) return -1;
   // One second past the revalidate boundary: `revalidateAfter` lands at `now - 1000 < now`.
   const shifted = now - revalidate * 1000 - 1000;
+  if (!Number.isFinite(shifted)) return -1;
   // FETCH has no `lastModified === -1` special case in Next's IncrementalCache. A
   // `revalidate:false` read uses INFINITE_CACHE, whose window is longer than the current epoch;
   // preserve the negative timestamp so Next's ordinary age calculation still sees it as stale.
   if (shifted <= 0 && !allowNegative) return -1;
   const expire = entry.expireSeconds;
-  if (!allowNegative && typeof expire === "number" && expire * 1000 + shifted < now) return -1;
+  if (
+    !allowNegative &&
+    typeof expire === "number" &&
+    Number.isFinite(expire) &&
+    expire * 1000 + shifted < now
+  ) {
+    return -1;
+  }
   return shifted;
 }
 
@@ -370,9 +383,39 @@ export interface ValkeyIncrementalCacheOptions {
 
 // ---- binary (de)serialization: Buffers ↔ base64, the segmentData Map ↔ an object ----
 
+function estimateEncodedBytes(value: unknown, limit: number): number {
+  if (value === null || value === undefined) return 4;
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8") + 2;
+  if (Buffer.isBuffer(value)) return Math.ceil((value.byteLength * 4) / 3) + 12;
+  if (value instanceof Map) {
+    let total = 16;
+    for (const [k, v] of value) {
+      total += Buffer.byteLength(String(k), "utf8") + 4 + estimateEncodedBytes(v, limit - total);
+      if (total > limit) return total;
+    }
+    return total;
+  }
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (const item of value) {
+      total += estimateEncodedBytes(item, limit - total) + 1;
+      if (total > limit) return total;
+    }
+    return total;
+  }
+  if (typeof value === "object") {
+    let total = 2;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      total += Buffer.byteLength(k, "utf8") + 4 + estimateEncodedBytes(v, limit - total);
+      if (total > limit) return total;
+    }
+    return total;
+  }
+  return 8;
+}
+
 function encodeValue(value: Record<string, unknown> | null): unknown {
   if (!value || typeof value !== "object") return value;
-  const kind = value.kind;
   const out: Record<string, unknown> = { ...value };
   if (Buffer.isBuffer(value.rscData)) out.rscData = { __b64: value.rscData.toString("base64") };
   if (Buffer.isBuffer(value.body)) out.body = { __b64: value.body.toString("base64") };
@@ -383,7 +426,6 @@ function encodeValue(value: Record<string, unknown> | null): unknown {
     for (const [k, v] of value.segmentData as Map<string, Buffer>) seg[k] = v.toString("base64");
     out.segmentData = { __segmap: seg };
   }
-  void kind;
   return out;
 }
 
@@ -392,7 +434,10 @@ function decodeValue(value: unknown): unknown {
   const v = value as Record<string, unknown>;
   const out: Record<string, unknown> = { ...v };
   const b64 = (x: unknown): Buffer | undefined =>
-    x && typeof x === "object" && "__b64" in (x as object)
+    x &&
+    typeof x === "object" &&
+    !Array.isArray(x) &&
+    typeof (x as { __b64?: unknown }).__b64 === "string"
       ? Buffer.from((x as { __b64: string }).__b64, "base64")
       : undefined;
   const rsc = b64(v.rscData);
@@ -404,12 +449,17 @@ function decodeValue(value: unknown): unknown {
   if (
     v.segmentData &&
     typeof v.segmentData === "object" &&
+    !Array.isArray(v.segmentData) &&
     "__segmap" in (v.segmentData as object)
   ) {
-    const seg = (v.segmentData as { __segmap: Record<string, string> }).__segmap;
-    const map = new Map<string, Buffer>();
-    for (const [k, s] of Object.entries(seg)) map.set(k, Buffer.from(s, "base64"));
-    out.segmentData = map;
+    const seg = (v.segmentData as { __segmap?: unknown }).__segmap;
+    if (seg && typeof seg === "object" && !Array.isArray(seg)) {
+      const map = new Map<string, Buffer>();
+      for (const [k, s] of Object.entries(seg as Record<string, unknown>)) {
+        if (typeof s === "string") map.set(k, Buffer.from(s, "base64"));
+      }
+      out.segmentData = map;
+    }
   }
   return out;
 }
@@ -579,11 +629,23 @@ export class ValkeyIncrementalCacheHandler {
           ? [...capTags(ctx.tags ?? []), ...capTags(ctx.softTags ?? [])]
           : [...seed.tags, ...(ctx.softTags ?? ctx.tags ?? [])];
       const manifest = await this.tagStates(tags);
-      const clock = await sampleValkeyClock(this.client, this.now);
+      // Skip the Valkey TIME round trip when the seed has no tags to evaluate against the
+      // shared manifest — local wall clock suffices for age checks and keeps untagged seeds
+      // working even when Valkey is briefly unreachable.
+      let serverNow: number;
+      let localNow: number;
+      if (tags.length === 0) {
+        localNow = this.now();
+        serverNow = localNow;
+      } else {
+        const clock = await sampleValkeyClock(this.client, this.now);
+        serverNow = clock.serverNow;
+        localNow = clock.localNow;
+      }
       // A build seed necessarily predates every event in this build-namespaced runtime manifest.
       // Its filesystem mtime belongs to the build host's clock, so compare runtime events against
       // zero instead of mixing that third clock domain with Valkey's timestamps.
-      if (areTagsExpired(tags, 0, manifest, clock.serverNow)) return null;
+      if (areTagsExpired(tags, 0, manifest, serverNow)) return null;
       const staleByTag = areTagsStale(tags, 0, manifest);
       const seedRevalidate =
         ctx.kind === "FETCH" && typeof seed.value.revalidate === "number"
@@ -595,7 +657,7 @@ export class ValkeyIncrementalCacheHandler {
           : seedRevalidate;
       const staleByAge =
         effectiveFetchRevalidate !== undefined &&
-        clock.localNow >= seed.lastModified + effectiveFetchRevalidate * 1000;
+        localNow >= seed.lastModified + effectiveFetchRevalidate * 1000;
       // Dispatch reads report staleness separately because no Next incremental-cache layer sits
       // above them to interpret an adjusted lastModified timestamp.
       if (peek) {
@@ -613,7 +675,7 @@ export class ValkeyIncrementalCacheHandler {
                 lastModified: seed.lastModified,
                 ...(seedRevalidate !== undefined ? { revalidateSeconds: seedRevalidate } : {}),
               } as StoredEntry,
-              clock.localNow,
+              localNow,
               ctx.revalidate,
               ctx.kind === "FETCH",
             )
@@ -762,21 +824,36 @@ export class ValkeyIncrementalCacheHandler {
             : typeof ctx.cacheControl?.revalidate === "number"
               ? ctx.cacheControl.revalidate
               : undefined;
-      // A numeric revalidate or expire gives a time-based TTL; their ABSENCE (e.g. `revalidate:false`
-      // → undefined here) means "never time-revalidate" → durable retention, not the 1s+margin floor.
-      const hasNumericLifetime =
-        typeof revalidate === "number" || typeof ctx.cacheControl?.expire === "number";
-      const ttlSeconds = hasNumericLifetime
-        ? Math.max(revalidate ?? 0, ctx.cacheControl?.expire ?? 0, 1) + RETENTION_MARGIN_SECONDS
-        : DURABLE_TTL_SECONDS;
       // N6: a non-finite numeric lifetime (`revalidate: Infinity` / NaN — `typeof` says
-      // "number" for both) would produce a non-finite SET EX argument, which Valkey rejects —
-      // the write fails and the entry is silently never cached. Refuse to cache it instead,
-      // mirroring the V2 handler's H4 guard.
-      if (!Number.isFinite(ttlSeconds)) {
+      // "number" for both) must be rejected BEFORE capping with DURABLE_TTL_SECONDS, otherwise
+      // `Math.min(Infinity, DURABLE_TTL_SECONDS)` would mask an invalid non-finite lifetime.
+      if (
+        (typeof revalidate === "number" && !Number.isFinite(revalidate)) ||
+        (typeof ctx.cacheControl?.expire === "number" && !Number.isFinite(ctx.cacheControl.expire))
+      ) {
         warnOnce(
           "nonfinite-lifetime",
           "[valkey-cache] refusing to cache an incremental entry with a non-finite revalidate/expire; treating it as uncacheable",
+        );
+        return;
+      }
+      // A numeric revalidate or expire gives a time-based TTL; their ABSENCE (e.g. `revalidate:false`
+      // → undefined here) means "never time-revalidate" → durable retention, not the 1s+margin floor.
+      // Cap numeric lifetimes at DURABLE_TTL_SECONDS (matching V2 M7) so Next's INFINITE_CACHE
+      // (~136 years) never leaves orphaned build-namespaced keys alive past 30 days.
+      const hasNumericLifetime =
+        typeof revalidate === "number" || typeof ctx.cacheControl?.expire === "number";
+      const ttlSeconds = hasNumericLifetime
+        ? Math.min(
+            Math.max(revalidate ?? 0, ctx.cacheControl?.expire ?? 0, 1) + RETENTION_MARGIN_SECONDS,
+            DURABLE_TTL_SECONDS,
+          )
+        : DURABLE_TTL_SECONDS;
+      const limit = maxCacheEntryBytes();
+      if (estimateEncodedBytes(data, limit) > limit) {
+        warnOnce(
+          "oversize-entry",
+          `[valkey-cache] an incremental cache entry exceeded ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES; it was not cached (further occurrences logged once per process)`,
         );
         return;
       }
@@ -798,7 +875,7 @@ export class ValkeyIncrementalCacheHandler {
       const serialized = JSON.stringify(entry);
       // M6: skip (and log once) when the serialized entry exceeds the configured cap — an
       // oversized page/shell must not be pushed through the socket into Valkey unboundedly.
-      if (Buffer.byteLength(serialized, "utf8") > maxCacheEntryBytes()) {
+      if (Buffer.byteLength(serialized, "utf8") > limit) {
         warnOnce(
           "oversize-entry",
           `[valkey-cache] an incremental cache entry exceeded ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES; it was not cached (further occurrences logged once per process)`,

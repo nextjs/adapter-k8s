@@ -4,6 +4,8 @@ import type {
   ValkeyMulti,
 } from "../../../src/pool-server/valkey-cache/resp-client.js";
 import {
+  capTags,
+  DURABLE_TTL_SECONDS,
   STORE_INCREMENTAL_ENTRY_SCRIPT,
   ValkeyIncrementalCacheHandler,
 } from "../../../src/pool-server/valkey-cache/incremental-cache-handler.js";
@@ -1198,4 +1200,86 @@ describe("dispatch cache keys", () => {
       expect((await h.getSeed(manifestKey))?.value).toEqual(value);
     },
   );
+});
+
+describe("Wave 3 incremental-cache hardening", () => {
+  it("caps INFINITE_CACHE numeric TTL at DURABLE_TTL_SECONDS while still rejecting Infinity", async () => {
+    const client = new FakeValkeyClient();
+    const evalSpy = vi.spyOn(client, "eval");
+    const h = new ValkeyIncrementalCacheHandler({ client, buildId: "ttl-cap", now: () => 1000 });
+    await h.set("huge", appPageEntry("ok"), { revalidate: 3_153_600_000 });
+    expect(evalSpy).toHaveBeenCalledTimes(1);
+    const storedTtl = Number(evalSpy.mock.calls[0]![4]);
+    expect(storedTtl).toBe(DURABLE_TTL_SECONDS);
+
+    evalSpy.mockClear();
+    await h.set("inf", appPageEntry("bad"), { revalidate: Number.POSITIVE_INFINITY });
+    expect(evalSpy).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates tags in capTags", () => {
+    expect(capTags(["a", "b", "a", "_N_RP_x", "_N_RP_x", "b"])).toEqual(["a", "b", "_N_RP_x"]);
+  });
+
+  it("ignores non-string __b64 and malformed __segmap without throwing", async () => {
+    const client = new FakeValkeyClient();
+    client.strings.set(
+      "k8s:malformed:inc:/bad",
+      JSON.stringify({
+        lastModified: 1000,
+        ttlSeconds: 60,
+        tags: [],
+        value: {
+          kind: "APP_PAGE",
+          html: "ok",
+          rscData: { __b64: 12345 },
+          segmentData: { __segmap: { ok: Buffer.from("hi").toString("base64"), bad: 42 } },
+        },
+      }),
+    );
+    const h = new ValkeyIncrementalCacheHandler({ client, buildId: "malformed", now: () => 2000 });
+    const entry = await h.get("/bad");
+    expect(entry).not.toBeNull();
+    const val = entry!.value as { rscData: unknown; segmentData: Map<string, Buffer> };
+    expect(val.rscData).toEqual({ __b64: 12345 });
+    expect(val.segmentData).toBeInstanceOf(Map);
+    expect(val.segmentData.get("ok")?.toString("utf8")).toBe("hi");
+    expect(val.segmentData.has("bad")).toBe(false);
+  });
+
+  it("skips sampleValkeyClock in seedFallback when there are no tags", async () => {
+    const client = new FakeValkeyClient();
+    const evalSpy = vi.spyOn(client, "eval");
+    const seed = { lastModified: 500, tags: [], value: appPageEntry("seed") };
+    const h = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "seed-notags",
+      now: () => 1000,
+      seedLookup: vi.fn(async () => seed),
+    });
+    const res = await h.get("/static");
+    expect(res?.value).toEqual(seed.value);
+    expect(evalSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized raw Buffers before JSON.stringify", async () => {
+    const prev = process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES;
+    process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES = "1024";
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      const client = new FakeValkeyClient();
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "pre-size",
+        now: () => 1000,
+      });
+      await h.set("big", { kind: "IMAGE", buffer: Buffer.alloc(4096, 1) }, {});
+      expect(client.strings.size).toBe(0);
+      expect(stringifySpy).not.toHaveBeenCalled();
+    } finally {
+      stringifySpy.mockRestore();
+      if (prev === undefined) delete process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES;
+      else process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES = prev;
+    }
+  });
 });
