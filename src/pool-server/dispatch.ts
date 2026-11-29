@@ -1,5 +1,13 @@
 // src/pool-server/dispatch.ts
 import { handOffStaticAsset } from "./middle-cache.js";
+import {
+  deleteHeaderCaseInsensitive,
+  parseConnectionNominatedHeaders,
+  recordWriteHeadHeaders,
+  stripHopByHopHeaders,
+  stripRequestHopByHopHeaders,
+  writeHeadHeadersToPairs,
+} from "./http-headers.js";
 import { Agent, createServer, request as httpRequest } from "node:http";
 import { AsyncResource } from "node:async_hooks";
 import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
@@ -524,68 +532,7 @@ export const REQUEST_HEAD_TIMEOUT_MS = Math.max(
 const PROXY_TIMEOUT_MS = REQUEST_HEAD_TIMEOUT_MS;
 const HANDLER_TIMEOUT_MS = REQUEST_HEAD_TIMEOUT_MS;
 
-// RFC 9110 §7.6.1 hop-by-hop headers describe a single transport-level connection.
-// Forwarding an upstream's `connection`/`transfer-encoding`/etc. to our client
-// mis-describes framing WE own (and a `connection: close` from the target would
-// wrongly tear down our client keep-alive). Strip them at both proxy boundaries.
-const HOP_BY_HOP_HEADERS = new Set([
-  "connection",
-  "transfer-encoding",
-  "keep-alive",
-  "te",
-  "trailer",
-  "upgrade",
-]);
-
-function stripHopByHopHeaders(
-  headers: IncomingMessage["headers"],
-): Record<string, string | string[]> {
-  const out: Record<string, string | string[]> = {};
-  for (const [name, value] of Object.entries(headers)) {
-    if (value === undefined || HOP_BY_HOP_HEADERS.has(name.toLowerCase())) continue;
-    out[name] = value;
-  }
-  return out;
-}
-
-// Same principle on the REQUEST side: the client's hop-by-hop headers describe the
-// client↔pool connection, not the new pool↔upstream connection we are about to open.
-// RFC 9110 §7.6.1 additionally lets the incoming Connection header NOMINATE arbitrary
-// headers as connection-scoped — those must be dropped too, or a client can tunnel a
-// header past the boundary (`connection: x-anything` + `x-anything: …`). Node sets its
-// own connection semantics (keep-alive/close, framing) on the outbound request.
-function stripRequestHopByHopHeaders(
-  headers: IncomingMessage["headers"],
-): Record<string, string | string[] | undefined> {
-  const nominated = new Set<string>();
-  const connection = headers["connection"];
-  for (const value of Array.isArray(connection) ? connection : connection ? [connection] : []) {
-    for (const token of value.split(",")) {
-      const name = token.trim().toLowerCase();
-      if (name) nominated.add(name);
-    }
-  }
-  const out: Record<string, string | string[] | undefined> = {};
-  for (const [name, value] of Object.entries(headers)) {
-    if (value === undefined) continue;
-    const lower = name.toLowerCase();
-    if (HOP_BY_HOP_HEADERS.has(lower) || nominated.has(lower)) continue;
-    out[name] = value;
-  }
-  return out;
-}
-
-// Delete a header from a plain headers object regardless of the casing it was written
-// with (build-time manifest headers keep their original casing; Node lowercases live ones).
-function deleteHeaderCaseInsensitive(
-  headers: Record<string, string | string[] | undefined>,
-  name: string,
-): void {
-  const lower = name.toLowerCase();
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === lower) delete headers[key];
-  }
-}
+// Hop-by-hop header strippers and deleteHeaderCaseInsensitive live in ./http-headers.js.
 
 /**
  * Headers persisted on a platform-cache entry include Next's internal cache-transport
@@ -831,32 +778,9 @@ const WEBSOCKET_FALLBACK_REPLACED_HEADERS = new Set([
   "x-sendfile",
 ]);
 
-function headersArgPairs(headersArg: unknown): Array<[string, string]> {
-  const pairs: Array<[string, string]> = [];
-  const append = (name: unknown, value: unknown) => {
-    if (Array.isArray(value)) {
-      for (const item of value) pairs.push([String(name), String(item)]);
-    } else if (value !== undefined) {
-      pairs.push([String(name), String(value)]);
-    }
-  };
-  if (Array.isArray(headersArg)) {
-    if (headersArg.length > 0 && !Array.isArray(headersArg[0])) {
-      for (let index = 0; index + 1 < headersArg.length; index += 2) {
-        append(headersArg[index], headersArg[index + 1]);
-      }
-    } else {
-      for (const entry of headersArg as Array<[unknown, unknown]>) append(entry[0], entry[1]);
-    }
-  } else if (headersArg && typeof headersArg === "object") {
-    for (const [name, value] of Object.entries(headersArg)) append(name, value);
-  }
-  return pairs;
-}
-
 function isGeneratedWebSocketFallback(status: number, headersArg: unknown): boolean {
   if (status !== 426) return false;
-  const headers = new Headers(headersArgPairs(headersArg));
+  const headers = new Headers(writeHeadHeadersToPairs(headersArg));
   return (
     headers.get("connection")?.toLowerCase() === "close" &&
     headers.get("upgrade")?.toLowerCase() === "websocket" &&
@@ -875,14 +799,9 @@ function mergeResolvedHeadersIntoWebSocketFallback(
   resolvedHeaders: Headers,
   headersArg: unknown,
 ): unknown {
-  const handlerPairs = headersArgPairs(headersArg);
+  const handlerPairs = writeHeadHeadersToPairs(headersArg);
   const handlerNames = new Set(handlerPairs.map(([name]) => name.toLowerCase()));
-  const nominated = new Set(
-    (resolvedHeaders.get("connection") ?? "")
-      .split(",")
-      .map((name) => name.trim().toLowerCase())
-      .filter(Boolean),
-  );
+  const nominated = parseConnectionNominatedHeaders(resolvedHeaders.get("connection"));
   const isForbidden = (name: string) => {
     const lower = name.toLowerCase();
     return (
@@ -1001,27 +920,7 @@ function captureResponseForStore(res: ServerResponse, maxBytes: number) {
   (res as any).writeHead = function (s: number, ...args: unknown[]) {
     status = s;
     const headersArg = typeof args[0] === "string" ? args[1] : args[0];
-    if (Array.isArray(headersArg)) {
-      const appendHead = (rawName: unknown, rawVal: unknown) => {
-        const name = String(rawName).toLowerCase();
-        const val = String(rawVal);
-        const existing = headHeaders[name];
-        if (existing === undefined) headHeaders[name] = val;
-        else if (Array.isArray(existing)) existing.push(val);
-        else headHeaders[name] = [existing, val];
-      };
-      if (headersArg.length > 0 && !Array.isArray(headersArg[0])) {
-        for (let i = 0; i + 1 < headersArg.length; i += 2) {
-          appendHead(headersArg[i], headersArg[i + 1]);
-        }
-      } else {
-        for (const entry of headersArg) {
-          if (Array.isArray(entry) && entry.length >= 2) appendHead(entry[0], entry[1]);
-        }
-      }
-    } else if (headersArg && typeof headersArg === "object") {
-      Object.assign(headHeaders, headersArg as Record<string, string | string[]>);
-    }
+    recordWriteHeadHeaders(headHeaders, headersArg);
     return origWriteHead(s, ...(args as [never]));
   };
   const origWrite = res.write.bind(res);

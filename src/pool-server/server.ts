@@ -13,6 +13,8 @@ import {
   type DispatchProofRejectionReason,
 } from "../routing-common.js";
 import { guardStreamErrors } from "./dispatch.js";
+import { filterWriteHeadHeadersArg, writeHeadHeaderValue } from "./http-headers.js";
+export { filterWriteHeadHeadersArg };
 import {
   MIDDLE_CACHE_ASSET_HEADER,
   MIDDLE_CACHE_REQUEST_HEADER,
@@ -362,35 +364,7 @@ function isInternalResponseHeader(name: string): boolean {
 
 // Filter banned names out of the headers argument passed to writeHead. Node accepts
 // THREE shapes there: an object map, an array of [name, value] tuples, AND a flat
-// array [name1, value1, name2, value2] (the request.rawHeaders layout). A tuple-only
-// filter silently fails on the flat form — `String(entry[0])` is the first CHARACTER
-// of the header name, so nothing matches and banned headers sail through to the
-// client (verified leak: writeHead(200, ["x-middleware-rewrite", …])). Shared by the
-// internal-header strip below and index.ts's forced cache-policy wrapper.
-export function filterWriteHeadHeadersArg(
-  headersArg: unknown,
-  isBanned: (name: string) => boolean,
-): unknown {
-  if (Array.isArray(headersArg)) {
-    if (headersArg.length > 0 && !Array.isArray(headersArg[0])) {
-      // Flat form: even offsets are names, odd offsets are values — filter pairwise.
-      const filtered: unknown[] = [];
-      for (let i = 0; i + 1 < headersArg.length; i += 2) {
-        if (!isBanned(String(headersArg[i]))) filtered.push(headersArg[i], headersArg[i + 1]);
-      }
-      return filtered;
-    }
-    return headersArg.filter((entry) => !isBanned(String((entry as [unknown])[0])));
-  }
-  if (headersArg && typeof headersArg === "object") {
-    for (const key of Object.keys(headersArg)) {
-      if (isBanned(key)) {
-        delete (headersArg as Record<string, unknown>)[key];
-      }
-    }
-  }
-  return headersArg;
-}
+// filterWriteHeadHeadersArg is imported from ./http-headers.js and re-exported above.
 
 export interface PoolServerOptions {
   onRequest: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
@@ -502,28 +476,6 @@ interface DrainMetrics {
 function isEventStreamContentType(value: unknown): boolean {
   const contentType = Array.isArray(value) ? value.join(",") : String(value ?? "");
   return /^\s*text\/event-stream(?:\s*;|\s*$)/i.test(contentType);
-}
-
-/** Read one header from any of Node's writeHead header argument shapes. */
-function writeHeadHeaderValue(args: unknown[], wantedName: string): unknown {
-  const headers = args[typeof args[0] === "string" ? 1 : 0];
-  if (Array.isArray(headers)) {
-    if (headers.length > 0 && Array.isArray(headers[0])) {
-      const tuple = (headers as Array<[unknown, unknown]>).find(
-        ([name]) => String(name).toLowerCase() === wantedName,
-      );
-      return tuple?.[1];
-    }
-    for (let index = 0; index + 1 < headers.length; index += 2) {
-      if (String(headers[index]).toLowerCase() === wantedName) return headers[index + 1];
-    }
-    return undefined;
-  }
-  if (headers && typeof headers === "object") {
-    const key = Object.keys(headers).find((name) => name.toLowerCase() === wantedName);
-    return key === undefined ? undefined : (headers as Record<string, unknown>)[key];
-  }
-  return undefined;
 }
 
 function delay(ms: number): Promise<void> {

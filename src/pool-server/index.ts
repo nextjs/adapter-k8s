@@ -1,5 +1,6 @@
 // src/pool-server/index.ts
 import { handOffStaticAsset } from "./middle-cache.js";
+import { collectWriteHeadHeaderValues } from "./http-headers.js";
 import { createRetentionReader } from "../retention.js";
 import { proxyRetainedBuild } from "./retention.js";
 import { createReadStream, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
@@ -319,24 +320,7 @@ function observedCacheControls(args: unknown[], res: ServerResponse): string[] {
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
     if (!arg || typeof arg !== "object") continue;
-    if (Array.isArray(arg)) {
-      if (arg.length > 0 && !Array.isArray(arg[0])) {
-        // Flat form: even offsets are names, odd offsets are values.
-        for (let j = 0; j + 1 < arg.length; j += 2) {
-          if (String(arg[j]).toLowerCase() === "cache-control") found.push(String(arg[j + 1]));
-        }
-      } else {
-        for (const entry of arg as [unknown, unknown][]) {
-          if (String(entry[0]).toLowerCase() === "cache-control") found.push(String(entry[1]));
-        }
-      }
-    } else {
-      for (const [key, value] of Object.entries(arg as Record<string, unknown>)) {
-        if (key.toLowerCase() === "cache-control") {
-          found.push(Array.isArray(value) ? value.join(", ") : String(value));
-        }
-      }
-    }
+    found.push(...collectWriteHeadHeaderValues(arg, "cache-control"));
   }
   const fromMap = res.getHeader("cache-control");
   if (fromMap !== undefined) {

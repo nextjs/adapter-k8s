@@ -26,6 +26,10 @@ import {
 } from "../routing-common.js";
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import {
+  HOP_BY_HOP_PROXY_HEADERS as HOP_BY_HOP_REQUEST_HEADERS,
+  HOP_BY_HOP_UPGRADE_RESPONSE_HEADERS as HOP_BY_HOP_RESPONSE_HEADERS,
+} from "./http-headers.js";
+import {
   applyMiddlewareRequestHeaders,
   extractRouteParams,
   validatedForwardedProtocol,
@@ -119,31 +123,6 @@ class HandshakeDeadlineError extends Error {
     this.name = "HandshakeDeadlineError";
   }
 }
-
-const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
-  "connection",
-  "content-length",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-]);
-
-const HOP_BY_HOP_REQUEST_HEADERS = new Set([
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "proxy-connection",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-]);
 
 function isPrivateResponseHeader(name: string): boolean {
   const lower = name.toLowerCase();
