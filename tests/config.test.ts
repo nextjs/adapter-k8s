@@ -686,4 +686,34 @@ describe("networkPolicy CIDR config surface", () => {
       ).toThrow(/reserved/i);
     }
   });
+
+  it("validates externalRewrites SSRF policy config", () => {
+    const base = {
+      pools: { ssr: { routes: ["appPages"] } },
+      provider: {
+        gke: {
+          gateway: {
+            type: "gateway-api",
+            className: "gke",
+            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
+          },
+        },
+      },
+    };
+    expect(() =>
+      validateConfig({ ...base, externalRewrites: { blockPrivateAddresses: true } }),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig({ ...base, externalRewrites: { allowLoopback: true } }),
+    ).not.toThrow();
+    expect(() => validateConfig({ ...base, externalRewrites: "invalid" })).toThrow(
+      /externalRewrites must be an object/,
+    );
+    expect(() =>
+      validateConfig({ ...base, externalRewrites: { blockPrivateAddresses: "yes" } }),
+    ).toThrow(/externalRewrites\.blockPrivateAddresses must be a boolean/);
+    expect(() => validateConfig({ ...base, externalRewrites: { allowLoopback: 1 } })).toThrow(
+      /externalRewrites\.allowLoopback must be a boolean/,
+    );
+  });
 });

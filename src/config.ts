@@ -235,6 +235,29 @@ export function validateConfig(input: unknown, releaseName?: string): void {
       assertSafeCidrList(config.networkPolicy.nodeCidrs, "networkPolicy.nodeCidrs");
     }
   }
+  if (config.externalRewrites !== undefined) {
+    if (
+      typeof config.externalRewrites !== "object" ||
+      config.externalRewrites === null ||
+      Array.isArray(config.externalRewrites)
+    ) {
+      throw new Error(
+        "externalRewrites must be an object with optional boolean blockPrivateAddresses/allowLoopback fields",
+      );
+    }
+    if (
+      config.externalRewrites.blockPrivateAddresses !== undefined &&
+      typeof config.externalRewrites.blockPrivateAddresses !== "boolean"
+    ) {
+      throw new Error("externalRewrites.blockPrivateAddresses must be a boolean");
+    }
+    if (
+      config.externalRewrites.allowLoopback !== undefined &&
+      typeof config.externalRewrites.allowLoopback !== "boolean"
+    ) {
+      throw new Error("externalRewrites.allowLoopback must be a boolean");
+    }
+  }
   if (!config.pools) {
     throw new Error("pools is required in adapter config");
   }

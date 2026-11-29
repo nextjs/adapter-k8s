@@ -6,10 +6,10 @@ import { createReadStream, readFileSync, existsSync, realpathSync, statSync } fr
 import { pipeline } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { isIP } from "node:net";
-import dns from "node:dns/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { hostResolvesToPublicOnly, isPrivateAddress, pinnedPublicLookup } from "./ssrf.js";
+export { isPrivateAddress };
 import type { PoolManifest, RoutingManifest, StaticAssetEntry } from "../types.js";
 import {
   assertSupportedNextVersion,
@@ -783,189 +783,6 @@ function resolveWithinRoot(root: string, relPath: string): string | null {
   return resolved;
 }
 
-function isPrivateIPv4(ip: string): boolean {
-  const parts = ip.split(".").map((p) => parseInt(p, 10));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const a = parts[0] ?? 0;
-  const b = parts[1] ?? 0;
-  const c = parts[2] ?? 0;
-  const d = parts[3] ?? 0;
-
-  // SECURITY: this is a GLOBAL-address allow policy, despite the historical function name.
-  // Keep it aligned with the IANA IPv4 Special-Purpose Address Registry (checked 2026-07-30),
-  // not just the familiar RFC1918 ranges. The image fetcher uses this one predicate for URL
-  // literals, DNS preflight, redirect hops and the socket-pinned lookup; an omission therefore
-  // becomes an SSRF route in all four places. More-specific globally reachable assignments
-  // inside 192.0.0.0/24 are the only exceptions to that parent block.
-  if (a === 0) return true; // 0.0.0.0/8 "this host"
-  if (a === 10) return true; // 10/8 private
-  if (a === 127) return true; // loopback
-  if (a === 169 && b === 254) return true; // link-local incl. 169.254.169.254 metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
-  if (a === 192 && b === 0 && c === 0) {
-    if (d === 9 || d === 10) return false; // PCP/TURN anycast: globally reachable
-    return true; // IETF protocol assignments, otherwise non-global
-  }
-  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
-  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay anycast
-  if (a === 192 && b === 168) return true; // 192.168/16
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18/15
-  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
-  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-/**
- * S23 (SECURITY). Classify an IPv6 address by PARSING it, not by matching prefixes.
- *
- * The previous version tested string prefixes and recognized an IPv4-mapped address only in
- * its DOTTED form (`^::ffff:(\d+\.\d+\.\d+\.\d+)$`). Three gaps followed:
- *  - the WHATWG URL parser NORMALIZES `[::ffff:169.254.169.254]` to the HEX form
- *    `::ffff:a9fe:a9fe`, so that branch was dead on anything that came through a URL;
- *  - `fe80` matched by prefix missed the rest of `fe80::/10` (`fe90::1` read as public);
- *  - IPv4-compatible (`::a.b.c.d`) and NAT64 (`64:ff9b::/96`) were unclassified — the latter
- *    is the one that actually routes on a cluster with DNS64/NAT64, no bracket-stripping
- *    needed.
- *
- * Not exploitable as it stood — IPv6 literals die earlier because `URL.hostname` keeps the
- * brackets and `dns.lookup("[…]")` fails, and glibc renders IPv4-mapped DNS answers dotted,
- * which the old regex did catch. Both of those are accidents of layers this function does not
- * control (Node's own `urlToHttpOptions` strips exactly those brackets), which is precisely
- * why the predicate should not depend on them.
- */
-function parseIPv6(ip: string): number[] | null {
-  let addr = ip.toLowerCase();
-  const zone = addr.indexOf("%");
-  if (zone !== -1) addr = addr.slice(0, zone);
-  // A trailing dotted quad (`::ffff:1.2.3.4`, `::1.2.3.4`) contributes the low 32 bits.
-  let tail: number[] = [];
-  const dotted = addr.match(/:((?:\d{1,3}\.){3}\d{1,3})$/);
-  if (dotted?.[1]) {
-    const octets = dotted[1].split(".").map((o) => Number(o));
-    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
-    tail = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
-    addr = addr.slice(0, addr.length - dotted[1].length) + "0:0";
-  }
-  const halves = addr.split("::");
-  if (halves.length > 2) return null;
-  const toGroups = (part: string): number[] | null => {
-    if (part === "") return [];
-    const out: number[] = [];
-    for (const g of part.split(":")) {
-      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-      out.push(parseInt(g, 16));
-    }
-    return out;
-  };
-  const head = toGroups(halves[0] ?? "");
-  const rest = halves.length === 2 ? toGroups(halves[1] ?? "") : null;
-  if (!head || (halves.length === 2 && !rest)) return null;
-  let groups: number[];
-  if (halves.length === 2) {
-    const fill = 8 - head.length - rest!.length;
-    if (fill < 0) return null;
-    groups = [...head, ...Array.from({ length: fill }, () => 0), ...rest!];
-  } else {
-    groups = head;
-  }
-  if (groups.length !== 8) return null;
-  if (tail.length === 2) {
-    groups[6] = tail[0]!;
-    groups[7] = tail[1]!;
-  }
-  return groups;
-}
-
-function isPrivateIPv6(ip: string): boolean {
-  const g = parseIPv6(ip);
-  if (!g) return true; // unparseable → unsafe
-  const isZero = (upto: number): boolean => g.slice(0, upto).every((x) => x === 0);
-  // Loopback ::1 and unspecified ::
-  if (isZero(7) && (g[7] === 1 || g[7] === 0)) return true;
-  // IPv4-mapped ::ffff:a.b.c.d — in EITHER spelling, since both parse to the same groups.
-  if (isZero(5) && g[5] === 0xffff) {
-    return isPrivateIPv4(ipv4FromGroups(g));
-  }
-  // IPv4-compatible ::a.b.c.d (deprecated, but classify rather than guess).
-  if (isZero(6) && (g[6] !== 0 || g[7] !== 0)) {
-    return isPrivateIPv4(ipv4FromGroups(g));
-  }
-  // NAT64 well-known prefix 64:ff9b::/96 — routes to the embedded IPv4 wherever a NAT64
-  // gateway exists, which includes IPv6-only GKE clusters using DNS64.
-  if (g[0] === 0x0064 && g[1] === 0xff9b && isZeroRange(g, 2, 6)) {
-    return isPrivateIPv4(ipv4FromGroups(g));
-  }
-  // The local-use NAT64 prefix is explicitly not globally reachable.
-  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true;
-  // 6to4 2002::/16 embeds an IPv4 address in the next 32 bits.
-  if (g[0] === 0x2002) {
-    return isPrivateIPv4(`${g[1]! >> 8}.${g[1]! & 0xff}.${g[2]! >> 8}.${g[2]! & 0xff}`);
-  }
-
-  // SECURITY: default-deny IPv6 space outside the currently allocated global-unicast 2000::/3
-  // block. This covers unspecified/reserved, discard-only, unique-local, site/link-local and
-  // multicast space without betting the SSRF boundary on a familiar-prefix shortlist.
-  if ((g[0]! & 0xe000) !== 0x2000) return true;
-
-  // IANA's 2001::/23 protocol-assignment parent is non-global unless a more-specific registry
-  // entry says otherwise. Keep those public anycast/protocol exceptions explicit so a new
-  // special-purpose assignment fails closed until this table is reviewed.
-  if (g[0] === 0x2001 && (g[1]! & 0xfe00) === 0) {
-    const exactAnycast =
-      g[1] === 0x0001 &&
-      isZeroRange(g, 2, 7) &&
-      (g[7] === 0x0001 || g[7] === 0x0002 || g[7] === 0x0003);
-    const globallyReachableProtocolAssignment =
-      g[1] === 0x0003 ||
-      (g[1] === 0x0004 && g[2] === 0x0112) ||
-      (g[1]! & 0xfff0) === 0x0020 ||
-      (g[1]! & 0xfff0) === 0x0030;
-    if (!exactAnycast && !globallyReachableProtocolAssignment) return true;
-  }
-
-  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
-  if (g[0] === 0x3fff && (g[1]! & 0xf000) === 0) return true; // documentation 3fff::/20
-  return false;
-}
-
-/**
- * Exported for tests. The historical name is retained to avoid churn, but `true` means
- * non-global/special-purpose, not only RFC1918 private space.
- */
-export function isPrivateAddress(ip: string): boolean {
-  const kind = isIP(ip);
-  if (kind === 4) return isPrivateIPv4(ip);
-  if (kind === 6) return isPrivateIPv6(ip);
-  return true; // unparseable → treat as unsafe
-}
-
-function ipv4FromGroups(g: number[]): string {
-  return `${g[6]! >> 8}.${g[6]! & 0xff}.${g[7]! >> 8}.${g[7]! & 0xff}`;
-}
-
-function isZeroRange(g: number[], from: number, to: number): boolean {
-  for (let i = from; i < to; i++) if (g[i] !== 0) return false;
-  return true;
-}
-
-async function hostResolvesToPublicOnly(hostname: string): Promise<boolean> {
-  // S23: `URL.hostname` keeps the brackets on an IPv6 literal, and Node's own
-  // urlToHttpOptions strips them before connecting — so strip them HERE too and classify the
-  // address, rather than relying on `dns.lookup("[…]")` happening to fail.
-  const bare =
-    hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
-  if (isIP(bare)) return !isPrivateAddress(bare);
-  try {
-    const records = await dns.lookup(bare, { all: true });
-    if (records.length === 0) return false;
-    return records.every((r) => !isPrivateAddress(r.address));
-  } catch {
-    return false;
-  }
-}
-
 // `next start` sends NO Content-Type on ANY /_next/image error — next-server answers the
 // validateParams 400 with `res.body(msg).send()` and every ImageError through the same
 // path, so the wire is `400 Bad Request` + `Transfer-Encoding: chunked` + the body and
@@ -1011,41 +828,6 @@ type ImageFetchErrorKind =
   | "fetch-failed"
   | "redirect-without-location";
 
-// A DNS lookup that ONLY yields public addresses. Passed to http(s).request so
-// the address the socket actually connects to is the one we validated — closing
-// the TOCTOU/DNS-rebind window where a separate validation lookup could return
-// a public IP while the connection lookup returns a private/link-local one.
-function pinnedPublicLookup(
-  hostname: string,
-  options: import("node:dns").LookupOptions,
-  callback: (
-    err: NodeJS.ErrnoException | null,
-    address: string | import("node:dns").LookupAddress[],
-    family?: number,
-  ) => void,
-): void {
-  dns
-    .lookup(hostname, { all: true })
-    .then((records) => {
-      const publicRecords = records.filter((r) => !isPrivateAddress(r.address));
-      if (publicRecords.length === 0) {
-        callback(
-          Object.assign(new Error("host resolves to non-public address"), { code: "EAI_FAIL" }),
-          "",
-          undefined,
-        );
-        return;
-      }
-      if (options.all) {
-        callback(null, publicRecords, undefined);
-      } else {
-        const first = publicRecords[0]!;
-        callback(null, first.address, first.family);
-      }
-    })
-    .catch((err) => callback(err as NodeJS.ErrnoException, "", undefined));
-}
-
 // Fetch an allowlisted external image with SSRF protections: allowlist check,
 // public-only pinned DNS, manual redirect re-validation, and a hard byte cap so
 // a hostile origin can't stream an unbounded body into pod memory.
@@ -1074,14 +856,21 @@ async function fetchExternalImageSafely(
     // allowlisted domain with dead nameservers added unbounded latency per hop on top of
     // IMAGE_FETCH_DEADLINE_MS — the one wait in this function the "one absolute deadline for
     // the WHOLE fetch" comment did not actually cover.
-    const dnsVerdict =
-      config.dangerouslyAllowLocalIP ||
-      (await Promise.race([
-        hostResolvesToPublicOnly(target.hostname),
-        new Promise<"deadline">((resolve) =>
-          setTimeout(() => resolve("deadline"), Math.max(0, deadline - Date.now())).unref?.(),
-        ),
-      ]));
+    let dnsTimer: ReturnType<typeof setTimeout> | undefined;
+    let dnsVerdict: boolean | "deadline";
+    try {
+      dnsVerdict =
+        config.dangerouslyAllowLocalIP ||
+        (await Promise.race([
+          hostResolvesToPublicOnly(target.hostname),
+          new Promise<"deadline">((resolve) => {
+            dnsTimer = setTimeout(() => resolve("deadline"), Math.max(0, deadline - Date.now()));
+            dnsTimer.unref?.();
+          }),
+        ]));
+    } finally {
+      if (dnsTimer !== undefined) clearTimeout(dnsTimer);
+    }
     if (dnsVerdict === "deadline") return { error: "timed-out" };
     if (!dnsVerdict) {
       return { error: "not-allowed" };
@@ -1972,6 +1761,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     pprRoutes: routingManifest.pprRoutes,
     pprCapableRoutes: routingManifest.pprCapableRoutes,
     rscConfig: poolRscConfig,
+    externalRewritePolicy: {
+      mode: "external-rewrite",
+      blockPrivateAddresses: routingManifest.externalRewrites?.blockPrivateAddresses === true,
+      allowLoopback:
+        routingManifest.externalRewrites?.allowLoopback === true ||
+        process.env.ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK === "1",
+    },
     outputIds: Object.keys(poolManifest.outputs),
     strictDynamicRoutes,
     runtimeStaticTemplates,

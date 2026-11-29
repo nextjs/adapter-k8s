@@ -25,6 +25,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/e2e-setup-common.sh"
 # unrelated Next.js test process could claim it, even when adapter deploy lanes serialized.
 PORT=0
 export PORT POOL_NAME=default NEXT_BUILD_ID="${BUILD_ID}" CONFIG_DIR="$(pwd)/config" NODE_ENV=production
+# Upstream Next.js e2e fixtures spawn mock external-rewrite servers on 127.0.0.1.
+export ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK=1
 
 echo "[adapter-k8s] Starting on an ephemeral loopback port..." >&2
 echo "[adapter-k8s] Pool server CJS at: ${POOL_SERVER_CJS_LOCAL}" >&2

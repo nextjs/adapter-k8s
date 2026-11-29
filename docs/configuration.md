@@ -209,6 +209,23 @@ networkPolicy: {
 
 Static ranges do not follow node autoscale: give the enclosing subnet range, not per-node addresses, and prefer letting `deploy` discover them when you are not using `emit`.
 
+## External rewrite SSRF policy
+
+When a middleware or `next.config` rewrite proxies to an external `http:`/`https:` URL, the pool server validates both IP literals (before dialing) and DNS-pinned lookup results against an SSRF address policy:
+
+- Cloud metadata (`169.254.0.0/16`, `fe80::/10`, AWS IPv6 IMDS `fd00:ec2::254`), unspecified (`0.0.0.0/8`, `::`), reserved/non-global ranges, and loopback (`127.0.0.0/8`, `::1`) are blocked by default.
+- RFC1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`) private addresses are permitted by default so rewrites to cluster-internal Kubernetes Services continue to work.
+
+To restrict external rewrites to public addresses only (blocking RFC1918/CGNAT/ULA too):
+
+```js
+externalRewrites: {
+  blockPrivateAddresses: true,
+},
+```
+
+For local development or integration testing against loopback mock upstreams, you can explicitly set `externalRewrites: { allowLoopback: true }`. Do not enable `allowLoopback` in production.
+
 ## Config variants
 
 `ADAPTER_K8S_CONFIG=scaleway npx adapter-k8s deploy` selects a complete target: `adapter.config.scaleway.mjs`, `.k8s-adapter/infrastructure.scaleway.json`, its own build output, and its own deploy state. One project can therefore target several clusters without editing files between deploys.

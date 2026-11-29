@@ -1539,6 +1539,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           (nextConfig.experimental as { caseSensitiveRoutes?: boolean } | undefined)
             ?.caseSensitiveRoutes ?? false,
         requestLogging: nextConfig.logging !== false,
+        ...(cfg.externalRewrites ? { externalRewrites: cfg.externalRewrites } : {}),
         nextVersion,
         projectDir,
         distDir,

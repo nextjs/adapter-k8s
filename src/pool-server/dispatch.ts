@@ -43,6 +43,12 @@ import {
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import { decodeNextPathname } from "../next-runtime/pathname.js";
 import { createStaticAssetIndex, type StaticAssetIndex } from "./static-asset-index.js";
+import {
+  createPinnedLookup,
+  DEFAULT_EXTERNAL_REWRITE_POLICY,
+  validateExternalRewriteTarget,
+  type ExternalRewritePolicy,
+} from "./ssrf.js";
 
 const NEXT_REQUEST_META = Symbol.for("NextInternalRequestMeta");
 const PRERENDER_DEPLOY_CACHE_CONTROL = "public, max-age=0, must-revalidate";
@@ -2262,6 +2268,9 @@ export interface DispatcherOptions {
   revalidate?: Revalidate;
   /** Configured public basePath. Output ids and static 404 assets may be basePath-prefixed. */
   basePath?: string;
+  /** SSRF address policy for HTTP `external-rewrite` proxying. Defaults to blocking cloud
+   * metadata, link-local, unspecified, reserved, and loopback while permitting private ranges. */
+  externalRewritePolicy?: ExternalRewritePolicy | undefined;
   /** Absolute validated Next build directory. */
   distDir?: string;
   /** Configured Pages Router locales, used to keep locale protocol prefixes out of route params. */
@@ -3269,6 +3278,19 @@ export function createDispatcher(options: DispatcherOptions) {
           // Proxy the request to the external URL (middleware rewrite / next.config.js rewrite)
           applyMiddlewareRequestHeaders(req, resolution.middlewareRequestHeaders);
           const target = resolution.url;
+          const rewritePolicy = options.externalRewritePolicy ?? DEFAULT_EXTERNAL_REWRITE_POLICY;
+          const validated = validateExternalRewriteTarget(target, rewritePolicy);
+          if (!validated.ok) {
+            console.error(
+              `[pool-server] external rewrite to ${target.origin}${target.pathname} blocked: ${validated.reason}`,
+            );
+            if (!res.headersSent) {
+              res.writeHead(502, { "content-type": "text/plain" });
+              res.end("Bad Gateway");
+            }
+            return;
+          }
+          const pinnedLookup = createPinnedLookup(rewritePolicy);
           const proxyMod =
             target.protocol === "https:" ? await import("node:https") : await import("node:http");
           return new Promise<void>((resolve) => {
@@ -3289,11 +3311,12 @@ export function createDispatcher(options: DispatcherOptions) {
 
             const proxyReq = proxyMod.request(
               {
-                hostname: target.hostname,
+                hostname: validated.hostname,
                 port: target.port || (target.protocol === "https:" ? 443 : 80),
                 path: target.pathname + target.search,
                 method: req.method,
                 headers: forwardHeaders,
+                lookup: pinnedLookup,
               },
               (proxyRes) => {
                 clearTimeout(responseHeadDeadline);

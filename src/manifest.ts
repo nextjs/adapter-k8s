@@ -240,6 +240,7 @@ export function buildRoutingManifest({
   trailingSlash,
   caseSensitive = false,
   requestLogging,
+  externalRewrites,
   nextVersion,
   projectDir,
   distDir,
@@ -253,6 +254,7 @@ export function buildRoutingManifest({
   trailingSlash: boolean;
   caseSensitive?: boolean;
   requestLogging?: boolean;
+  externalRewrites?: RoutingManifest["externalRewrites"];
   nextVersion: string;
   projectDir: string;
   /**
@@ -484,6 +486,7 @@ export function buildRoutingManifest({
     pprCapableRoutes: Object.fromEntries(
       Object.entries(pprCapableRoutes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     ),
+    ...(externalRewrites ? { externalRewrites } : {}),
     nextVersion,
   };
 }
