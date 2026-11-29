@@ -414,6 +414,47 @@ describe("external-rewrite proxy hardening", () => {
     const privRes = await fetch(`http://127.0.0.1:${privateBlockedFront.port}/`);
     expect(privRes.status).toBe(502);
   });
+
+  it("never reuses a pre-warmed http.globalAgent keep-alive socket to bypass SSRF pinning", async () => {
+    let rewriteHits = 0;
+    const upstream = await track(
+      startServer((req, res) => {
+        if (req.url === "/secret") rewriteHits++;
+        res.writeHead(200, { connection: "keep-alive" });
+        res.end("ok");
+      }),
+    );
+
+    const { globalAgent } = await import("node:http");
+    try {
+      // Pre-warm http.globalAgent with an idle keep-alive socket to localhost:<port>.
+      await new Promise<void>((resolve, reject) => {
+        const req = httpRequest(
+          { hostname: "localhost", port: upstream.port, path: "/warm", method: "GET" },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve());
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+      // Default policy blocks loopback — even with a warm globalAgent socket for localhost:<port>,
+      // external-rewrite must dial via createPinnedLookup (agent: false) and return 502.
+      const front = await track(
+        startFront({
+          kind: "external-rewrite",
+          url: new URL(`http://localhost:${upstream.port}/secret`),
+        }),
+      );
+      const res = await fetch(`http://127.0.0.1:${front.port}/secret`);
+      expect(res.status).toBe(502);
+      expect(rewriteHits).toBe(0);
+    } finally {
+      globalAgent.destroy();
+    }
+  });
 });
 
 describe("cross-pool proxy hardening", () => {

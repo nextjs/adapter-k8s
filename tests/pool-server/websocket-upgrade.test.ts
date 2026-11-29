@@ -899,8 +899,10 @@ describe("handleWebSocketUpgrade", () => {
   });
 
   it("answers 504 (not 502) and flushes the response when a cross-pool WS handshake times out", async () => {
+    let siblingSocket: Duplex | undefined;
     const silentSibling = createServer(() => undefined);
-    silentSibling.on("upgrade", () => {
+    silentSibling.on("upgrade", (_req, sock) => {
+      siblingSocket = sock;
       // Hold open until deadline fires.
     });
     await new Promise<void>((resolve) => silentSibling.listen(0, "127.0.0.1", resolve));
@@ -914,8 +916,8 @@ describe("handleWebSocketUpgrade", () => {
         routeMatches: null,
         resolvedHeaders: undefined,
       },
-      resolvePoolEndpoint: () => ({ hostname: "127.0.0.1", port }),
     });
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port });
     const { socket, text } = captureSocket();
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
@@ -926,6 +928,7 @@ describe("handleWebSocketUpgrade", () => {
     } finally {
       errorSpy.mockRestore();
       socket.destroy();
+      siblingSocket?.destroy();
       await new Promise<void>((resolve) => silentSibling.close(() => resolve()));
     }
   });
@@ -948,5 +951,82 @@ describe("handleWebSocketUpgrade", () => {
     expect(raw).toContain("HTTP/1.1 426 Upgrade Required\r\n");
     expect(raw).toContain("upgrade: websocket\r\n");
     expect(raw.match(/^connection:/gim)).toHaveLength(1);
+  });
+
+  it("does not write a second 504 status line if handshake deadline fires mid-rejection body", async () => {
+    let siblingSocket: Duplex | undefined;
+    const slowRejector = createServer();
+    slowRejector.on("upgrade", (_req, sock) => {
+      siblingSocket = sock;
+      sock.write(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial-",
+      );
+      // Stall remaining body bytes past handshakeTimeoutMs without closing.
+    });
+    await new Promise<void>((resolve) => slowRejector.listen(0, "127.0.0.1", resolve));
+    const port = (slowRejector.address() as { port: number }).port;
+    const { deps } = dependencies({
+      handshakeTimeoutMs: 80,
+      resolution: {
+        kind: "route",
+        pool: "other",
+        matchedPathname: "/ws",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      },
+    });
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port });
+    const { socket, text } = captureSocket();
+    try {
+      await expect(handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0))).resolves.toBe(
+        "rejected",
+      );
+      const raw = text();
+      expect(raw).toContain("HTTP/1.1 403 Forbidden");
+      expect(raw).toContain("partial-");
+      expect(raw).not.toContain("HTTP/1.1 504");
+      expect(raw.match(/HTTP\/1\.1 /g)).toHaveLength(1);
+    } finally {
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => slowRejector.close(() => resolve()));
+    }
+  });
+
+  it("settles promptly when the client closes mid-rejection body instead of waiting for deadline", async () => {
+    let siblingSocket: Duplex | undefined;
+    const slowRejector = createServer();
+    slowRejector.on("upgrade", (_req, sock) => {
+      siblingSocket = sock;
+      sock.write(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial-",
+      );
+    });
+    await new Promise<void>((resolve) => slowRejector.listen(0, "127.0.0.1", resolve));
+    const port = (slowRejector.address() as { port: number }).port;
+    const { deps } = dependencies({
+      handshakeTimeoutMs: 5_000,
+      resolution: {
+        kind: "route",
+        pool: "other",
+        matchedPathname: "/ws",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      },
+    });
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port });
+    const { socket, text } = captureSocket();
+    try {
+      const started = Date.now();
+      const promise = handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0));
+      setTimeout(() => socket.destroy(), 40);
+      await expect(promise).resolves.toBe("rejected");
+      expect(text()).toContain("HTTP/1.1 403 Forbidden");
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => slowRejector.close(() => resolve()));
+    }
   });
 });

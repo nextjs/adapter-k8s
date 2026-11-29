@@ -324,6 +324,14 @@ export function renderDeployment({
             - name: ADAPTER_K8S_LISTEN_HOST
               value: "127.0.0.1"`
       : "");
+  const middleCacheKeepAliveEnv =
+    env?.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS !== undefined
+      ? renderUserEnvBlocks(
+          { ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS: env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS },
+          undefined,
+          { hasDeploymentId: Boolean(deploymentId) },
+        ).userEnv
+      : "";
   const middleCacheContainer = middleCache
     ? `        - name: middle-cache
           image: "${imageRef}"
@@ -333,7 +341,7 @@ export function renderDeployment({
             - name: GOMEMLIMIT
               value: "192MiB"
             - name: MIDDLE_CACHE_LISTEN_ADDRESS
-              value: "${compression ? "127.0.0.1:3002" : ":3000"}"
+              value: "${compression ? "127.0.0.1:3002" : ":3000"}"${middleCacheKeepAliveEnv}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

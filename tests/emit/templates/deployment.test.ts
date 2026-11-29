@@ -517,4 +517,28 @@ describe("renderDeployment rollout safety (N63, the other half of the 502/503 fi
     );
     expect(yaml).toContain("minReadySeconds: 30");
   });
+
+  it("forwards ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS to middle-cache when set on pool env", () => {
+    const withKeepAlive = renderDeployment({
+      poolName: "ssr",
+      buildId: "b1",
+      releaseName: "my-app",
+      middleCache: true,
+      env: { ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS: "30000" },
+    });
+    const middleCacheSection = withKeepAlive.slice(
+      withKeepAlive.indexOf("- name: middle-cache"),
+      withKeepAlive.indexOf("securityContext:", withKeepAlive.indexOf("- name: middle-cache")),
+    );
+    expect(middleCacheSection).toContain("name: ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS");
+    expect(middleCacheSection).toContain('value: "30000"');
+
+    const withoutKeepAlive = renderDeployment({
+      poolName: "ssr",
+      buildId: "b1",
+      releaseName: "my-app",
+      middleCache: true,
+    });
+    expect(withoutKeepAlive).not.toContain("ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS");
+  });
 });

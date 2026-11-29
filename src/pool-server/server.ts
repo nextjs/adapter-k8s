@@ -799,9 +799,13 @@ export function createPoolServer(options: PoolServerOptions) {
   // keep its upstream idle timeout STRICTLY below this. headersTimeout must exceed
   // keepAliveTimeout or Node still reaps a kept-alive socket that is merely waiting for the
   // next request line.
-  const keepAliveEnv = Number(process.env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS);
+  // Strict positive decimal integer ms (<= 24h) so Node and Go middle-cache parse identically.
+  const keepAliveRaw = process.env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS?.trim() ?? "";
+  const keepAliveEnv = /^[1-9]\d*$/.test(keepAliveRaw) ? Number(keepAliveRaw) : NaN;
   const keepAliveTimeout =
-    Number.isFinite(keepAliveEnv) && keepAliveEnv > 0 ? keepAliveEnv : 75_000;
+    Number.isSafeInteger(keepAliveEnv) && keepAliveEnv > 0 && keepAliveEnv <= 86_400_000
+      ? keepAliveEnv
+      : 75_000;
   server.keepAliveTimeout = keepAliveTimeout;
   server.headersTimeout = keepAliveTimeout + 1_000;
 

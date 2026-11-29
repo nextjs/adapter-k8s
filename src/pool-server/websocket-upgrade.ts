@@ -771,6 +771,7 @@ async function proxyUpgradeToPool(
       port: 3000,
     };
     let settled = false;
+    let responded = false;
     let timedOut = false;
     const finish = (result: UpgradeDisposition) => {
       if (settled) return;
@@ -834,9 +835,12 @@ async function proxyUpgradeToPool(
     });
 
     proxyReq.once("response", (proxyRes) => {
+      responded = true;
       socket.off("close", abortProxy);
       const abortRejectionBody = () => {
+        cleanupRejection();
         proxyRes.destroy();
+        finish("rejected");
       };
       socket.once("close", abortRejectionBody);
       const cleanupRejection = () => {
@@ -880,6 +884,13 @@ async function proxyUpgradeToPool(
     proxyReq.once("error", (error) => {
       socket.off("close", abortProxy);
       if (!settled) {
+        if (responded) {
+          // A rejection status line was already written to `socket`; destroying avoids
+          // appending a second HTTP/1.1 504/502 head mid-body if the deadline fired late.
+          if (!socket.destroyed) socket.destroy();
+          finish("rejected");
+          return;
+        }
         console.error(
           `[pool-server] cross-pool WebSocket handshake to pool "${resolution.pool}" failed:`,
           error,

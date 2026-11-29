@@ -900,6 +900,9 @@ async function fetchExternalImageSafely(
         // The idle timeout is KEPT as well — it is the cheaper signal for a dead peer — but it
         // is now capped by whatever remains of the absolute deadline, so it can never outlive it.
         {
+          // agent: false ensures every remote image fetch dials fresh through pinnedPublicLookup
+          // rather than reusing a globalAgent keep-alive socket opened by unrelated process code.
+          agent: false,
           lookup: config.dangerouslyAllowLocalIP ? undefined : pinnedPublicLookup,
           timeout: Math.min(15_000, remaining),
         },

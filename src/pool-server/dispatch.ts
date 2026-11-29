@@ -3439,6 +3439,9 @@ export function createDispatcher(options: DispatcherOptions) {
             };
             restateFramingHeaders(forwardHeaders, bufferedBody, req.method, false);
 
+            // agent: false prevents reusing an idle http(s).globalAgent keep-alive socket
+            // opened by unrelated code in this process (Node's Agent.getName() ignores
+            // options.lookup, so pooling would bypass createPinnedLookup on DNS hostnames).
             const proxyReq = proxyMod.request(
               {
                 hostname: validated.hostname,
@@ -3446,6 +3449,7 @@ export function createDispatcher(options: DispatcherOptions) {
                 path: target.pathname + target.search,
                 method: req.method,
                 headers: forwardHeaders,
+                agent: false,
                 lookup: pinnedLookup,
               },
               (proxyRes) => {

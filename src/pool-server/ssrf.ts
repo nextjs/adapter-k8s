@@ -309,7 +309,11 @@ export function createPinnedLookup(policy: SsrfPolicy): PinnedLookupFn {
       return;
     }
     const requestedFamily =
-      options.family === 4 || options.family === 6 ? options.family : undefined;
+      options.family === 4 || options.family === "IPv4"
+        ? 4
+        : options.family === 6 || options.family === "IPv6"
+          ? 6
+          : undefined;
     dns
       .lookup(bare, { all: true })
       .then((records) => {
