@@ -1235,4 +1235,28 @@ describe("Wave 3 RESP2 framing, lifecycle, backpressure, and N74 reply shapes", 
       await server.close();
     }
   });
+
+  it("enforces maxWritableBytes on multi() transactions before sending MULTI", async () => {
+    const server = await startFakeValkey((cmd) => {
+      if (cmd[0] === "QUIT") return [Buffer.from("+OK\r\n")];
+      return [Buffer.from("$2\r\nok\r\n")];
+    });
+    const client = createRespClient({
+      url: server.url,
+      maxWritableBytes: 4096,
+      circuitBreakerMs: 10_000,
+    });
+    try {
+      expect(await client.get("warm")).toBe("ok");
+      const tx = client.multi();
+      for (let i = 0; i < 8; i++) tx.hset("h", `f${i}`, Buffer.alloc(1024, 0x61));
+      await expect(tx.exec()).rejects.toThrow(/backpressure/);
+      // MULTI was never written to the wire and the connection stays healthy.
+      expect(server.commands.some((c) => c[0] === "MULTI")).toBe(false);
+      expect(await client.get("after")).toBe("ok");
+    } finally {
+      await client.quit();
+      await server.close();
+    }
+  });
 });

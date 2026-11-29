@@ -824,7 +824,7 @@ class RespClient implements ValkeyClient {
     return this.connecting;
   }
 
-  private checkBackpressure(additionalCommands = 1): Error | undefined {
+  private checkBackpressure(additionalCommands = 1, additionalBytes = 0): Error | undefined {
     const socket = this.socket;
     if (!socket) return new Error("Valkey not connected");
     if (this.queue.length + additionalCommands > this.maxPendingCommands) {
@@ -832,24 +832,31 @@ class RespClient implements ValkeyClient {
         `Valkey client backpressure: ${this.queue.length} commands already queued (cap ${this.maxPendingCommands})`,
       );
     }
-    if (socket.writableLength >= this.maxWritableBytes) {
+    if (
+      socket.writableLength >= this.maxWritableBytes ||
+      (additionalBytes > 0 && socket.writableLength + additionalBytes > this.maxWritableBytes)
+    ) {
       return new Error(
-        `Valkey client backpressure: ${socket.writableLength} outbound bytes buffered (cap ${this.maxWritableBytes})`,
+        `Valkey client backpressure: ${socket.writableLength + additionalBytes} outbound bytes exceed cap (${this.maxWritableBytes})`,
       );
     }
     return undefined;
   }
 
   // Queue a command and write it now. Requires an established socket (callers await ensureConnected).
-  private write(args: Arg[], options?: { bypassBackpressure?: boolean }): Promise<Reply> {
+  private write(
+    args: Arg[],
+    options?: { bypassBackpressure?: boolean; preencoded?: Buffer },
+  ): Promise<Reply> {
     return new Promise<Reply>((resolve, reject) => {
       const socket = this.socket;
       if (!socket) {
         reject(new Error("Valkey not connected"));
         return;
       }
+      const encoded = options?.preencoded ?? encodeCommand(args);
       if (!options?.bypassBackpressure) {
-        const pressure = this.checkBackpressure(1);
+        const pressure = this.checkBackpressure(1, encoded.byteLength);
         if (pressure) {
           reject(pressure);
           return;
@@ -867,7 +874,7 @@ class RespClient implements ValkeyClient {
         pending.timer.unref?.();
       }
       this.queue.push(pending);
-      socket.write(encodeCommand(args));
+      socket.write(encoded);
     });
   }
 
@@ -987,10 +994,13 @@ class RespClient implements ValkeyClient {
   _ensureConnected(): Promise<void> {
     return this.ensureConnected();
   }
-  _checkBackpressure(additionalCommands: number): Error | undefined {
-    return this.checkBackpressure(additionalCommands);
+  _checkBackpressure(additionalCommands: number, additionalBytes = 0): Error | undefined {
+    return this.checkBackpressure(additionalCommands, additionalBytes);
   }
-  _write(args: Arg[], options?: { bypassBackpressure?: boolean }): Promise<Reply> {
+  _write(
+    args: Arg[],
+    options?: { bypassBackpressure?: boolean; preencoded?: Buffer },
+  ): Promise<Reply> {
     return this.write(args, options);
   }
 }
@@ -1074,17 +1084,23 @@ class RespMulti implements ValkeyMulti {
   }
 
   async exec(): Promise<unknown[]> {
-    // Connect first, then verify the whole transaction fits under backpressure BEFORE
-    // sending MULTI so a rejected mid-transaction write can never leave the connection
-    // stuck in MULTI mode.
+    // Connect first, pre-encode all frames, and verify both command-count AND total encoded
+    // outbound byte size fit under backpressure BEFORE sending MULTI so a large transaction
+    // can neither exceed maxWritableBytes nor leave the connection stuck in MULTI mode.
     await this.client._ensureConnected();
-    const pressure = this.client._checkBackpressure(this.commands.length + 2);
+    const frames: Array<{ args: Arg[]; encoded: Buffer }> = [
+      { args: ["MULTI"], encoded: encodeCommand(["MULTI"]) },
+      ...this.commands.map((args) => ({ args, encoded: encodeCommand(args) })),
+      { args: ["EXEC"], encoded: encodeCommand(["EXEC"]) },
+    ];
+    const totalBytes = frames.reduce((sum, f) => sum + f.encoded.byteLength, 0);
+    const pressure = this.client._checkBackpressure(frames.length, totalBytes);
     if (pressure) throw pressure;
-    const replies = await Promise.all([
-      this.client._write(["MULTI"], { bypassBackpressure: true }),
-      ...this.commands.map((command) => this.client._write(command, { bypassBackpressure: true })),
-      this.client._write(["EXEC"], { bypassBackpressure: true }),
-    ]);
+    const replies = await Promise.all(
+      frames.map((frame) =>
+        this.client._write(frame.args, { bypassBackpressure: true, preencoded: frame.encoded }),
+      ),
+    );
     const exec = replies[replies.length - 1];
     // N75: a NULL EXEC reply (`*-1`) means the transaction was DISCARDED — nothing ran. The old
     // `?? []` turned it into an empty array, which the V2 handler's `results.find(...)` read as

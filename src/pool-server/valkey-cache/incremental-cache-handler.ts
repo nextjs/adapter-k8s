@@ -429,23 +429,22 @@ function encodeValue(value: Record<string, unknown> | null): unknown {
   return out;
 }
 
-function decodeValue(value: unknown): unknown {
-  if (!value || typeof value !== "object") return value;
+function decodeValue(value: unknown): { ok: true; value: unknown } | { ok: false } {
+  if (!value || typeof value !== "object") return { ok: true, value };
   const v = value as Record<string, unknown>;
   const out: Record<string, unknown> = { ...v };
-  const b64 = (x: unknown): Buffer | undefined =>
-    x &&
-    typeof x === "object" &&
-    !Array.isArray(x) &&
-    typeof (x as { __b64?: unknown }).__b64 === "string"
-      ? Buffer.from((x as { __b64: string }).__b64, "base64")
-      : undefined;
-  const rsc = b64(v.rscData);
-  if (rsc) out.rscData = rsc;
-  const body = b64(v.body);
-  if (body) out.body = body;
-  const imgBuf = b64(v.buffer);
-  if (imgBuf) out.buffer = imgBuf;
+  const decodeB64Field = (field: "rscData" | "body" | "buffer"): boolean => {
+    const raw = v[field];
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && "__b64" in (raw as object)) {
+      const encoded = (raw as { __b64?: unknown }).__b64;
+      if (typeof encoded !== "string") return false;
+      out[field] = Buffer.from(encoded, "base64");
+    }
+    return true;
+  };
+  if (!decodeB64Field("rscData") || !decodeB64Field("body") || !decodeB64Field("buffer")) {
+    return { ok: false };
+  }
   if (
     v.segmentData &&
     typeof v.segmentData === "object" &&
@@ -453,15 +452,15 @@ function decodeValue(value: unknown): unknown {
     "__segmap" in (v.segmentData as object)
   ) {
     const seg = (v.segmentData as { __segmap?: unknown }).__segmap;
-    if (seg && typeof seg === "object" && !Array.isArray(seg)) {
-      const map = new Map<string, Buffer>();
-      for (const [k, s] of Object.entries(seg as Record<string, unknown>)) {
-        if (typeof s === "string") map.set(k, Buffer.from(s, "base64"));
-      }
-      out.segmentData = map;
+    if (!seg || typeof seg !== "object" || Array.isArray(seg)) return { ok: false };
+    const map = new Map<string, Buffer>();
+    for (const [k, s] of Object.entries(seg as Record<string, unknown>)) {
+      if (typeof s !== "string") return { ok: false };
+      map.set(k, Buffer.from(s, "base64"));
     }
+    out.segmentData = map;
   }
-  return out;
+  return { ok: true, value: out };
 }
 
 function tagsFromFetchValue(value: unknown): string[] {
@@ -730,7 +729,9 @@ export class ValkeyIncrementalCacheHandler {
       const entry = parseStoredEntry(raw);
       if (!entry) return skipSeed ? null : this.seedFallback(cacheKey, ctx, peek); // corrupt entry → seed, else miss (L5)
 
-      let value = decodeValue(entry.value);
+      const decoded = decodeValue(entry.value);
+      if (!decoded.ok) return skipSeed ? null : this.seedFallback(cacheKey, ctx, peek);
+      let value = decoded.value;
       if (ctx.kind === "FETCH") {
         value = await this.reconcileFetchTags(
           cacheKey,

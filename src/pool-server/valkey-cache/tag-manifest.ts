@@ -303,8 +303,14 @@ export function areTagsExpired(
   now: number,
 ): boolean {
   for (const tag of tags) {
-    const expiredAt = manifest.get(tag)?.expired;
-    if (typeof expiredAt === "number" && expiredAt <= now && expiredAt > entryTimestamp) {
+    const state = manifest.get(tag);
+    const expiredAt = state?.expired;
+    // Use the same monotonic logical clock as UPDATE_TAGS_SCRIPT: if Valkey's wall clock
+    // stepped backward below `state.at`, a hard invalidation anchored at `effNow = max(now, curAt)`
+    // must remain immediately expired rather than being resurrected as serveable stale until
+    // wall time catches up.
+    const effNow = Math.max(now, state?.at ?? 0);
+    if (typeof expiredAt === "number" && expiredAt <= effNow && expiredAt > entryTimestamp) {
       return true;
     }
   }

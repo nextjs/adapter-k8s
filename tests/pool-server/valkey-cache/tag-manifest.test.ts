@@ -165,6 +165,19 @@ describe("UPDATE_TAGS_SCRIPT (M12: per-dimension merge, not whole-field replace)
     // Backward Valkey clock steps advance to effNow rather than dropping the invalidation.
     expect(UPDATE_TAGS_SCRIPT).not.toContain("if now < curAt then");
   });
+
+  it("keeps hard invalidations immediately expired when Valkey wall time steps backward below state.at", () => {
+    const entry = { timestamp: 910_000, revalidate: 3600, expire: 3600, tags: ["t"] };
+    const backwardNow = 940_000;
+    // Hard invalidation anchored at effNow = max(940_000, 1_000_000) = 1_000_000 must stay expired.
+    const hardState = manifest({ t: { stale: 1_000_000, expired: 1_000_000, at: 1_000_000 } });
+    expect(evaluateEntry(entry, hardState, backwardNow)).toEqual({ state: "expired" });
+    // Profiled future expiry anchored at effNow + 300s must stay stale (SWR), not hard-expired.
+    const profiledState = manifest({
+      t: { stale: 1_000_000, expired: 1_300_000, at: 1_000_000 },
+    });
+    expect(evaluateEntry(entry, profiledState, backwardNow)).toEqual({ state: "stale" });
+  });
 });
 
 describe("UPDATE_TAGS_SCRIPT (N78: watermarks are rebased onto the Valkey server clock)", () => {

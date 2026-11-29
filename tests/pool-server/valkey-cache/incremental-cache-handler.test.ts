@@ -1221,10 +1221,22 @@ describe("Wave 3 incremental-cache hardening", () => {
     expect(capTags(["a", "b", "a", "_N_RP_x", "_N_RP_x", "b"])).toEqual(["a", "b", "_N_RP_x"]);
   });
 
-  it("ignores non-string __b64 and malformed __segmap without throwing", async () => {
+  it("rejects entries with non-string __b64 or malformed __segmap as corrupt misses", async () => {
     const client = new FakeValkeyClient();
     client.strings.set(
-      "k8s:malformed:inc:/bad",
+      "k8s:malformed:inc:/bad-b64",
+      JSON.stringify({
+        lastModified: 1000,
+        ttlSeconds: 60,
+        tags: [],
+        value: {
+          kind: "APP_ROUTE",
+          body: { __b64: 12345 },
+        },
+      }),
+    );
+    client.strings.set(
+      "k8s:malformed:inc:/bad-seg",
       JSON.stringify({
         lastModified: 1000,
         ttlSeconds: 60,
@@ -1232,19 +1244,13 @@ describe("Wave 3 incremental-cache hardening", () => {
         value: {
           kind: "APP_PAGE",
           html: "ok",
-          rscData: { __b64: 12345 },
           segmentData: { __segmap: { ok: Buffer.from("hi").toString("base64"), bad: 42 } },
         },
       }),
     );
     const h = new ValkeyIncrementalCacheHandler({ client, buildId: "malformed", now: () => 2000 });
-    const entry = await h.get("/bad");
-    expect(entry).not.toBeNull();
-    const val = entry!.value as { rscData: unknown; segmentData: Map<string, Buffer> };
-    expect(val.rscData).toEqual({ __b64: 12345 });
-    expect(val.segmentData).toBeInstanceOf(Map);
-    expect(val.segmentData.get("ok")?.toString("utf8")).toBe("hi");
-    expect(val.segmentData.has("bad")).toBe(false);
+    expect(await h.get("/bad-b64")).toBeNull();
+    expect(await h.get("/bad-seg")).toBeNull();
   });
 
   it("skips sampleValkeyClock in seedFallback when there are no tags", async () => {
