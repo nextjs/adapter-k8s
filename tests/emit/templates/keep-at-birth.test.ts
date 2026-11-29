@@ -32,6 +32,8 @@ import {
   manualExposure,
 } from "../../../src/target/index.js";
 import { renderCompositionPlanConfigMap } from "../../../src/emit/templates/composition-plan-configmap.js";
+import { renderRetentionInventory } from "../../../src/emit/templates/retention.js";
+import { renderCutoverRbac } from "../../../src/emit/templates/cutover-job.js";
 
 const JOB_MODE_GATE = '{{- if and .Values.cutover (eq .Values.cutover.mode "job") }}';
 
@@ -238,5 +240,53 @@ describe.skipIf(!helmAvailable())("real helm: keep-at-birth is mode-gated end to
         .filter((l) => !KEEP_ANNOTATIONS.some((a) => l.includes(a)) && l.trim() !== "annotations:")
         .join("\n");
     expect(strip(out)).toBe(strip(helmRender("none")));
+  });
+
+  it("renders Argo/Flux keep annotations on retention inventories and SA annotations on cutover-sa under mode: job", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "adapter-k8s-keep-retention-"));
+    try {
+      mkdirSync(path.join(dir, "templates"), { recursive: true });
+      writeFileSync(path.join(dir, "Chart.yaml"), "apiVersion: v2\nname: test\nversion: 0.1.0\n");
+      writeFileSync(
+        path.join(dir, "templates/retention.yaml"),
+        renderRetentionInventory(
+          "my-app",
+          {
+            buildId: "b1",
+            deploymentId: "dpl-b1",
+            pools: ["ssr"],
+            defaultPool: "ssr",
+            gracePeriodSeconds: 300,
+            assets: [],
+            actions: [],
+          },
+          "test-secret",
+        ),
+      );
+      writeFileSync(
+        path.join(dir, "templates/cutover-rbac.yaml"),
+        renderCutoverRbac({ releaseName: "my-app", namespace: "default" }),
+      );
+      const rendered = execFileSync(
+        "helm",
+        [
+          "template",
+          "my-app",
+          dir,
+          "--set",
+          "cutover.mode=job",
+          "--set",
+          "cutover.serviceAccount.annotations.iam\\.gke\\.io/gcp-service-account=cutover@proj.iam.gserviceaccount.com",
+        ],
+        { encoding: "utf-8" },
+      );
+      const docs = documents(rendered);
+      const cm = docs.get("ConfigMap")!;
+      for (const annotation of KEEP_ANNOTATIONS) expect(cm).toContain(annotation);
+      const sa = docs.get("ServiceAccount")!;
+      expect(sa).toContain("iam.gke.io/gcp-service-account: cutover@proj.iam.gserviceaccount.com");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

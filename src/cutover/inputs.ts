@@ -48,6 +48,13 @@ export interface EdgeRecovery {
 export interface CutoverDeps {
   restoreEdgeToPreviousBuild: EdgeRecovery["restoreEdgeToPreviousBuild"];
   edgeStatusLines: EdgeRecovery["edgeStatusLines"];
+  /**
+   * Optional lifecycle callback invoked once active Service selectors have been switched
+   * (or partially switched without rollback) to the new build. Callers like the in-cluster
+   * cutover Job use this to guarantee a live serving build is never recorded as a failed
+   * promotion (poison pill) on post-cutover errors (state commit, retention, GC).
+   */
+  onTrafficSwitched?: () => void;
 }
 
 /**

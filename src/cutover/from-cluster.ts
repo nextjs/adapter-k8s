@@ -180,13 +180,17 @@ export async function isAlreadyPromoted(opts: {
   namespace: string;
   buildId: string;
   pools: string[];
+  hasPortableOrigin?: boolean;
   state: AdapterState | null;
 }): Promise<boolean> {
-  const { releaseName, namespace, buildId, pools, state } = opts;
+  const { releaseName, namespace, buildId, pools, hasPortableOrigin, state } = opts;
   if (!state || state.buildId !== buildId) return false;
   const safeBuildId = sanitizeK8sName(buildId);
-  for (const pool of pools) {
-    const svcName = sanitizeK8sName(`${releaseName}-${pool}`);
+  const services = [
+    ...pools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}`)),
+    ...(hasPortableOrigin ? [sanitizeK8sName(`${releaseName}-origin`)] : []),
+  ];
+  for (const svcName of services) {
     const read = await execCapture(
       "kubectl",
       [

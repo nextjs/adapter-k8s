@@ -169,6 +169,9 @@ export async function switchTrafficToNewBuild(opts: {
       );
     }
     if (revertFailures.length > 0) {
+      // At least one active Service selector still points at the new build (split traffic).
+      // Signal the caller so this live serving build is never recorded as a failed promotion.
+      deps.onTrafficSwitched?.();
       console.error(`  WARNING: failed to restore selector(s) for: ${revertFailures.join(", ")}.`);
       console.error(`  Traffic may be split across builds; repair those Services manually.`);
     } else if (patchedServices.length > 0) {

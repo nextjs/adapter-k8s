@@ -182,6 +182,11 @@ export function renderValuesYaml({
       // Poison-pill override (design §8 risk 4): re-promote a build the Job previously
       // recorded as FAILED. Off by default; the Job refuses poisoned builds otherwise.
       forcePromotion: false,
+      // Optional annotations stamped on the cutover ServiceAccount (e.g. GKE Workload Identity
+      // `iam.gke.io/gcp-service-account: ...` for in-cluster NEG health checks & CDN invalidation).
+      serviceAccount: {
+        annotations: {} as Record<string, string>,
+      },
     },
     // §4.2 invariant-3 clause: under cutover.mode: job the stable Services' selector
     // renders from THIS value (the previous build), not activeBuildId. Written by emit

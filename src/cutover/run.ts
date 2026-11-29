@@ -109,7 +109,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     throw error;
   }
   // D1. Wait for the new build's pool Deployments to be ready (7a).
-  await waitPoolRollouts(ctx);
+  await waitPoolRollouts(ctx, pools);
 
   // D2. Verify the routing service (ext_proc edge) actually rolls out (7a-bis).
   if (inputs.hasRoutingTier) await waitRoutingRollout(ctx);
@@ -224,6 +224,10 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     deps,
     restoreWarmedHpas,
   });
+  // Active Service selectors now route production traffic to the new build. Notify the
+  // caller immediately so no post-cutover failure (state commit, HPA restoration, retention
+  // finalization, CDN invalidation, or GC) can poison-pill a live serving build.
+  deps.onTrafficSwitched?.();
 
   // E2 (7d). Commit deploy state IMMEDIATELY after the confirmed cutover — before anything
   // else post-switch. Every extra step between the selector patch and this write is a
@@ -371,6 +375,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
         // M13: the tag recorded when the OUTGOING build deployed — never re-derived
         // here. Absent (pre-recording state) → cdn-invalidate purges --path=/*.
         recordedTag: previousBuildId ? state?.cdnTags?.[previousBuildId] : undefined,
+        ...(stateStore === "cluster-only" ? { useRestApi: true } : {}),
         run: execCapture,
         log: (m) => console.log(m),
       });
@@ -546,11 +551,19 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
 
   // 2. Wait for every previous pool's pods to be ready
   console.log(`  → Waiting for previous build pods to be ready...`);
+  const revertRolloutWait = poolRolloutWaitBudget();
   for (const previousDeploy of previousDeploys) {
     await execOrThrow(
       "kubectl",
-      ["rollout", "status", `deployment/${previousDeploy.name}`, "-n", namespace, "--timeout=120s"],
-      { timeoutMs: EXEC_TIMEOUTS.rollout },
+      [
+        "rollout",
+        "status",
+        `deployment/${previousDeploy.name}`,
+        "-n",
+        namespace,
+        revertRolloutWait.arg,
+      ],
+      { timeoutMs: revertRolloutWait.execTimeoutMs },
     );
   }
 

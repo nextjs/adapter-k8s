@@ -128,6 +128,7 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
       namespace,
       buildId,
       pools: metadata.poolTopology,
+      hasPortableOrigin: metadata.hasPortableOrigin,
       state,
     })
   ) {
@@ -219,19 +220,32 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
   });
   edgeRecovery.markHelmMutationAttempted();
 
+  let trafficSwitched = false;
   try {
     await runCutover(inputs, {
       restoreEdgeToPreviousBuild: edgeRecovery.restoreEdgeToPreviousBuild,
       edgeStatusLines: edgeRecovery.edgeStatusLines,
+      onTrafficSwitched: () => {
+        trafficSwitched = true;
+      },
     });
   } catch (err) {
-    // Every runCutover abort path has already restored the edge and the warmed HPA
-    // bounds (N25/N67 — the same code deploy runs). What remains is the Job's verdict:
-    // record the poison pill and exit nonzero so the reconciler reports a failed Job.
+    // Every pre-cutover runCutover abort path has already restored the edge and the warmed HPA
+    // bounds (N25/N67 — the same code deploy runs). Record the poison pill ONLY for pre-cutover
+    // failures: once active Service selectors point at this build, any later error (state commit,
+    // retention completion, HPA restoration, CDN invalidation, GC) must NEVER poison-pill the
+    // build that is already serving live traffic.
     if (!(err instanceof CutoverExitError)) {
       console.error(err instanceof Error ? err.message : String(err));
     }
-    await recordFailedPromotion({ state, buildId, releaseName, namespace });
+    if (!trafficSwitched) {
+      await recordFailedPromotion({ state, buildId, releaseName, namespace });
+    } else {
+      console.error(
+        `  Not recording "${buildId}" in failedPromotions because active Service selectors ` +
+          `already point at this build.`,
+      );
+    }
     return err instanceof CutoverExitError ? err.code : 1;
   }
 

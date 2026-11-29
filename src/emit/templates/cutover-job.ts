@@ -55,6 +55,10 @@ const BASE_RBAC_KEYS = new Set([
   "policy/poddisruptionbudgets",
 ]);
 
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function apiGroup(apiVersion: string): string {
   const separator = apiVersion.indexOf("/");
   return separator === -1 ? "" : apiVersion.slice(0, separator);
@@ -105,7 +109,7 @@ function readinessAccess(
     }
   }
   return [...rules.values()].sort((a, b) =>
-    `${a.apiGroup}/${a.resource}`.localeCompare(`${b.apiGroup}/${b.resource}`),
+    compareStrings(`${a.apiGroup}/${a.resource}`, `${b.apiGroup}/${b.resource}`),
   );
 }
 
@@ -143,7 +147,7 @@ function renderAdditionalRbacRules(options: CutoverRbacOptions): string {
   }
   const order = ["get", "list", "watch", "create", "update", "patch", "delete"];
   return [...rules.values()]
-    .sort((a, b) => `${a.apiGroup}/${a.resource}`.localeCompare(`${b.apiGroup}/${b.resource}`))
+    .sort((a, b) => compareStrings(`${a.apiGroup}/${a.resource}`, `${b.apiGroup}/${b.resource}`))
     .map(
       (rule) => `  - apiGroups: ${JSON.stringify([rule.apiGroup])}
     resources: ${JSON.stringify([rule.resource])}
@@ -165,9 +169,19 @@ export const EMIT_METADATA_COMPONENT = "emit-metadata";
  * never collide on one Job name (a collision would make the second build's promotion a
  * silent no-op — the completed first Job "is" the cutover).
  */
+const CUTOVER_JOB_FORCE_SUFFIX_LEN = "-force".length; // 6 chars reserved inside 63-char limit
+
 export function cutoverJobName(releaseName: string, buildId: string): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeBuildId(buildId);
   const buildDigest = createHash("sha256").update(buildId).digest("hex").slice(0, 12);
-  return `${releaseName}-cutover-${buildDigest}`;
+  const suffix = `-cutover-${buildDigest}`;
+  // Always reserve 6 chars for the conditional `-force` suffix (`cutover.forcePromotion: true`)
+  // inside Kubernetes' 63-char DNS-1123 name cap: a 40-char releaseName + `-cutover-` + 12 hex
+  // is 61 chars, which would become an invalid 67-char Job name when `-force` is appended.
+  const maxPrefixLen = 63 - CUTOVER_JOB_FORCE_SUFFIX_LEN - suffix.length; // 36 chars
+  const prefix = releaseName.slice(0, maxPrefixLen).replace(/-+$/, "");
+  return `${prefix}${suffix}`;
 }
 
 /** Stable ServiceAccount/Role/RoleBinding names — replaced in place by every sync. */
@@ -322,6 +336,10 @@ metadata:
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: ${CUTOVER_JOB_COMPONENT}
+  {{- if and .Values.cutover .Values.cutover.serviceAccount .Values.cutover.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml .Values.cutover.serviceAccount.annotations | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

@@ -702,7 +702,15 @@ function happyCluster(
     }
     if (args.includes("deployments")) {
       // New-build discovery has a version= label; the cleanup list does not.
-      if (j.includes("version=")) return ok("rel-ssr-buildn\nrel-routing-service\n");
+      if (j.includes("version=")) {
+        const nameMatch = /app\.kubernetes\.io\/name=([^,\s]+)/.exec(j);
+        const versionMatch = /app\.kubernetes\.io\/version=([^,\s]+)/.exec(j);
+        const rel = nameMatch?.[1] ?? RELEASE;
+        const version = versionMatch?.[1] ?? "buildn";
+        return ok(
+          `${fixturePools.map((pool) => sanitizeK8sName(`${rel}-${pool}-${version}`)).join("\n")}\n${rel}-routing-service\n`,
+        );
+      }
       return ok("rel-ssr-buildn\nrel-ssr-buildm\nrel-routing-service\n");
     }
     if (args.includes("jobs")) return ok("");

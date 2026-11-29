@@ -79,7 +79,15 @@ metadata:
     adapter-k8s.dev/build-id: "${buildId}"
 spec:
   # Sweep finished Jobs so re-registrations don't accumulate in the namespace.
+  # Under cutover.mode: job (GitOps), omit TTL by default (or set routeExt.ttlSecondsAfterFinished: null)
+  # so the reconciler does not re-create and re-run a TTL-swept Job every hour; cutover GC sweeps old Jobs.
+  {{- if and .Values.routeExt (hasKey .Values.routeExt "ttlSecondsAfterFinished") }}
+  {{- if not (kindIs "invalid" .Values.routeExt.ttlSecondsAfterFinished) }}
+  ttlSecondsAfterFinished: {{ .Values.routeExt.ttlSecondsAfterFinished }}
+  {{- end }}
+  {{- else if not (and .Values.cutover (eq .Values.cutover.mode "job")) }}
   ttlSecondsAfterFinished: 3600
+  {{- end }}
   template:
     spec:
       serviceAccountName: ${releaseName}-deploy-sa

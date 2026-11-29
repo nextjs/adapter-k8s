@@ -283,6 +283,10 @@ describe("runRollback — state and CDN invalidation", () => {
     expect(invalidateCdnBuildTag).toHaveBeenCalledWith(
       expect.objectContaining({ buildId: "buildn", releaseName: RELEASE, projectId: "proj-12345" }),
     );
+    const rolloutCall = vi
+      .mocked(execOrThrow)
+      .mock.calls.find(([cmd, args]) => cmd === "kubectl" && args[0] === "rollout");
+    expect(rolloutCall?.[1]).toContain("--timeout=600s");
   });
 
   it("M13: passes the rolled-away-from build's RECORDED tag and carries cdnTags in the swapped state", async () => {

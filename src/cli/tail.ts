@@ -127,9 +127,21 @@ export async function runTail(options: {
     const shortId = podName.split("-").pop()!.slice(0, 5);
     const badge = `${component}/${shortId}`;
 
-    const child = spawn("kubectl", ["logs", "-f", "--tail=10", "-n", namespace, podName], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const container =
+      component === "routing-service"
+        ? "routing-service"
+        : component === "route-ext-job"
+          ? "update-ext"
+          : component === "cutover-job"
+            ? "cutover"
+            : "pool-server";
+    const child = spawn(
+      "kubectl",
+      ["logs", "-f", "--tail=10", "-n", namespace, podName, "-c", container],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
 
     child.stdout?.on("data", (data: Buffer) => {
       for (const line of data.toString().split("\n")) {

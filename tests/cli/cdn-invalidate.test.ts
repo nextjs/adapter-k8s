@@ -1,5 +1,5 @@
 // tests/cli/cdn-invalidate.test.ts
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -401,5 +401,79 @@ describe("invalidateCdnBuildTag", () => {
       log,
     });
     expect(seen).toEqual([{ timeoutMs: 10 * 60 * 1000 }]);
+  });
+
+  it("uses Compute Engine REST + GKE Workload Identity in-cluster without calling gcloud", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    const recorded = `build-${"cd".repeat(32)}`;
+    try {
+      fetchMock
+        .mockResolvedValueOnce(json({ access_token: "wi-token" }))
+        .mockResolvedValueOnce(json({ address: "34.1.2.3" }))
+        .mockResolvedValueOnce(
+          json({
+            items: [
+              {
+                target:
+                  "https://www.googleapis.com/compute/v1/projects/proj-12345/global/targetHttpProxies/rel-http",
+              },
+            ],
+            nextPageToken: "p2",
+          }),
+        )
+        .mockResolvedValueOnce(
+          json({
+            items: [
+              {
+                target:
+                  "https://www.googleapis.com/compute/v1/projects/proj-12345/global/targetHttpsProxies/rel-https",
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(
+          json({
+            urlMap:
+              "https://www.googleapis.com/compute/v1/projects/proj-12345/global/urlMaps/rel-http-map",
+          }),
+        )
+        .mockResolvedValueOnce(
+          json({
+            urlMap:
+              "https://www.googleapis.com/compute/v1/projects/proj-12345/global/urlMaps/rel-https-map",
+          }),
+        )
+        .mockResolvedValueOnce(json({ name: "op-1", status: "RUNNING" }))
+        .mockResolvedValueOnce(json({ name: "op-1", status: "DONE" }))
+        .mockResolvedValueOnce(json({ name: "op-2", status: "DONE" }));
+
+      const { run, calls } = fakeRunner([]);
+      await invalidateCdnBuildTag({
+        projectId: "proj-12345",
+        releaseName: "rel",
+        outputDir: dir,
+        buildId: "old42",
+        recordedTag: recorded,
+        useRestApi: true,
+        restPollIntervalMs: 1,
+        run,
+        log,
+      });
+
+      expect(calls).toEqual([]);
+      expect(fetchMock.mock.calls[0]![0]).toBe(
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+      );
+      const postCalls = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+      expect(postCalls).toHaveLength(2);
+      expect(postCalls[0]![0]).toContain("/global/urlMaps/rel-http-map/invalidateCache");
+      expect(JSON.parse(postCalls[0]![1].body)).toEqual({ cacheTags: [recorded] });
+      expect(postCalls[1]![0]).toContain("/global/urlMaps/rel-https-map/invalidateCache");
+      expect(logs.some((l) => /invalidation complete .*2 url-maps/.test(l))).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

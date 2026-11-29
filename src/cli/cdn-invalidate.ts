@@ -1,9 +1,15 @@
 // src/cli/cdn-invalidate.ts
 import path from "node:path";
 import { existsSync, readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { sanitizeForTerminal } from "./terminal.js";
 import { EXEC_TIMEOUTS } from "./exec.js";
 import { RECORDED_CDN_TAG_PATTERN } from "../cdn-tags.js";
+import {
+  assertSafeGcpResourceName,
+  assertSafeProjectId,
+  assertSafeReleaseName,
+} from "../emit/templates/utils.js";
 
 export type Runner = (
   cmd: string,
@@ -19,6 +25,212 @@ const CDN_INVALIDATE_TIMEOUT_MS = 10 * 60 * 1000;
 const basename = (s: string): string => s.trim().split("/").pop() ?? "";
 const okOut = (r: { exitCode: number; stdout: string }): string =>
   r.exitCode === 0 ? r.stdout.trim() : "";
+
+const COMPUTE_BASE = "https://compute.googleapis.com/compute/v1";
+const OPERATION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+async function fetchMetadataAccessToken(): Promise<string> {
+  const response = await fetch(
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    {
+      headers: { "Metadata-Flavor": "Google" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    },
+  );
+  if (!response.ok) {
+    throw new Error(`GKE metadata server token request failed (HTTP ${response.status})`);
+  }
+  const body = (await response.json()) as { access_token?: unknown };
+  if (typeof body.access_token !== "string" || !body.access_token) {
+    throw new Error("GKE metadata server returned an empty access token");
+  }
+  return body.access_token;
+}
+
+async function computeRequest(
+  token: string,
+  url: string,
+  init: { method?: "GET" | "POST"; body?: unknown; timeoutMs?: number } = {},
+): Promise<{
+  ok: boolean;
+  status: number;
+  body: Record<string, unknown> | null;
+  errorText: string;
+}> {
+  const response = await fetch(url, {
+    method: init.method ?? "GET",
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    redirect: "error",
+    signal: AbortSignal.timeout(init.timeoutMs ?? 15_000),
+  });
+  const text = await response.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const json = JSON.parse(text);
+    if (json && typeof json === "object" && !Array.isArray(json)) {
+      parsed = json as Record<string, unknown>;
+    }
+  } catch {
+    parsed = null;
+  }
+  if (!response.ok) {
+    const apiMessage =
+      typeof (parsed?.error as { message?: unknown } | undefined)?.message === "string"
+        ? (parsed!.error as { message: string }).message
+        : text.trim();
+    return {
+      ok: false,
+      status: response.status,
+      body: parsed,
+      errorText: apiMessage ? `HTTP ${response.status}: ${apiMessage}` : `HTTP ${response.status}`,
+    };
+  }
+  return { ok: true, status: response.status, body: parsed, errorText: "" };
+}
+
+/**
+ * In-cluster REST + GKE Workload Identity equivalent of `resolveCdnUrlMaps`.
+ * The cutover Job image ships Node + kubectl without `gcloud`, so it discovers
+ * url-maps directly from the Compute Engine REST API using the pod's Workload Identity.
+ */
+export async function resolveCdnUrlMapsRest(
+  projectId: string,
+  releaseName: string,
+  token: string,
+): Promise<string[]> {
+  assertSafeProjectId(projectId);
+  assertSafeReleaseName(releaseName);
+  const addressRes = await computeRequest(
+    token,
+    `${COMPUTE_BASE}/projects/${projectId}/global/addresses/${releaseName}-ip`,
+  );
+  const ip = typeof addressRes.body?.address === "string" ? addressRes.body.address.trim() : "";
+  if (!addressRes.ok || !ip || isIP(ip) === 0) return [];
+
+  const targets: string[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 50; page++) {
+    const query =
+      `?filter=${encodeURIComponent(`IPAddress="${ip}"`)}` +
+      (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "");
+    const frRes = await computeRequest(
+      token,
+      `${COMPUTE_BASE}/projects/${projectId}/global/forwardingRules${query}`,
+    );
+    if (!frRes.ok) return [];
+    const items = Array.isArray(frRes.body?.items)
+      ? (frRes.body!.items as Array<{ target?: unknown }>)
+      : [];
+    for (const item of items) {
+      if (typeof item?.target === "string" && item.target.trim()) {
+        targets.push(item.target.trim());
+      }
+    }
+    pageToken =
+      typeof frRes.body?.nextPageToken === "string" && frRes.body.nextPageToken
+        ? frRes.body.nextPageToken
+        : undefined;
+    if (!pageToken) break;
+  }
+
+  const urlMaps: string[] = [];
+  for (const target of targets) {
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(target);
+    } catch {
+      continue;
+    }
+    if (
+      targetUrl.origin !== "https://www.googleapis.com" &&
+      targetUrl.origin !== "https://compute.googleapis.com"
+    ) {
+      continue;
+    }
+    const match =
+      /^\/compute\/v1\/projects\/([^/]+)\/global\/(targetHttpsProxies|targetHttpProxies)\/([^/]+)$/.exec(
+        targetUrl.pathname,
+      );
+    if (!match || match[1] !== projectId) continue;
+    const [, , proxyKind, proxyName] = match;
+    try {
+      assertSafeGcpResourceName(proxyName, "target proxy name");
+    } catch {
+      continue;
+    }
+    const proxyRes = await computeRequest(
+      token,
+      `${COMPUTE_BASE}/projects/${projectId}/global/${proxyKind}/${proxyName}`,
+    );
+    const urlMapUrl = typeof proxyRes.body?.urlMap === "string" ? proxyRes.body.urlMap.trim() : "";
+    if (!proxyRes.ok || !urlMapUrl) continue;
+    const urlMapName = basename(urlMapUrl);
+    try {
+      assertSafeGcpResourceName(urlMapName, "url-map name");
+    } catch {
+      continue;
+    }
+    if (!urlMaps.includes(urlMapName)) urlMaps.push(urlMapName);
+  }
+  return urlMaps;
+}
+
+async function invalidateUrlMapRest(opts: {
+  projectId: string;
+  urlMap: string;
+  recordedTag?: string | undefined;
+  token: string;
+  pollIntervalMs?: number | undefined;
+}): Promise<{ ok: boolean; error: string }> {
+  const { projectId, urlMap, recordedTag, token } = opts;
+  assertSafeProjectId(projectId);
+  assertSafeGcpResourceName(urlMap, "url-map name");
+  const start = await computeRequest(
+    token,
+    `${COMPUTE_BASE}/projects/${projectId}/global/urlMaps/${urlMap}/invalidateCache`,
+    {
+      method: "POST",
+      body: recordedTag ? { cacheTags: [recordedTag] } : { path: "/*" },
+    },
+  );
+  if (!start.ok) return { ok: false, error: start.errorText };
+  const opName = typeof start.body?.name === "string" ? start.body.name : "";
+  const initialStatus = typeof start.body?.status === "string" ? start.body.status : "";
+  const extractOpError = (body: Record<string, unknown> | null): string | null => {
+    const err = body?.error as { errors?: Array<{ code?: string; message?: string }> } | undefined;
+    if (!err?.errors?.length) return null;
+    return err.errors.map((e) => e.message || e.code || "operation failed").join("; ");
+  };
+  if (initialStatus === "DONE") {
+    const opErr = extractOpError(start.body);
+    return opErr ? { ok: false, error: opErr } : { ok: true, error: "" };
+  }
+  if (!opName || !OPERATION_NAME_RE.test(opName)) {
+    return { ok: true, error: "" };
+  }
+  const deadline = Date.now() + CDN_INVALIDATE_TIMEOUT_MS;
+  const pollIntervalMs = opts.pollIntervalMs ?? 2000;
+  while (Date.now() < deadline) {
+    const poll = await computeRequest(
+      token,
+      `${COMPUTE_BASE}/projects/${projectId}/global/operations/${encodeURIComponent(opName)}`,
+    );
+    if (!poll.ok) return { ok: false, error: poll.errorText };
+    if (poll.body?.status === "DONE") {
+      const opErr = extractOpError(poll.body);
+      return opErr ? { ok: false, error: opErr } : { ok: true, error: "" };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
+  }
+  return { ok: false, error: `operation ${opName} did not complete within 10 minutes` };
+}
 
 /**
  * Resolve EVERY Cloud CDN url-map that serves the release, deterministically from the
@@ -131,6 +343,14 @@ export async function invalidateCdnBuildTag(opts: {
   buildId: string | undefined;
   /** Cache-Tag recorded in deploy state at the outgoing build's deploy (M13). */
   recordedTag?: string | undefined;
+  /**
+   * Use the Compute Engine REST API + GKE Workload Identity metadata server instead of
+   * shelling out to `gcloud` (the in-cluster cutover Job does not install `gcloud`).
+   * Defaults to true when running inside Kubernetes (`KUBERNETES_SERVICE_HOST` is set).
+   */
+  useRestApi?: boolean;
+  /** Operation poll interval for REST invalidation (ms; exposed for tests). */
+  restPollIntervalMs?: number;
   run: Runner;
   log: (message: string) => void;
 }): Promise<void> {
@@ -145,7 +365,15 @@ export async function invalidateCdnBuildTag(opts: {
     }
   }
 
-  const urlMaps = await resolveCdnUrlMaps(opts.projectId, opts.releaseName, opts.run);
+  const useRestApi = opts.useRestApi ?? Boolean(process.env.KUBERNETES_SERVICE_HOST);
+  let restToken: string | undefined;
+  let urlMaps: string[];
+  if (useRestApi) {
+    restToken = await fetchMetadataAccessToken();
+    urlMaps = await resolveCdnUrlMapsRest(opts.projectId, opts.releaseName, restToken);
+  } else {
+    urlMaps = await resolveCdnUrlMaps(opts.projectId, opts.releaseName, opts.run);
+  }
   if (urlMaps.length === 0) {
     opts.log(
       "  ! CDN invalidation skipped: could not resolve ANY url-map behind the release IP " +
@@ -173,6 +401,23 @@ export async function invalidateCdnBuildTag(opts: {
         : `  → Invalidating CDN cache for outgoing build (no recorded tag — full purge ` +
             `--path=/*) on ${urlMap}...`,
     );
+    if (useRestApi && restToken) {
+      const res = await invalidateUrlMapRest({
+        projectId: opts.projectId,
+        urlMap,
+        recordedTag,
+        token: restToken,
+        pollIntervalMs: opts.restPollIntervalMs,
+      });
+      if (!res.ok) {
+        failures++;
+        opts.log(
+          `  ! CDN invalidation failed for ${urlMap} (non-fatal; TTL self-heals): ` +
+            `${sanitizeForTerminal(res.error).slice(0, 200)}`,
+        );
+      }
+      continue;
+    }
     const r = await opts.run(
       "gcloud",
       [

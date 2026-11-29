@@ -118,6 +118,11 @@ describe("cutoverJobName / emitMetadataConfigMapName — per-build naming is the
     // still get different Job names.
     const long = "b".repeat(120);
     expect(cutoverJobName(RELEASE, `${long}1`)).not.toBe(cutoverJobName(RELEASE, `${long}2`));
+    // Even with a max-length 40-char releaseName, appending `-force` stays inside 63 chars.
+    const maxRelease = "r".repeat(40);
+    const baseName = cutoverJobName(maxRelease, BUILD);
+    expect(baseName.length).toBeLessThanOrEqual(57);
+    expect(`${baseName}-force`.length).toBeLessThanOrEqual(63);
   });
 
   it("names the mounted metadata ConfigMap per build (a fresh NAME, never an update)", () => {
@@ -422,6 +427,14 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
     expect(() => renderCutoverRbac({ releaseName: RELEASE, namespace: "Bad_NS" })).toThrow(
       /Invalid namespace/,
     );
+  });
+
+  it("supports optional .Values.cutover.serviceAccount.annotations for Workload Identity", () => {
+    const out = renderCutoverRbac({ releaseName: RELEASE, namespace: NAMESPACE });
+    expect(out).toContain(
+      "{{- if and .Values.cutover .Values.cutover.serviceAccount .Values.cutover.serviceAccount.annotations }}",
+    );
+    expect(out).toContain("{{- toYaml .Values.cutover.serviceAccount.annotations | nindent 4 }}");
   });
 });
 

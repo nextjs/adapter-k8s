@@ -1037,26 +1037,47 @@ export async function runDoctor(options: {
         "-l",
         `app.kubernetes.io/name=${releaseName}`,
         "-o",
-        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        'jsonpath={range .items[*]}{.metadata.name}|{.metadata.labels.app\\.kubernetes\\.io/component}|{.spec.containers[*].name}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (podsResult.exitCode === 0 && podsResult.stdout.trim()) {
       const isFatal = (l: string) => l.includes("FATAL") || l.includes("Cannot find module");
       const isError = (l: string) => l.includes("Error") || l.includes("error");
-      const podsToCheck = podsResult.stdout.trim().split("\n").filter(Boolean).slice(0, 5);
-      let fatalHit: { pod: string; line: string } | null = null;
+      const podsToCheck = podsResult.stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .slice(0, 5)
+        .map((line) => {
+          const [pod, component = "", containerList = ""] = line.split("|");
+          const containers = containerList.split(/\s+/).filter(Boolean);
+          const container = containers.includes("pool-server")
+            ? "pool-server"
+            : containers.includes("routing-service")
+              ? "routing-service"
+              : component === "routing-service"
+                ? "routing-service"
+                : component === "route-ext-job"
+                  ? "update-ext"
+                  : component === "cutover-job"
+                    ? "cutover"
+                    : "pool-server";
+          return { pod: pod ?? "", container };
+        })
+        .filter((entry) => entry.pod.length > 0);
+      let fatalHit: { pod: string; container: string; line: string } | null = null;
       const errorPods: string[] = [];
-      for (const pod of podsToCheck) {
+      for (const { pod, container } of podsToCheck) {
         const logsResult = await execCapture(
           "kubectl",
-          ["logs", pod, "-n", namespace, "--tail=50"],
+          ["logs", pod, "-n", namespace, "-c", container, "--tail=50"],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (logsResult.exitCode !== 0) continue;
         const lines = logsResult.stdout.split("\n");
         const fatalLine = lines.find(isFatal);
-        if (fatalLine && !fatalHit) fatalHit = { pod, line: fatalLine };
+        if (fatalLine && !fatalHit) fatalHit = { pod, container, line: fatalLine };
         else if (!fatalLine && lines.some(isError)) errorPods.push(pod);
       }
       if (fatalHit) {
@@ -1066,7 +1087,7 @@ export async function runDoctor(options: {
           name: "Pod logs",
           status: "fail",
           message: `Fatal error in ${fatalHit.pod}: ${firstFatal}`,
-          fix: `kubectl logs ${fatalHit.pod} -n ${namespace} --tail=50`,
+          fix: `kubectl logs ${fatalHit.pod} -n ${namespace} --tail=50 -c ${fatalHit.container}`,
         });
       } else if (errorPods.length > 0) {
         results.push({

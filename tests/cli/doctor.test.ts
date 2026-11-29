@@ -508,6 +508,10 @@ describe("runDoctor", () => {
     const out = printed();
     expect(out).toContain("kubectl describe deployment/rel-ssr-buildn -n apps");
     expect(out).toContain("kubectl get svc rel-ssr -n apps");
-    expect(out).toContain("kubectl logs rel-ssr-buildn-a -n apps --tail=50");
+    expect(out).toContain("kubectl logs rel-ssr-buildn-a -n apps --tail=50 -c pool-server");
+    const logsCall = vi
+      .mocked(execCapture)
+      .mock.calls.find(([, args]) => (args as string[])[0] === "logs");
+    expect(logsCall?.[1]).toEqual(expect.arrayContaining(["-c", "pool-server"]));
   });
 });

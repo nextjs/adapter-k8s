@@ -185,32 +185,81 @@ export interface GateContext {
 // version` on every pod). The prior match used a 12-char normalized-prefix substring, so an OLD
 // build whose id shared that prefix could satisfy this readiness check; the cutover would then
 // patch Services to the full new label, match zero pods, drain the NEG, and 503 the origin.
-export async function waitPoolRollouts(ctx: GateContext): Promise<void> {
-  const { releaseName, namespace, safeBuildId, poolRolloutWait, deps } = ctx;
+export async function waitPoolRollouts(
+  ctx: GateContext,
+  pools: string[],
+  opts?: { pollIntervalMs?: number; maxDiscoveryAttempts?: number },
+): Promise<void> {
+  const { releaseName, namespace, buildId, safeBuildId, poolRolloutWait, deps } = ctx;
   console.log(`\n  → Waiting for new pods to be ready...`);
-  const newDeployResult = await execCapture(
-    "kubectl",
-    [
-      "get",
-      "deployments",
-      "-n",
-      namespace,
-      "-l",
-      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId}`,
-      "-o",
-      'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
-    ],
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  // The routing service carries the same version label but is a stable in-place Deployment,
-  // verified separately below — exclude it here by EXACT name (a substring match would
-  // also exclude a pool deployment that merely contains "routing-service" in its name).
   const routingDeploy = routingServiceDeploymentName(releaseName);
-  const newDeploys = (newDeployResult.stdout?.trim().split("\n") ?? []).filter(
-    (n) => n && n !== routingDeploy,
-  );
+  const expectedDeploys = [
+    ...new Set(pools.map((pool) => poolResourceNames(releaseName, pool, buildId).deployment)),
+  ];
+  if (expectedDeploys.length === 0) {
+    const edge = await deps.restoreEdgeToPreviousBuild();
+    throw new Error(
+      [
+        `No pool Deployments were specified for build "${buildId}"; refusing traffic cutover.`,
+        ...deps.edgeStatusLines(edge),
+      ].join("\n"),
+    );
+  }
 
-  for (const deployName of newDeploys) {
+  const pollIntervalMs = opts?.pollIntervalMs ?? 2000;
+  const maxDiscoveryAttempts = opts?.maxDiscoveryAttempts ?? 60;
+  let missingDeploys = expectedDeploys;
+  for (let attempt = 0; attempt < maxDiscoveryAttempts; attempt++) {
+    const newDeployResult = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "deployments",
+        "-n",
+        namespace,
+        "-l",
+        `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId}`,
+        "-o",
+        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (newDeployResult.exitCode !== 0) {
+      const edge = await deps.restoreEdgeToPreviousBuild();
+      throw new Error(
+        [
+          `Could not list expected pool Deployments for build "${buildId}"; refusing traffic cutover.`,
+          sanitizeForTerminal((newDeployResult.stderr || newDeployResult.stdout).trim()) ||
+            `kubectl exited ${newDeployResult.exitCode}`,
+          ...deps.edgeStatusLines(edge),
+        ].join("\n"),
+      );
+    }
+    // The routing service carries the same version label but is a stable in-place Deployment,
+    // verified separately below — exclude it here by EXACT name (a substring match would
+    // also exclude a pool deployment that merely contains "routing-service" in its name).
+    const foundDeploys = new Set(
+      (newDeployResult.stdout?.trim().split("\n") ?? []).filter((n) => n && n !== routingDeploy),
+    );
+    missingDeploys = expectedDeploys.filter((deployName) => !foundDeploys.has(deployName));
+    if (missingDeploys.length === 0) break;
+    if (attempt < maxDiscoveryAttempts - 1) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+  }
+
+  if (missingDeploys.length > 0) {
+    const edge = await deps.restoreEdgeToPreviousBuild();
+    throw new Error(
+      [
+        `Expected pool Deployment(s) for build "${buildId}" did not appear: ${missingDeploys.join(", ")}. ` +
+          `Traffic was NOT switched — the previous build's pools are still serving.`,
+        ...deps.edgeStatusLines(edge),
+      ].join("\n"),
+    );
+  }
+
+  for (const deployName of expectedDeploys) {
     console.log(`    Waiting for ${deployName}...`);
     const rollout = await execCapture(
       "kubectl",
@@ -231,7 +280,7 @@ export async function waitPoolRollouts(ctx: GateContext): Promise<void> {
             `are still serving.`,
           // L14: kubectl rollout output carries controller/admission messages.
           `${sanitizeForTerminal((rollout.stderr || rollout.stdout).trim())}`,
-          `Inspect: kubectl logs deployment/${deployName} -n ${namespace} --tail=40`,
+          `Inspect: kubectl logs deployment/${deployName} -n ${namespace} -c pool-server --tail=40`,
           ...deps.edgeStatusLines(edge),
         ].join("\n"),
       );
@@ -751,15 +800,19 @@ export async function waitReadyCapacity(
         `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId},app.kubernetes.io/component!=routing-service`,
         "-o",
         // The component label IS the pool name (deployment.ts stamps it), which is what
-        // makes the per-pool count below exact without parsing pod names.
-        'jsonpath={range .items[*]}{.metadata.name}|{.status.conditions[?(@.type=="Ready")].status}|{.metadata.labels.app\\.kubernetes\\.io/component}{"\\n"}{end}',
+        // makes the per-pool count below exact without parsing pod names. Also fetch
+        // deletionTimestamp and phase so Terminating or terminal (Failed/Succeeded) pods
+        // from preemptions/evictions neither count toward capacity nor fail allHealthy.
+        'jsonpath={range .items[*]}{.metadata.name}|{.status.conditions[?(@.type=="Ready")].status}|{.metadata.labels.app\\.kubernetes\\.io/component}|{.metadata.deletionTimestamp}|{.status.phase}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (podsResult.exitCode === 0) {
       for (const line of podsResult.stdout.trim().split("\n")) {
-        const [podName, ready, component] = line.split("|");
+        const [podName, ready, component, deletionTimestamp, phase] = line.split("|");
         if (!podName) continue; // selector already scoped to this build's pool pods
+        if (deletionTimestamp) continue; // Terminating pod — ignore
+        if (phase === "Failed" || phase === "Succeeded") continue; // Terminal pod — ignore
         checkedCount++;
         if (ready !== "True") {
           allHealthy = false;
@@ -843,6 +896,8 @@ export async function waitReadyCapacity(
             podName,
             "-n",
             namespace,
+            "-c",
+            "pool-server",
             "--",
             "node",
             "-e",
@@ -866,7 +921,7 @@ export async function waitReadyCapacity(
         // Get last error from logs
         const logsResult = await execCapture(
           "kubectl",
-          ["logs", podName, "-n", namespace, "--tail=20"],
+          ["logs", podName, "-n", namespace, "-c", "pool-server", "--tail=20"],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (logsResult.exitCode === 0) {
@@ -915,14 +970,17 @@ export async function waitPreviousBuildServing(opts: {
   namespace: string;
   previousBuildId: string;
   safePreviousBuild: string;
-  previousDeploys: { name: string }[];
+  previousDeploys: { name: string; pool?: string }[];
+  pollIntervalMs?: number;
+  maxServeAttempts?: number;
 }): Promise<void> {
   const { releaseName, namespace, previousBuildId, safePreviousBuild, previousDeploys } = opts;
   console.log(`  → Verifying previous build pods are serving...`);
   const HEALTHZ_SNIPPET =
     'const http=require("http");http.get("http://localhost:3000/healthz",r=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))';
   let serving = false;
-  const maxServeAttempts = 24; // ~2 minutes at 5s intervals
+  const maxServeAttempts = opts.maxServeAttempts ?? 24; // ~2 minutes at 5s intervals
+  const pollIntervalMs = opts.pollIntervalMs ?? 5000;
   for (let attempt = 0; attempt < maxServeAttempts && !serving; attempt++) {
     const podsResult = await execCapture(
       "kubectl",
@@ -934,24 +992,53 @@ export async function waitPreviousBuildServing(opts: {
         "-l",
         `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safePreviousBuild},app.kubernetes.io/component!=routing-service`,
         "-o",
-        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        'jsonpath={range .items[*]}{.metadata.name}|{.metadata.labels.app\\.kubernetes\\.io/component}|{.metadata.deletionTimestamp}|{.status.phase}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     const pods =
-      podsResult.exitCode === 0 ? podsResult.stdout.trim().split("\n").filter(Boolean) : [];
+      podsResult.exitCode === 0
+        ? podsResult.stdout
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => {
+              const [name, component, deletionTimestamp, phase] = line.split("|");
+              return { name: name ?? "", component: component ?? "", deletionTimestamp, phase };
+            })
+            .filter(
+              (p) =>
+                p.name && !p.deletionTimestamp && p.phase !== "Failed" && p.phase !== "Succeeded",
+            )
+        : [];
     let allServing = pods.length > 0;
     for (const previousDeploy of previousDeploys) {
       if (!allServing) break;
-      // Pod names are <deployment>-<replicaset-hash>-<rand>; the trailing "-" in the
-      // prefix keeps this exact (a build id suffix can never contain "-<hash>" ambiguity
-      // because the deployment name itself is fixed).
-      const depPods = pods.filter((p) => p.startsWith(`${previousDeploy.name}-`));
+      // Match rollback pods by their exact `app.kubernetes.io/component` label (the pool name).
+      // Matching by `${previousDeploy.name}-` prefix breaks when the Deployment name hits the
+      // 63-char K8s limit and Kubernetes truncates the generated ReplicaSet/Pod name prefix.
+      // Fall back to prefix matching only if a caller/mock omitted component metadata.
+      const depPods = pods.filter((p) =>
+        previousDeploy.pool && p.component
+          ? p.component === previousDeploy.pool
+          : p.name.startsWith(`${previousDeploy.name}-`),
+      );
       let depServing = false;
       for (const pod of depPods) {
         const healthz = await execCapture(
           "kubectl",
-          ["exec", pod, "-n", namespace, "--", "node", "-e", HEALTHZ_SNIPPET],
+          [
+            "exec",
+            pod.name,
+            "-n",
+            namespace,
+            "-c",
+            "pool-server",
+            "--",
+            "node",
+            "-e",
+            HEALTHZ_SNIPPET,
+          ],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (healthz.exitCode === 0) {
@@ -965,7 +1052,7 @@ export async function waitPreviousBuildServing(opts: {
       serving = true;
       console.log(`    Previous build is serving ✓`);
     } else if (attempt < maxServeAttempts - 1) {
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
   }
   if (!serving) {
@@ -973,7 +1060,7 @@ export async function waitPreviousBuildServing(opts: {
       `Previous build ${previousBuildId} did not pass /healthz within 2 minutes. Traffic ` +
         `was NOT switched — the current build is still serving. Both builds were left scaled ` +
         `up; investigate (kubectl logs -n ${namespace} -l ` +
-        `app.kubernetes.io/version=${safePreviousBuild}) and ` +
+        `app.kubernetes.io/version=${safePreviousBuild} -c pool-server) and ` +
         `re-run the rollback.`,
     );
   }

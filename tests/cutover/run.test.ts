@@ -172,7 +172,10 @@ function cluster(overrides: ClusterOverrides = {}) {
     // D1 listing: deployments by the EXACT version label.
     if (args[1] === "deployments" && j.includes("app.kubernetes.io/version=")) {
       events.push(`list-versioned:${args[args.indexOf("-l") + 1]}`);
-      return ok(`${(overrides.versionedDeployments ?? [`${RELEASE}-ssr-${BUILD}`]).join("\n")}\n`);
+      const poolsFromReady = Object.keys(overrides.readyPerPool ?? { ssr: 2 });
+      return ok(
+        `${(overrides.versionedDeployments ?? poolsFromReady.map((p) => `${RELEASE}-${p}-${BUILD}`)).join("\n")}\n`,
+      );
     }
     if (args[1] === "deployments") {
       return overrides.gcDeployments
@@ -1203,6 +1206,82 @@ describe("jobMain — the poison pill", () => {
     expect(events.some((e) => e.startsWith("rollout:"))).toBe(false);
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+  });
+
+  it("NEVER records the live serving build in failedPromotions when a post-cutover step fails (e.g. writeState)", async () => {
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    // E2 state commit fails AFTER E1 already switched Service selectors to BUILD.
+    vi.mocked(writeState).mockRejectedValueOnce(new Error("apiserver timeout during state commit"));
+
+    const code = await jobMain(env());
+    expect(code).toBe(1);
+    expect(events).toContain("patch:rel-ssr");
+    // Only the E2 writeState call happened — recordFailedPromotion MUST NOT have been called!
+    expect(vi.mocked(writeState)).toHaveBeenCalledTimes(1);
+    const body = vi.mocked(writeState).mock.calls[0]![1];
+    expect(body).not.toHaveProperty("failedPromotions");
+  });
+
+  it("second GitOps reconciliation: short-circuits after promotion (including origin Service), and re-runs after rollback", async () => {
+    writeMetadata({ hasPortableOrigin: true });
+    vi.mocked(loadDeployedCompositionPlan).mockResolvedValue({
+      plan: { metadata: { buildId: BUILD }, target: { fingerprint: "fp" }, readiness: [] },
+      digest: `sha256:${"d".repeat(64)}`,
+      source: "ConfigMap",
+    } as never);
+
+    // 1. After promotion, both state CM and live pool + origin Services point to BUILD -> short-circuit.
+    vi.mocked(readState).mockResolvedValue({
+      buildId: BUILD,
+      previousBuildId: PREV,
+      generation: 5,
+      poolTopologies: { [BUILD]: ["ssr"], [PREV]: ["ssr"] },
+    });
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "service") {
+        return { exitCode: 0, stdout: `${BUILD}\n`, stderr: "" };
+      }
+      throw new Error(`unexpected kubectl ${args.join(" ")}`);
+    });
+    expect(await jobMain(env())).toBe(0);
+    expect(
+      vi
+        .mocked(execCapture)
+        .mock.calls.filter(([, a]) => a[0] === "get" && a[1] === "service")
+        .map(([, a]) => a[2]),
+    ).toEqual(["rel-ssr", "rel-origin"]);
+
+    // 2. If origin Service was NOT switched yet (partial promotion), do NOT short-circuit.
+    vi.clearAllMocks();
+    vi.mocked(readState).mockResolvedValue({
+      buildId: BUILD,
+      previousBuildId: PREV,
+      generation: 5,
+      poolTopologies: { [BUILD]: ["ssr"], [PREV]: ["ssr"] },
+    });
+    const base = cluster({ serviceVersion: BUILD });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+        return { exitCode: 0, stdout: args[2] === "rel-origin" ? PREV : BUILD, stderr: "" };
+      }
+      return base(cmd, args);
+    });
+    expect(await jobMain(env())).toBe(0);
+    expect(events).toContain("patch:rel-origin");
+
+    // 3. After rollback to PREV, state CM points to PREV -> re-syncing BUILD does NOT short-circuit.
+    vi.clearAllMocks();
+    events = [];
+    vi.mocked(readState).mockResolvedValue({
+      buildId: PREV,
+      previousBuildId: BUILD,
+      generation: 6,
+      poolTopologies: { [PREV]: ["ssr"], [BUILD]: ["ssr"] },
+    });
+    vi.mocked(execCapture).mockImplementation(cluster({ serviceVersion: PREV }) as never);
+    expect(await jobMain(env())).toBe(0);
+    expect(events).toContain("patch:rel-ssr");
+    expect(events).toContain("patch:rel-origin");
   });
 
   it("FORCE_PROMOTION overrides the pill deliberately (and only deliberately)", async () => {

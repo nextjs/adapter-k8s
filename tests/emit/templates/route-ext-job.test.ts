@@ -539,4 +539,44 @@ describe("S9: whole-document verification", () => {
     expect(job).toContain('EXPECT_DIGEST=""');
     expect(job).toContain("route-extension.yaml service mismatch");
   });
+
+  it("omits ttlSecondsAfterFinished under cutover.mode=job or explicit null while defaulting to 3600 under mode=none", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { default: os } = await import("node:os");
+    const { default: path } = await import("node:path");
+    const chartDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-route-ext-ttl-"));
+    try {
+      mkdirSync(path.join(chartDir, "templates"), { recursive: true });
+      writeFileSync(
+        path.join(chartDir, "Chart.yaml"),
+        "apiVersion: v2\nname: test\nversion: 0.1.0\n",
+      );
+      writeFileSync(
+        path.join(chartDir, "values.yaml"),
+        JSON.stringify({
+          global: { targetArchitecture: "amd64" },
+          cutover: { mode: "none" },
+        }),
+      );
+      writeFileSync(
+        path.join(chartDir, "templates/route-ext-update-job.yaml"),
+        renderRouteExtUpdateJob(args),
+      );
+      const render = (extraArgs: string[] = []) =>
+        execFileSync("helm", ["template", "my-app", chartDir, ...extraArgs], {
+          encoding: "utf-8",
+        });
+      expect(render()).toMatch(/^\s*ttlSecondsAfterFinished:\s*3600$/m);
+      expect(render(["--set", "cutover.mode=job"])).not.toMatch(/^\s*ttlSecondsAfterFinished:/m);
+      expect(render(["--set", "routeExt.ttlSecondsAfterFinished=null"])).not.toMatch(
+        /^\s*ttlSecondsAfterFinished:/m,
+      );
+      expect(
+        render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=600"]),
+      ).toMatch(/^\s*ttlSecondsAfterFinished:\s*600$/m);
+    } finally {
+      rmSync(chartDir, { recursive: true, force: true });
+    }
+  });
 });
