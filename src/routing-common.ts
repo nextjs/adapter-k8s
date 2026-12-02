@@ -87,6 +87,134 @@ export const UNTRUSTED_NEXT_REQUEST_HEADERS = [
   "x-next-resume-state-length",
 ] as const;
 
+/**
+ * P1 (SECURITY). Next's on-demand-revalidation credential headers. Their value is the build's
+ * `previewModeId`, which is ALSO the value of every draft-mode browser's `__prerender_bypass`
+ * cookie, and Next compiles every middleware `matcher` with
+ * `missing: [{type: "header", key: "x-prerender-revalidate", value: <previewModeId>}]` — so a
+ * request presenting it is one middleware never sees. Under `next start` that request is only
+ * ever minted in-process (Pages `res.revalidate()`, the PPR/ISR regeneration loopback); nothing
+ * outside the server has a legitimate reason to send it, and anyone who holds a draft-mode cookie
+ * (or read the id out of a manifest) would otherwise be able to skip middleware auth everywhere.
+ *
+ * So no public ingress honors them: the routing tier clears both on every forwarded request, and
+ * the pool's HTTP door deletes them from any request without a verified dispatch proof. The one
+ * legitimate carrier — the in-process `revalidate` re-entry in pool-server/index.ts — opts back in
+ * explicitly (`RequestTrustOptions.allowPrerenderRevalidate`), and a cross-pool hop of that
+ * request keeps them because it arrives with a proof that BINDS their values
+ * (proofCoveredHeaderNames always covers both; the routing tier signs them absent). `x-prerender-revalidate-if-generated` is
+ * meaningless without the credential; it is cleared alongside it so a client cannot steer the
+ * `onlyGenerated` branch of a revalidation it did not start.
+ */
+export const PRERENDER_REVALIDATE_REQUEST_HEADERS = [
+  "x-prerender-revalidate",
+  "x-prerender-revalidate-if-generated",
+] as const;
+
+/**
+ * P1 (SECURITY). What the routing manifest carries in place of the build's `previewModeId`.
+ *
+ * The manifest is a ConfigMap (and, under `adapter-k8s emit`, a file in a GitOps repository), so
+ * it must not carry a credential: `view` RBAC reads ConfigMaps, and the id both skips middleware
+ * (see PRERENDER_REVALIDATE_REQUEST_HEADERS) and enables draft mode. manifest.ts substitutes this
+ * placeholder for any condition value equal to the id — middleware matchers AND route-graph routes
+ * (Next gates `fallback: false` dynamic routes on a `__prerender_bypass` cookie equal to the id) —
+ * and fails the build if the id survives anywhere else in the manifest.
+ *
+ * Unmatchable AS A REGEXP, not merely unlikely: condition values are regexps evaluated anchored
+ * (`^value$`, conditionPresent), and `(?!)` fails at every position. @next/routing's route matcher
+ * (matchesCondition) additionally falls back to LITERAL equality when the regexp misses, so the
+ * placeholder embeds a newline: no HTTP/1.1 or HTTP/2 header or cookie value can carry one, which
+ * keeps that equality unreachable from the wire. Two further layers do not rely on it: the routing
+ * tier never resolves a request presenting the draft-mode cookie against a graph carrying the
+ * placeholder (routeGraphUsesPreviewPlaceholder → pool handoff), and a pool that cannot restore the
+ * id refuses to start (pool-server/index.ts) rather than serve the placeholder. Un-hydrated — the routing
+ * tier, which never holds the id, or a pool whose build produced none — a `missing` condition on
+ * it is therefore always satisfied and a `has` condition never is, i.e. middleware runs for that
+ * matcher exactly as if the header were absent. That is the fail-safe direction, and it matches
+ * what those tiers see anyway, since the header is stripped before it reaches them. Only the pool,
+ * which loads the id from its own image's prerender-manifest.json, restores it
+ * (hydratePreviewModeConditions) so its in-process revalidation and draft-mode routing keep
+ * `next start`'s behaviour; the routing tier hands draft-mode requests to it
+ * (routeGraphUsesPreviewPlaceholder).
+ */
+export const PREVIEW_MODE_ID_PLACEHOLDER = "(?!)\n__ADAPTER_K8S_PREVIEW_MODE_ID__";
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Restore the build's preview id into conditions the manifest redacted (see
+ * PREVIEW_MODE_ID_PLACEHOLDER) — middleware matchers and route-graph routes alike; both carry
+ * `has`/`missing` lists. The id is regexp-escaped because a condition value IS a regexp. Without
+ * an id the input is returned unchanged: the placeholder never matches, which keeps middleware
+ * running and keeps `has`-gated draft-mode routes closed. Returns a new array; the input is not
+ * mutated.
+ */
+export function hydratePreviewModeConditions<
+  T extends { has?: RouteHasCondition[]; missing?: RouteHasCondition[] },
+>(items: T[], previewModeId: string | undefined): T[] {
+  if (!previewModeId) return items;
+  const hydrate = (conds: RouteHasCondition[]): RouteHasCondition[] =>
+    conds.map((c) =>
+      c.value === PREVIEW_MODE_ID_PLACEHOLDER ? { ...c, value: escapeRegExp(previewModeId) } : c,
+    );
+  return items.map((m) => ({
+    ...m,
+    ...(m.has ? { has: hydrate(m.has) } : {}),
+    ...(m.missing ? { missing: hydrate(m.missing) } : {}),
+  }));
+}
+
+/** The route-graph phases that are route arrays (each route may carry `has`/`missing`). */
+export const ROUTE_GRAPH_ROUTE_PHASES = [
+  "beforeMiddleware",
+  "beforeFiles",
+  "afterFiles",
+  "dynamicRoutes",
+  "onMatch",
+  "fallback",
+] as const;
+
+/**
+ * Apply `fn` to every route array in a route graph, returning a shallow copy. Non-array phases
+ * (`rsc`, `shouldNormalizeNextData`) pass through untouched.
+ */
+export function mapRouteGraphRoutes<G extends Record<string, unknown>>(
+  graph: G,
+  fn: <T extends { has?: RouteHasCondition[]; missing?: RouteHasCondition[] }>(routes: T[]) => T[],
+): G {
+  const out: Record<string, unknown> = { ...graph };
+  for (const phase of ROUTE_GRAPH_ROUTE_PHASES) {
+    const routes = out[phase];
+    if (Array.isArray(routes)) out[phase] = fn(routes);
+  }
+  return out as G;
+}
+
+/**
+ * P1. Does the route graph gate any route on the (redacted) preview id? Next emits
+ * `has: [{type: "cookie", key: "__prerender_bypass", value: <previewModeId>}, …]` on the dynamic
+ * routes of `fallback: false` pages, so a draft-mode request may render a path that was never
+ * generated. The routing tier cannot evaluate that condition — it never holds the id — so it hands
+ * any request presenting the draft-mode cookie to the pool, which restores the id and resolves
+ * the request itself (routing-service/handler.ts).
+ */
+export function routeGraphUsesPreviewPlaceholder(graph: unknown): boolean {
+  if (!graph || typeof graph !== "object") return false;
+  for (const phase of ROUTE_GRAPH_ROUTE_PHASES) {
+    const routes = (graph as Record<string, unknown>)[phase];
+    if (!Array.isArray(routes)) continue;
+    for (const route of routes as { has?: RouteHasCondition[]; missing?: RouteHasCondition[] }[]) {
+      for (const c of [...(route.has ?? []), ...(route.missing ?? [])]) {
+        if (c.value === PREVIEW_MODE_ID_PLACEHOLDER) return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Recognized `x-mw-evaluated` verdicts that authorize the pool to skip its own middleware.
 // `ran` = matched + executed; `skip-nomatch` = middleware exists but matcher didn't match;
 // `none` = the app has no middleware. Anything else (incl. `error` / absent) ⇒ do NOT skip.
@@ -191,6 +319,20 @@ export const INTERNAL_EXECUTION_DEADLINE_HEADER = "x-adapter-k8s-execution-deadl
  */
 export const INTERNAL_DISPATCH_PROOF_HEADER = "x-internal-dispatch-proof";
 
+/**
+ * Every request header the routing tier removes before a request leaves it, and refuses to show
+ * middleware or the resolver: the dispatch vocabulary, both credential headers, Next's private
+ * request controls and the revalidation credential. Single list so the egress paths in
+ * routing-service/handler.ts (and the ingress filter in front of them) cannot drift apart.
+ */
+export const EDGE_STRIPPED_REQUEST_HEADERS: readonly string[] = [
+  ...INTERNAL_DISPATCH_HEADERS,
+  ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+  ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
+  INTERNAL_SECRET_HEADER,
+  INTERNAL_DISPATCH_PROOF_HEADER,
+];
+
 // Constant-time string compare, guarding the length side-channel (timingSafeEqual throws on
 // unequal-length buffers). Canonical home; pool-server/dispatch.ts re-exports it so the two
 // historical import sites can never drift apart.
@@ -257,9 +399,14 @@ export const PROOF_COVERED_CONTEXT_HEADERS = [
 // tier overwrites it unconditionally on every routed and continued response, so the client's own
 // bytes never reach the pool and there is nothing an attacker could swap that the edge has not
 // already replaced.
+//
+// PRERENDER_REVALIDATE_REQUEST_HEADERS are excluded from the MATCHER-derived list only because
+// proofCoveredHeaderNames already covers them for every build (and the edge must sign them as
+// absent, not as the client's wire bytes, which this list's consumers would do).
 const PROOF_EXCLUDED_MATCHER_HEADERS: ReadonlySet<string> = new Set<string>([
   ...INTERNAL_DISPATCH_HEADERS,
   ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+  ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
   INTERNAL_SECRET_HEADER,
   INTERNAL_DISPATCH_PROOF_HEADER,
   "host",
@@ -341,6 +488,14 @@ export function proofCoveredHeaderNames(buildHeaderNames?: readonly string[]): s
     ...new Set<string>([
       ...INTERNAL_DISPATCH_HEADERS,
       ...PROOF_COVERED_CONTEXT_HEADERS,
+      // P1 (SECURITY). Intrinsic, like the dispatch vocabulary — never dependent on a caller's
+      // build list: a proof-carrying request keeps Next's revalidation credential at the pool
+      // (applyIncomingRequestTrustBoundary), so an unbound value would let anyone holding one
+      // fresh proof append `x-prerender-revalidate` and have it honored. The routing tier never
+      // supplies them (it strips both on egress), so they hash as ABSENT; a cross-pool hop signs
+      // the value it actually forwards. A forged or altered value fails the proof, the request
+      // drops to untrusted, and the boundary strips the header.
+      ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
       ...(buildHeaderNames ?? []),
     ]),
   ].sort();
@@ -1701,14 +1856,7 @@ export function getRscConfig(manifest: { routeGraph?: unknown }): RscConfig | un
 /** The `routeGraph` buckets `@next/routing`'s matchRoute walks. Every entry in each of them
  * carries a `sourceRegex` that gets compiled PER REQUEST with the graph's case policy and no
  * try/catch. */
-const ROUTE_GRAPH_BUCKETS = [
-  "beforeMiddleware",
-  "beforeFiles",
-  "afterFiles",
-  "dynamicRoutes",
-  "onMatch",
-  "fallback",
-] as const;
+const ROUTE_GRAPH_BUCKETS = ROUTE_GRAPH_ROUTE_PHASES;
 
 /**
  * N40. Validate a parsed routing manifest AT BOOT and throw on anything unusable.

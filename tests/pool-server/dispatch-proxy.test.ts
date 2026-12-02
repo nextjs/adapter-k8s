@@ -120,6 +120,35 @@ describe("external-rewrite proxy hardening", () => {
     expect(upstreamContentLength).toBeUndefined();
   });
 
+  // P1 (SECURITY). An in-process `res.revalidate()` of an external-rewrite path carries the
+  // build's preview id; it must never be forwarded to a third-party origin.
+  it("never forwards Next's revalidation credential to an external origin", async () => {
+    let seen: IncomingMessage["headers"] = {};
+    const upstream = await track(
+      startServer((req, res) => {
+        seen = req.headers;
+        res.writeHead(200);
+        res.end("ok");
+      }),
+    );
+    const front = await track(
+      startFront({
+        kind: "external-rewrite",
+        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+      }),
+    );
+    await fetch(`http://127.0.0.1:${front.port}/api`, {
+      headers: {
+        "x-prerender-revalidate": "0123456789abcdef0123456789abcdef",
+        "x-prerender-revalidate-if-generated": "1",
+        "x-kept": "yes",
+      },
+    });
+    expect(seen["x-kept"]).toBe("yes");
+    expect(seen["x-prerender-revalidate"]).toBeUndefined();
+    expect(seen["x-prerender-revalidate-if-generated"]).toBeUndefined();
+  });
+
   it("restates content-length from the actual buffered body and drops transfer-encoding", async () => {
     let seen: { contentLength?: string; transferEncoding?: string; body: string } = { body: "" };
     const upstream = await track(

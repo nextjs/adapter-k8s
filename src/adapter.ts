@@ -10,6 +10,7 @@ import {
   readdir,
   lstat,
   chmod,
+  rename,
 } from "node:fs/promises";
 import {
   constants,
@@ -1472,11 +1473,17 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         );
       }
 
-      // Dump raw build context for debugging
+      // Dump raw build context for debugging. P1: it is RAW — Next's `routing` carries the
+      // build's preview id (matcher and `fallback: false` route conditions) — so, like every other
+      // secret-bearing file the adapter writes, it is owner-only (0600), and it is never part of a
+      // chart or an emit bundle.
       const debugDir = path.join(projectDir, OUTPUT_DIR(), "debug");
       await mkdir(debugDir, { recursive: true });
+      const debugDumpPath = path.join(debugDir, "build-context.json");
+      const debugDumpTmp = `${debugDumpPath}.${process.pid}.tmp`;
+      await rm(debugDumpTmp, { force: true });
       await writeFile(
-        path.join(debugDir, "build-context.json"),
+        debugDumpTmp,
         JSON.stringify(
           {
             buildId,
@@ -1516,7 +1523,11 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           null,
           2,
         ),
+        // A FRESH owner-only file renamed over the old one: rewriting an existing 0644 dump in
+        // place would put the credential into a world-readable file before any chmod ran.
+        { mode: 0o600, flag: "wx" },
       );
+      await rename(debugDumpTmp, debugDumpPath);
 
       // 1. Classify outputs into pools
       const pools = classifyIntoPools(outputs, cfg);
