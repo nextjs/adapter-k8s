@@ -14,10 +14,12 @@ import {
 } from "../../src/routing-service/protos/envoy/service/ext_proc/v3/external_processor_pb.js";
 import { mockRouting } from "../helpers/mock-outputs.js";
 import {
+  EDGE_STRIPPED_REQUEST_HEADERS,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
   MW_EVALUATED_TRUSTED,
+  PREVIEW_MODE_ID_PLACEHOLDER,
   buildProofHeaderNames,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
   verifyDispatchProof,
@@ -298,6 +300,39 @@ describe("createRequestHandler", () => {
     expect(verifyAsPool(proof!, { target: "/proxy", headers: poolViewOf(mutation) })).toBe(true);
   });
 
+  // P1 / council R2: a client that sends the revalidation credential still gets a proof the pool
+  // accepts — the edge signs the header ABSENT, which is what the pool sees after the egress strip.
+  // And re-adding it on the way to the pool breaks the proof.
+  it("signs the revalidation credential absent, matching the pool's post-strip view", async () => {
+    const previousSecret = process.env.INTERNAL_HEADER_SECRET;
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const handler = createRequestHandler(makeManifest(), null);
+    if (previousSecret === undefined) delete process.env.INTERNAL_HEADER_SECRET;
+    else process.env.INTERNAL_HEADER_SECRET = previousSecret;
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: {} },
+    } as any);
+    const response = await handler([
+      ...makeHeaders("/about"),
+      { key: "x-prerender-revalidate", value: "0123456789abcdef0123456789abcdef" },
+    ]);
+    const mutation = response.requestHeaders!.response!.headerMutation!;
+    expect(mutation.removeHeaders).toContain("x-prerender-revalidate");
+    const proof = mutation.setHeaders!.find((h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER)!
+      .header.value!;
+    expect(verifyAsPool(proof, { target: "/about", headers: poolViewOf(mutation) })).toBe(true);
+    expect(
+      verifyAsPool(proof, {
+        target: "/about",
+        headers: {
+          ...poolViewOf(mutation),
+          "x-prerender-revalidate": "0123456789abcdef0123456789abcdef",
+        },
+      }),
+    ).toBe(false);
+  });
+
   it("sets x-nextjs-ppr header for PPR routes", async () => {
     const manifest = makeManifest({
       pprRoutes: {
@@ -332,15 +367,64 @@ describe("createRequestHandler middleware invocation (Fix A)", () => {
     const response = await createRequestHandler(manifest, null)(makeHeaders("/about"));
     const mutation = response.requestHeaders!.response!.headerMutation!;
     expect(mutation.setHeaders ?? []).toEqual([]);
-    expect(new Set(mutation.removeHeaders)).toEqual(
-      new Set([
-        ...INTERNAL_DISPATCH_HEADERS,
-        ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-        INTERNAL_SECRET_HEADER,
-        INTERNAL_DISPATCH_PROOF_HEADER,
-      ]),
-    );
+    expect(new Set(mutation.removeHeaders)).toEqual(new Set(EDGE_STRIPPED_REQUEST_HEADERS));
     expect(resolveRoutes).not.toHaveBeenCalled();
+  });
+
+  // P1. The edge never holds the preview id, so it cannot evaluate Next's `fallback: false`
+  // draft-mode routes; a request presenting the draft cookie goes to the pool untrusted.
+  it("hands draft-mode requests to the pool when the route graph is gated on the preview id", async () => {
+    const manifest = makeManifest();
+    (manifest.routeGraph as any).dynamicRoutes = [
+      {
+        source: "/blog/[slug]",
+        sourceRegex: "^/blog/(?<nxtPslug>[^/]+?)(?:/)?$",
+        destination: "/blog/[slug]",
+        has: [{ type: "cookie", key: "__prerender_bypass", value: PREVIEW_MODE_ID_PLACEHOLDER }],
+      },
+    ];
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/blog/[slug]",
+      invocationTarget: { pathname: "/blog/[slug]", query: {} },
+    } as any);
+    const handler = createRequestHandler(manifest, null);
+
+    const draft = await handler([
+      ...makeHeaders("/blog/ungenerated"),
+      { key: "cookie", value: "theme=dark; __prerender_bypass=anything" },
+    ]);
+    const draftMutation = draft.requestHeaders!.response!.headerMutation!;
+    expect(draftMutation.setHeaders ?? []).toEqual([]);
+    expect(new Set(draftMutation.removeHeaders)).toEqual(new Set(EDGE_STRIPPED_REQUEST_HEADERS));
+    expect(resolveRoutes).not.toHaveBeenCalled();
+
+    // Without the cookie the edge resolves as usual.
+    await handler([...makeHeaders("/blog/x"), { key: "cookie", value: "not__prerender_bypass=1" }]);
+    expect(resolveRoutes).toHaveBeenCalledTimes(1);
+  });
+
+  // P1 (SECURITY). Next's matchers skip middleware for a request carrying the build's preview id
+  // in `x-prerender-revalidate`, and that id is every draft-mode browser's cookie value. The
+  // routing tier must neither show the header to the matcher/middleware nor forward it.
+  it("clears x-prerender-revalidate before matching and on egress", async () => {
+    let seenByResolver: Headers | undefined;
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      seenByResolver = params.headers;
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+    const handler = createRequestHandler(makeManifest(), null);
+    const response = await handler([
+      ...makeHeaders("/about"),
+      { key: "x-prerender-revalidate", value: "0123456789abcdef0123456789abcdef" },
+      { key: "x-prerender-revalidate-if-generated", value: "1" },
+    ]);
+    expect(seenByResolver?.get("x-prerender-revalidate")).toBeNull();
+    const removed = response.requestHeaders!.response!.headerMutation!.removeHeaders ?? [];
+    expect(removed).toContain("x-prerender-revalidate");
+    expect(removed).toContain("x-prerender-revalidate-if-generated");
   });
 
   it("invokes a web-adapter-shaped middleware with { handler, request, page } (not the wrong { request } shape)", async () => {
