@@ -1,8 +1,86 @@
 // src/build/secrets.ts
+import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import {
+  appendFileSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
+
+const OPERATOR_KEY_REL_PATH = ".k8s-adapter/internal-secret.key";
+// Generated keys are 32 random bytes encoded as 64 hex chars. Accept any >=32-char
+// printable non-whitespace key (and reject short/trivial values or whitespace-corrupted files)
+// so hand-provisioned high-entropy keys keep working while weak/planted strings are refused.
+const VALID_OPERATOR_KEY_RE = /^[\x21-\x7e]{32,512}$/;
+
+/**
+ * Returns true if `relPath` is tracked in the Git index for `projectDir`.
+ * Returns false if `projectDir` is not inside a Git repo, `git` is unavailable,
+ * or the file is untracked.
+ */
+function isGitTrackedFile(projectDir: string, relPath: string): boolean {
+  try {
+    execFileSync("git", ["ls-files", "--error-unmatch", "--", relPath], {
+      cwd: projectDir,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate that `.k8s-adapter` and `.k8s-adapter/internal-secret.key` are neither Git-tracked
+ * nor symlinks / special files (CWE-345). Throws before reading, writing, or chmodding.
+ */
+export function assertSafeOperatorKeyPath(projectDir: string): string {
+  const stateDir = path.join(projectDir, ".k8s-adapter");
+  const keyPath = path.join(stateDir, "internal-secret.key");
+
+  if (isGitTrackedFile(projectDir, OPERATOR_KEY_REL_PATH)) {
+    throw new Error(
+      `[adapter-k8s] Refusing to use Git-tracked operator key "${OPERATOR_KEY_REL_PATH}". ` +
+        `A source-controlled operator key lets anyone with repo access derive every per-build ` +
+        `internal dispatch secret. Remove it from Git (` +
+        `\`git rm --cached ${OPERATOR_KEY_REL_PATH}\`), delete and rotate the key file, or ` +
+        `supply ADAPTER_K8S_INTERNAL_SECRET_KEY from a CI secret store.`,
+    );
+  }
+
+  let stateDirStat: ReturnType<typeof lstatSync> | undefined;
+  try {
+    stateDirStat = lstatSync(stateDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (stateDirStat && (stateDirStat.isSymbolicLink() || !stateDirStat.isDirectory())) {
+    throw new Error(
+      `[adapter-k8s] Refusing to use operator state directory "${stateDir}": ` +
+        `expected a real directory, not a symlink or non-directory.`,
+    );
+  }
+
+  let keyStat: ReturnType<typeof lstatSync> | undefined;
+  try {
+    keyStat = lstatSync(keyPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  if (keyStat && (keyStat.isSymbolicLink() || !keyStat.isFile())) {
+    throw new Error(
+      `[adapter-k8s] Refusing to read or modify operator key "${keyPath}": ` +
+        `expected a regular file, not a symlink or special file.`,
+    );
+  }
+
+  return keyPath;
+}
 
 // Internal dispatch secret (routing service ↔ pools). N50 (review #20): emit.helm.ts used
 // to mint `randomBytes(32)` on every render because nothing passed a value, so re-emitting
@@ -69,21 +147,55 @@ export async function deriveInternalSecret(
   const envKey = process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
   let key: string | undefined = envKey && envKey.length > 0 ? envKey : undefined;
   if (key === undefined) {
-    const keyPath = path.join(projectDir, ".k8s-adapter", "internal-secret.key");
-    if (existsSync(keyPath)) {
-      key = readFileSync(keyPath, "utf-8").trim();
+    const keyPath = assertSafeOperatorKeyPath(projectDir);
+    const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+
+    let existingKey: string | undefined;
+    try {
+      const fh = await open(keyPath, fsConstants.O_RDONLY | noFollow);
+      try {
+        const stat = await fh.stat();
+        if (!stat.isFile()) {
+          throw new Error(
+            `[adapter-k8s] Refusing to read operator key "${keyPath}": not a regular file.`,
+          );
+        }
+        existingKey = (await fh.readFile("utf-8")).trim();
+        if (existingKey.length > 0) {
+          if (!VALID_OPERATOR_KEY_RE.test(existingKey)) {
+            throw new Error(
+              `[adapter-k8s] Invalid operator key in "${keyPath}": expected a high-entropy key ` +
+                `(at least 32 printable non-whitespace characters, e.g. 64 hex chars). Delete the ` +
+                `file to mint a fresh 256-bit key, or set ADAPTER_K8S_INTERNAL_SECRET_KEY.`,
+            );
+          }
+          // Tighten pre-existing loose permissions via the already-opened O_NOFOLLOW fd (no TOCTOU).
+          await fh.chmod(0o600);
+        }
+      } finally {
+        await fh.close();
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-    if (key === undefined || key.length === 0) {
+
+    if (existingKey !== undefined && existingKey.length > 0) {
+      key = existingKey;
+    } else {
       key = randomBytes(32).toString("hex");
       await mkdir(path.dirname(keyPath), { recursive: true });
-      await writeFile(keyPath, key, { encoding: "utf-8", mode: 0o600 });
+      // Re-verify parent dir & key path before writing; open with O_NOFOLLOW so a symlink cannot
+      // redirect key creation or chmod onto another file.
+      assertSafeOperatorKeyPath(projectDir);
+      const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | noFollow;
+      const fh = await open(keyPath, flags, 0o600);
+      try {
+        await fh.writeFile(key, "utf-8");
+        await fh.chmod(0o600);
+      } finally {
+        await fh.close();
+      }
     }
-    // writeFile's mode applies at CREATION only — a pre-existing key file (restored from a
-    // loose backup, extracted from a tarball that dropped modes, hand-created empty) keeps
-    // its mode, and the key then sits readable by every local user for the lifetime of
-    // every deploy. Tighten unconditionally; deploy.ts's valkey-secret write pairs
-    // writeFileSync+chmodSync for the same reason.
-    await chmod(keyPath, 0o600);
   }
   return createHmac("sha256", key).update(`${releaseName}\0${buildId}`).digest("hex");
 }

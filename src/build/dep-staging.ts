@@ -5,6 +5,11 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { targetPlatform, type TargetPlatform } from "../target-platform.js";
 import { ADAPTER_MODULE_DIR } from "./config-loader.js";
+import {
+  assertCanonicalSourceAllowed,
+  assertSafeDirectoryTree,
+  type StageFileOptions,
+} from "./staging.js";
 
 export type StageFileFn = (
   projectDir: string,
@@ -13,6 +18,7 @@ export type StageFileFn = (
   poolName: string,
   isShared?: boolean,
   stageDirOverride?: string,
+  options?: StageFileOptions,
 ) => Promise<void>;
 
 // Resolve a dependency's directory. The preferred resolution root depends on who OWNS the
@@ -43,15 +49,51 @@ export function resolveDepDir(
   return undefined;
 }
 
+export interface ResolveExternalsOptions {
+  projectDir?: string;
+  allowedSourceRoots?: readonly string[];
+}
+
 // Resolve and copy .next/node_modules/ — Turbopack creates symlinks to
 // real node_modules packages. Docker COPY doesn't follow symlinks outside
 // the build context, so we resolve each symlink and copy the real content.
-export async function resolveAndCopyExternals(src: string, dest: string): Promise<void> {
+export async function resolveAndCopyExternals(
+  src: string,
+  dest: string,
+  options?: ResolveExternalsOptions,
+): Promise<void> {
   if (!existsSync(src)) return;
+  const resolvedProjectDir = path.resolve(options?.projectDir ?? path.resolve(src, "..", ".."));
+  const realProjectDir = await realpath(resolvedProjectDir).catch(() => resolvedProjectDir);
+  const approvedRoots = new Set<string>([realProjectDir]);
+  for (const root of options?.allowedSourceRoots ?? []) {
+    const resolved = path.resolve(root);
+    approvedRoots.add(await realpath(resolved).catch(() => resolved));
+  }
+  const envRoots = process.env.ADAPTER_K8S_ALLOWED_ASSET_ROOTS;
+  if (envRoots) {
+    for (const raw of envRoots.split(path.delimiter)) {
+      const trimmed = raw.trim();
+      if (trimmed && path.isAbsolute(trimmed)) {
+        approvedRoots.add(await realpath(trimmed).catch(() => path.resolve(trimmed)));
+      }
+    }
+  }
+  const canonicalRoots = [...approvedRoots];
+
   // Always rebuild — previous builds may have left stale symlinks
   if (existsSync(dest)) await rm(dest, { recursive: true, force: true });
   await mkdir(dest, { recursive: true });
 
+  await resolveAndCopyExternalsInner(src, dest, realProjectDir, canonicalRoots);
+}
+
+async function resolveAndCopyExternalsInner(
+  src: string,
+  dest: string,
+  realProjectDir: string,
+  approvedRoots: readonly string[],
+): Promise<void> {
   const entries = await readdir(src);
 
   for (const entry of entries) {
@@ -77,8 +119,11 @@ export async function resolveAndCopyExternals(src: string, dest: string): Promis
             `Delete the dist directory and re-run \`next build\`.`,
         );
       }
+      // CWE-59: validate canonical symlink target and every nested entry before dereferencing.
+      assertCanonicalSourceAllowed(srcEntry, realTarget, realProjectDir, approvedRoots);
       const targetStat = statSync(realTarget);
       if (targetStat.isDirectory()) {
+        await assertSafeDirectoryTree(realTarget, realTarget, realProjectDir, approvedRoots);
         await cp(realTarget, destEntry, {
           recursive: true,
           dereference: true,
@@ -89,9 +134,12 @@ export async function resolveAndCopyExternals(src: string, dest: string): Promis
       }
     } else if (stat.isDirectory()) {
       // Recurse into scoped package directories (e.g., @opentelemetry/)
-      await resolveAndCopyExternals(srcEntry, destEntry);
+      await mkdir(destEntry, { recursive: true });
+      await resolveAndCopyExternalsInner(srcEntry, destEntry, realProjectDir, approvedRoots);
     } else {
-      await copyFile(srcEntry, destEntry, constants.COPYFILE_FICLONE);
+      const realFile = await realpath(srcEntry).catch(() => srcEntry);
+      assertCanonicalSourceAllowed(srcEntry, realFile, realProjectDir, approvedRoots);
+      await copyFile(realFile, destEntry, constants.COPYFILE_FICLONE);
     }
   }
 }
@@ -210,6 +258,7 @@ async function stagePackageTree(
       poolName,
       isShared,
       stageDirOverride,
+      { trustResolvedPackageRoot: true },
     );
     let deps: string[] = [];
     try {
@@ -424,7 +473,9 @@ export async function stageSharpRuntimePackagesWith(
     existsSync(sharpJsDir)
   ) {
     for (const { pkg, dir } of resolved) {
-      await stageFileFn(projectDir, dir!, `node_modules/${pkg}`, poolName, isShared);
+      await stageFileFn(projectDir, dir!, `node_modules/${pkg}`, poolName, isShared, undefined, {
+        trustResolvedPackageRoot: true,
+      });
     }
     // The version-skew killer (canary.97): stage the APP's sharp JS + its runtime dep tree
     // next to the binaries it was installed with. pool-server.cjs marks sharp external.

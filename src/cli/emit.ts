@@ -29,6 +29,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { gitopsDirName, infrastructurePath, outputDirName } from "./infrastructure-validation.js";
+import { assertSafeOperatorKeyPath } from "../build/secrets.js";
 import { execCapture, execOrThrow, EXEC_TIMEOUTS, type ExecCaptureResult } from "./exec.js";
 import {
   renderCutoverJob,
@@ -697,15 +698,18 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   if (secretsMode === "inline" || secretsMode === "sops") {
     const envKey = process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
     const keyFile = path.join(projectDir, ".k8s-adapter", "internal-secret.key");
-    if (!(envKey && envKey.length > 0) && !existsSync(keyFile)) {
-      throw new Error(
-        `--secrets ${secretsMode} embeds the internal dispatch secret in the bundle, so its ` +
-          `key source must be STABLE across emits — but neither ` +
-          `ADAPTER_K8S_INTERNAL_SECRET_KEY nor ${keyFile} exists, and the build would mint ` +
-          `a fresh random key (deriveInternalSecret), giving every re-emit of the same ` +
-          `build a different secret. Set ADAPTER_K8S_INTERNAL_SECRET_KEY (CI: from the CI ` +
-          `secret store) or restore the gitignored key file, then re-run.`,
-      );
+    if (!(envKey && envKey.length > 0)) {
+      if (!existsSync(keyFile)) {
+        throw new Error(
+          `--secrets ${secretsMode} embeds the internal dispatch secret in the bundle, so its ` +
+            `key source must be STABLE across emits — but neither ` +
+            `ADAPTER_K8S_INTERNAL_SECRET_KEY nor ${keyFile} exists, and the build would mint ` +
+            `a fresh random key (deriveInternalSecret), giving every re-emit of the same ` +
+            `build a different secret. Set ADAPTER_K8S_INTERNAL_SECRET_KEY (CI: from the CI ` +
+            `secret store) or restore the gitignored key file, then re-run.`,
+        );
+      }
+      assertSafeOperatorKeyPath(projectDir);
     }
   }
 

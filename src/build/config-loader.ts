@@ -192,8 +192,9 @@ export function deriveReleaseName(projectDir: string): string {
 }
 
 // A user may paste a URL ("https://App.Example.com/path") where a hostname is expected;
-// Next's allowedOrigins matches host[:port] values (globs allowed — gateway wildcards like
-// `*.example.com` pass through). Scheme and path are stripped, the host lowercased.
+// scheme and path are stripped and the host is lowercased. Callers that populate
+// `experimental.serverActions.allowedOrigins` must still filter wildcards (`*.example.com`)
+// so a wildcard gateway listener never widens Server Action CSRF trust to sibling subdomains.
 export function normalizeDeploymentHost(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const host = value

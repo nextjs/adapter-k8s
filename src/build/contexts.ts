@@ -167,7 +167,15 @@ export async function stagePoolContexts(
           `from your app (it is a dependency of @next-community/adapter-k8s).`,
       );
     }
-    await stageFile(projectDir, nextRoutingDir, "node_modules/@next/routing", poolName, isShared);
+    await stageFile(
+      projectDir,
+      nextRoutingDir,
+      "node_modules/@next/routing",
+      poolName,
+      isShared,
+      undefined,
+      { trustResolvedPackageRoot: true },
+    );
 
     // The registered incremental cache handler. Next resolves `next.config.cacheHandler`
     // at runtime relative to the app root, so the image must carry it at the same
@@ -187,6 +195,8 @@ export async function stagePoolContexts(
         ".k8s-adapter/cache-handler.cjs",
         poolName,
         isShared,
+        undefined,
+        { allowAdapterCacheHandler: true },
       );
     }
 
@@ -270,7 +280,9 @@ export async function stagePoolContexts(
             `initialization). Ensure "next" is installed and resolvable from your app.`,
         );
       }
-      await stageFile(projectDir, nextPkgDir, "node_modules/next", "shared", true);
+      await stageFile(projectDir, nextPkgDir, "node_modules/next", "shared", true, undefined, {
+        trustResolvedPackageRoot: true,
+      });
     }
     if (existsSync(sharedNextDir)) {
       const prunedNext = await pruneNextRuntimePackage(sharedNextDir, {
@@ -455,7 +467,10 @@ export async function stagePoolContexts(
       const nextNodeModules = path.join(distDir, "node_modules");
       if (existsSync(nextNodeModules)) {
         const dest = path.join(projectDir, poolStageDir, distDirRel, "node_modules");
-        await resolveAndCopyExternals(nextNodeModules, dest);
+        await resolveAndCopyExternals(nextNodeModules, dest, {
+          projectDir,
+          allowedSourceRoots: [projectDir, repoRoot],
+        });
         // …and each external's OWN dependency tree from the app's node_modules — the
         // copies still resolve bare specifiers at runtime (see stageExternalsDependencies).
         await stageExternalsDependenciesWith(stageFile, projectDir, nextNodeModules, poolName);
@@ -475,7 +490,9 @@ export async function stagePoolContexts(
             `initialization). Ensure "next" is installed and resolvable from your app.`,
         );
       }
-      await stageFile(projectDir, nextPkgDir, "node_modules/next", poolName);
+      await stageFile(projectDir, nextPkgDir, "node_modules/next", poolName, false, undefined, {
+        trustResolvedPackageRoot: true,
+      });
       const prunedNext = await pruneNextRuntimePackage(
         path.join(projectDir, poolStageDir, "node_modules", "next"),
         { keepSourceMaps: keepRuntimeSourceMaps },
@@ -642,6 +659,7 @@ export async function stagePoolContexts(
 
 export interface StageRoutingServiceContextOptions {
   projectDir: string;
+  repoRoot?: string;
   distDir: string;
   distDirRel: string;
   buildId: string;
@@ -657,6 +675,7 @@ export async function stageRoutingServiceContext(
 ): Promise<void> {
   const {
     projectDir,
+    repoRoot = projectDir,
     distDir,
     distDirRel,
     buildId,
@@ -709,6 +728,7 @@ export async function stageRoutingServiceContext(
       "routing-service",
       false,
       routingServiceContextRoot,
+      { trustResolvedPackageRoot: true },
     );
   }
 
@@ -761,7 +781,10 @@ export async function stageRoutingServiceContext(
     const nextNodeModules = path.join(distDir, "node_modules");
     const nextNodeModulesDest = path.join(routingServiceContextRoot, distDirRel, "node_modules");
     if (existsSync(nextNodeModules)) {
-      await resolveAndCopyExternals(nextNodeModules, nextNodeModulesDest);
+      await resolveAndCopyExternals(nextNodeModules, nextNodeModulesDest, {
+        projectDir,
+        allowedSourceRoots: [projectDir, repoRoot],
+      });
       // Same externals-dependency rule as the pool contexts (node middleware may pull
       // in instrumentation-adjacent externals through its bundle).
       await stageExternalsDependenciesWith(

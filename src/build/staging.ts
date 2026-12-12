@@ -1,9 +1,9 @@
 // src/build/staging.ts
 import { constants, existsSync, statSync } from "node:fs";
-import { copyFile, cp, mkdir, realpath } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { StaticAssetEntry } from "../types.js";
-import { OUTPUT_DIR } from "./config-loader.js";
+import { ADAPTER_MODULE_DIR, OUTPUT_DIR } from "./config-loader.js";
 
 export interface StagingFailure {
   source: string;
@@ -11,7 +11,189 @@ export interface StagingFailure {
   message: string;
 }
 
+export interface StageFileOptions {
+  /**
+   * Set ONLY by adapter/dep-staging callers when copying a package directory explicitly resolved
+   * via `createRequire.resolve("<pkg>/package.json")`. Still validates every nested symlink inside
+   * that package directory and blocks `.k8s-adapter/` operator state/secrets.
+   */
+  trustResolvedPackageRoot?: boolean;
+  /**
+   * Permit staging `.k8s-adapter/cache-handler.cjs` (the adapter-generated incremental cache
+   * handler). Every other path under `.k8s-adapter/` (including `internal-secret.key`, deploy
+   * state, rendered secrets, and chart outputs) stays blocked.
+   */
+  allowAdapterCacheHandler?: boolean;
+}
+
+export interface BuildStagerOptions {
+  /** Additional canonical source roots permitted for traced assets (e.g. monorepo `repoRoot`). */
+  allowedSourceRoots?: readonly string[];
+}
+
 const EXTERNAL_ASSET_DIR = ".adapter-k8s-external";
+const ADAPTER_PACKAGE_ROOT = path.resolve(ADAPTER_MODULE_DIR, "..");
+
+function isPathWithin(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(root + path.sep);
+}
+
+/**
+ * Operator state under `<projectDir>/.k8s-adapter/` holds secret key material
+ * (`internal-secret.key`), rendered inline Secret manifests, and deploy state. Never allow
+ * traced assets or symlinks to copy anything from that directory into pushed images (except the
+ * explicit adapter-generated `.k8s-adapter/cache-handler.cjs` runtime bundle when opted in).
+ */
+export function isBlockedOperatorStatePath(
+  realProjectDir: string,
+  realSource: string,
+  allowAdapterCacheHandler = false,
+): boolean {
+  const stateDir = path.join(realProjectDir, ".k8s-adapter");
+  if (!isPathWithin(stateDir, realSource)) return false;
+  if (allowAdapterCacheHandler && realSource === path.join(stateDir, "cache-handler.cjs")) {
+    return false;
+  }
+  return true;
+}
+
+function hasPackageStoreSegment(canonicalPath: string): boolean {
+  const segments = canonicalPath.split(path.sep);
+  return segments.some(
+    (seg) => seg === "node_modules" || seg === ".pnpm" || seg === ".yarn" || seg === "pnpm-store",
+  );
+}
+
+function isInsideApprovedNodeModules(absPath: string, approvedRoots: readonly string[]): boolean {
+  for (const root of approvedRoots) {
+    if (!isPathWithin(root, absPath)) continue;
+    const rel = path.relative(root, absPath);
+    if (rel.split(path.sep).includes("node_modules")) return true;
+  }
+  return false;
+}
+
+function parseEnvAllowedAssetRoots(): string[] {
+  const raw = process.env.ADAPTER_K8S_ALLOWED_ASSET_ROOTS;
+  if (!raw) return [];
+  return raw
+    .split(path.delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && path.isAbsolute(entry));
+}
+
+async function resolveCanonicalRoots(roots: readonly string[]): Promise<string[]> {
+  const out = new Set<string>();
+  for (const root of roots) {
+    const resolved = path.resolve(root);
+    const canonical = await realpath(resolved).catch(() => resolved);
+    out.add(canonical);
+  }
+  return [...out];
+}
+
+/**
+ * Verify that `realSource` is safe to copy into a Docker build context (CWE-59):
+ * 1. Never allow `.k8s-adapter/` operator state/secrets (e.g. `internal-secret.key`).
+ * 2. Require canonical `realSource` to reside within approved project/repo/adapter/allowlisted
+ *    roots — or, for symlinks inside an approved `node_modules/` tree (pnpm/yarn stores),
+ *    within a canonical package-store directory.
+ */
+export function assertCanonicalSourceAllowed(
+  absSource: string,
+  realSource: string,
+  realProjectDir: string,
+  approvedRoots: readonly string[],
+  options?: StageFileOptions,
+): void {
+  if (isBlockedOperatorStatePath(realProjectDir, realSource, options?.allowAdapterCacheHandler)) {
+    throw new Error(
+      `[adapter-k8s] Refusing to stage operator state or secret file "${absSource}" ` +
+        `(canonical: "${realSource}") into a Docker build context. Files under .k8s-adapter/ ` +
+        `must never be packaged into runtime images.`,
+    );
+  }
+  if (options?.trustResolvedPackageRoot) return;
+  if (approvedRoots.some((root) => isPathWithin(root, realSource))) return;
+  if (isInsideApprovedNodeModules(absSource, approvedRoots) && hasPackageStoreSegment(realSource)) {
+    return;
+  }
+  throw new Error(
+    `[adapter-k8s] Refusing to stage "${absSource}" (canonical: "${realSource}"): target ` +
+      `resolves outside the approved project and tracing roots. Symlinks or traced assets ` +
+      `pointing to arbitrary build-host files cannot be packaged into runtime images. Set ` +
+      `ADAPTER_K8S_ALLOWED_ASSET_ROOTS only for explicitly trusted external directories.`,
+  );
+}
+
+/**
+ * Recursively validate every entry (and every symlink target) inside a directory before
+ * `cp(..., { recursive: true, dereference: true })` runs, so a nested symlink can never escape
+ * approved roots or exfiltrate `.k8s-adapter/` secrets into pushed images.
+ */
+export async function assertSafeDirectoryTree(
+  dirPath: string,
+  realDirRoot: string,
+  realProjectDir: string,
+  approvedRoots: readonly string[],
+  allowAdapterCacheHandler = false,
+  visited: Set<string> = new Set(),
+): Promise<void> {
+  if (visited.has(realDirRoot)) return;
+  visited.add(realDirRoot);
+  const treeRoots = approvedRoots.includes(realDirRoot)
+    ? approvedRoots
+    : [...approvedRoots, realDirRoot];
+  const entries = await readdir(dirPath);
+  for (const entry of entries) {
+    const entryPath = path.join(dirPath, entry);
+    const entryLstat = await lstat(entryPath);
+    if (entryLstat.isSymbolicLink()) {
+      const realTarget = await realpath(entryPath).catch(() => null);
+      if (realTarget === null) {
+        throw new Error(
+          `[adapter-k8s] Refusing to stage dangling symlink "${entryPath}" inside "${dirPath}".`,
+        );
+      }
+      assertCanonicalSourceAllowed(entryPath, realTarget, realProjectDir, treeRoots, {
+        allowAdapterCacheHandler,
+      });
+      const targetStat = statSync(realTarget);
+      if (targetStat.isDirectory()) {
+        await assertSafeDirectoryTree(
+          realTarget,
+          realTarget,
+          realProjectDir,
+          treeRoots,
+          allowAdapterCacheHandler,
+          visited,
+        );
+      }
+    } else if (entryLstat.isDirectory()) {
+      const realSub = await realpath(entryPath).catch(() => entryPath);
+      if (isBlockedOperatorStatePath(realProjectDir, realSub, allowAdapterCacheHandler)) {
+        throw new Error(
+          `[adapter-k8s] Refusing to stage operator state directory "${entryPath}" into a Docker build context.`,
+        );
+      }
+      await assertSafeDirectoryTree(
+        entryPath,
+        realSub,
+        realProjectDir,
+        treeRoots,
+        allowAdapterCacheHandler,
+        visited,
+      );
+    } else {
+      const realEntry = await realpath(entryPath).catch(() => entryPath);
+      if (isBlockedOperatorStatePath(realProjectDir, realEntry, allowAdapterCacheHandler)) {
+        throw new Error(
+          `[adapter-k8s] Refusing to stage operator state or secret file "${entryPath}" into a Docker build context.`,
+        );
+      }
+    }
+  }
+}
 
 function escapesContext(relPath: string): boolean {
   const normalized = path.normalize(relPath);
@@ -96,6 +278,26 @@ export class BuildStager {
   readonly stagingFailures: StagingFailure[] = [];
 
   private readonly rebasedAssetWarnings = new Set<string>();
+  private readonly extraAllowedSourceRoots: readonly string[];
+
+  constructor(options?: BuildStagerOptions) {
+    this.extraAllowedSourceRoots = options?.allowedSourceRoots ?? [];
+  }
+
+  private async approvedSourceRoots(projectDir: string): Promise<{
+    realProjectDir: string;
+    approvedRoots: string[];
+  }> {
+    const resolvedProject = path.resolve(projectDir);
+    const realProjectDir = await realpath(resolvedProject).catch(() => resolvedProject);
+    const approvedRoots = await resolveCanonicalRoots([
+      realProjectDir,
+      ADAPTER_PACKAGE_ROOT,
+      ...this.extraAllowedSourceRoots,
+      ...parseEnvAllowedAssetRoots(),
+    ]);
+    return { realProjectDir, approvedRoots };
+  }
 
   reset(): void {
     this.stagedPaths.clear();
@@ -183,6 +385,7 @@ export class BuildStager {
     poolName: string,
     isShared: boolean = false,
     stageDirOverride?: string,
+    options?: StageFileOptions,
   ): Promise<void> {
     const absSource = path.isAbsolute(sourcePath)
       ? sourcePath
@@ -203,6 +406,12 @@ export class BuildStager {
     if (!existsSync(absSource)) return;
 
     const realSource = await realpath(absSource).catch(() => absSource);
+    const { realProjectDir, approvedRoots } = await this.approvedSourceRoots(projectDir);
+    // Security containment (CWE-59): verify canonical source stays within approved project/repo
+    // roots and never stages `.k8s-adapter/` operator state/secrets. Throws immediately rather
+    // than collecting into stagingFailures so provenance violations always fail closed.
+    assertCanonicalSourceAllowed(absSource, realSource, realProjectDir, approvedRoots, options);
+
     // If destination already exists, check if it's the same as source
     if (existsSync(absDest)) {
       const realDest = await realpath(absDest).catch(() => absDest);
@@ -214,19 +423,30 @@ export class BuildStager {
       return;
     }
 
+    const sourceStat = statSync(realSource);
+    if (sourceStat.isDirectory()) {
+      // Validate every nested entry & symlink target BEFORE `cp(..., { dereference: true })` runs.
+      await assertSafeDirectoryTree(
+        realSource,
+        realSource,
+        realProjectDir,
+        approvedRoots,
+        options?.allowAdapterCacheHandler ?? false,
+      );
+    }
+
     try {
       await mkdir(path.dirname(absDest), { recursive: true });
 
-      const sourceStat = statSync(absSource);
       if (sourceStat.isDirectory()) {
         // dereference: true is required to pull in symlinked node_modules content
-        await cp(absSource, absDest, {
+        await cp(realSource, absDest, {
           recursive: true,
           dereference: true,
           mode: constants.COPYFILE_FICLONE,
         });
       } else {
-        await copyFile(absSource, absDest, constants.COPYFILE_FICLONE);
+        await copyFile(realSource, absDest, constants.COPYFILE_FICLONE);
       }
       // Mark done only AFTER a successful copy. Marking it up front meant a FAILED
       // destination was permanently recorded as staged, so a later call for the same dest
@@ -261,7 +481,9 @@ export class BuildStager {
         if (typeof absAsset !== "string") continue;
         const relDest = this.assetDestPath(projectDir, relAsset, absAsset);
         if (isReservedContextDest(relDest)) continue; // see isReservedContextDest
-        await this.stageFile(projectDir, absAsset, relDest, poolName, isShared, stageDirOverride);
+        await this.stageFile(projectDir, absAsset, relDest, poolName, isShared, stageDirOverride, {
+          allowAdapterCacheHandler: true,
+        });
       }
     }
   }

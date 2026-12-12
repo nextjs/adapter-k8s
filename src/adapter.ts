@@ -53,7 +53,7 @@ import {
   stagePoolContexts,
   stageRoutingServiceContext,
 } from "./build/contexts.js";
-import { BuildStager, prerenderSiblingFiles } from "./build/staging.js";
+import { BuildStager, prerenderSiblingFiles, type StageFileOptions } from "./build/staging.js";
 
 export {
   BuildStager,
@@ -92,6 +92,7 @@ export async function stageFile(
   poolName: string,
   isShared: boolean = false,
   stageDirOverride?: string,
+  options?: StageFileOptions,
 ): Promise<void> {
   return defaultStager.stageFile(
     projectDir,
@@ -100,6 +101,7 @@ export async function stageFile(
     poolName,
     isShared,
     stageDirOverride,
+    options,
   );
 }
 
@@ -353,14 +355,35 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         const allowedOrigins = new Set<string>(
           nextConfig.experimental?.serverActions?.allowedOrigins ?? [],
         );
+        const addExactDeploymentOrigin = (raw: string | undefined, sourceLabel: string) => {
+          const normalized = normalizeDeploymentHost(raw);
+          if (!normalized) return;
+          // CWE-352: never auto-promote wildcard hostnames (e.g. `*.example.com`) into
+          // `experimental.serverActions.allowedOrigins`. Next.js matches wildcard patterns in
+          // `allowedOrigins`, which would grant Server Action CSRF trust to every sibling
+          // subdomain (preview environments, user-content subdomains, etc.). Operators who
+          // genuinely need cross-origin Server Actions on specific subdomains must list those
+          // exact origins explicitly in `next.config`.
+          if (normalized.includes("*")) {
+            console.warn(
+              `[adapter-k8s] Skipping wildcard ${sourceLabel} "${normalized}" when auto-populating ` +
+                `experimental.serverActions.allowedOrigins to prevent sibling-subdomain Server Action ` +
+                `CSRF. Add explicit exact hostnames to next.config.experimental.serverActions.allowedOrigins ` +
+                `if cross-origin Server Actions are required.`,
+            );
+            return;
+          }
+          allowedOrigins.add(normalized);
+        };
         // Server Actions compare Origin vs Host, and every provider serves the app on its
         // gateway hosts — so this is provider-independent, not a GKE detail.
         for (const host of providerGatewayHosts(cfg)) {
-          const normalized = normalizeDeploymentHost(host.hostname);
-          if (normalized) allowedOrigins.add(normalized);
+          addExactDeploymentOrigin(host.hostname, "gateway host");
         }
-        const envHost = normalizeDeploymentHost(process.env.ADAPTER_K8S_DEPLOYMENT_HOST);
-        if (envHost) allowedOrigins.add(envHost);
+        addExactDeploymentOrigin(
+          process.env.ADAPTER_K8S_DEPLOYMENT_HOST,
+          "ADAPTER_K8S_DEPLOYMENT_HOST",
+        );
         const existingServerActions = nextConfig.experimental?.serverActions ?? {};
         // Deliberately NOT experimental.trustHostHeader, though the aws reference adapter sets
         // it: it is baked into the build via define-env.ts, so its blast radius is the whole
@@ -504,7 +527,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Isolated per-build staging state (stagedPaths, stagingFailures, rebasedAssetWarnings)
       // so sequential or concurrent builds in the same process never leak state or failures.
-      const stager = new BuildStager();
+      const stager = new BuildStager({ allowedSourceRoots: [projectDir, repoRoot] });
 
       // Config and release name are needed by the collision guard below (and the
       // rest of the build); resolve them before any artifact is touched.
@@ -1037,6 +1060,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       if (!skipStaging) {
         await stageRoutingServiceContext({
           projectDir,
+          repoRoot,
           distDir,
           distDirRel,
           buildId,
