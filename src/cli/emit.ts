@@ -32,11 +32,14 @@ import { gitopsDirName, infrastructurePath, outputDirName } from "./infrastructu
 import { assertSafeOperatorKeyPath } from "../build/secrets.js";
 import { execCapture, execOrThrow, EXEC_TIMEOUTS, type ExecCaptureResult } from "./exec.js";
 import {
+  emitMetadataConfigMapName,
   renderCutoverJob,
   renderCutoverRbac,
   renderEmitMetadataConfigMap,
 } from "../emit/templates/cutover-job.js";
+import { compositionPlanConfigMapName } from "../emit/templates/composition-plan-configmap.js";
 import { internalSecretName, legacyInternalSecretName } from "../emit/templates/internal-secret.js";
+import { routeExtJobName } from "../emit/templates/route-ext-update-job.js";
 import { renderLifecycleServiceAccountAdmission } from "../emit/templates/service-account-admission.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { sanitizeForTerminal } from "./terminal.js";
@@ -51,7 +54,9 @@ import {
   assertSafeImageRegistry,
   assertSafeNamespace,
   assertSafeSecretName,
+  poolResourceNames,
   resolveK8sNamespace,
+  routingManifestSnapshotName,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
 import {
@@ -1230,14 +1235,9 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       }
     }
     const hasRetentionCleanup = chartFiles.includes("templates/retention-cleanup.yaml");
-    if (hasRetentionCleanup && previousBuildId && previousBuildId !== buildId) {
-      values.retention = {
-        ...(values.retention as Record<string, unknown> | undefined),
-        scaleTargets: pools.map((pool) =>
-          sanitizeK8sName(`${releaseName}-${pool}-${previousBuildId}`),
-        ),
-      };
-    }
+    // CWE-266 (M2): never pre-populate `values.retention.scaleTargets` with `previousBuildId`
+    // in a pre-cutover bundle, because `previousBuildId` is still the live serving build until
+    // cutover completes. Leave `scaleTargets: []` at sync time.
     const valuesPath = path.join(stageDir, "values", "values.yaml");
     writeFileSync(valuesPath, header + JSON.stringify(values, null, 2));
 
@@ -1302,6 +1302,44 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         ...pools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}`)),
         ...(jobMetadata.hasPortableOrigin ? [sanitizeK8sName(`${releaseName}-origin`)] : []),
       ];
+      const currentPoolNames = pools.map((pool) => poolResourceNames(releaseName, pool, buildId));
+      const previousPoolNames =
+        previousBuildId && previousBuildId !== buildId
+          ? pools.map((pool) => poolResourceNames(releaseName, pool, previousBuildId))
+          : [];
+      const knownScaleDeploymentNames = [
+        ...currentPoolNames.map((r) => r.deployment),
+        ...previousPoolNames.map((r) => r.deployment),
+      ];
+      const knownDeletableDeploymentNames = previousPoolNames.map((r) => r.deployment);
+      const knownDeletableServiceNames = previousPoolNames.map((r) => r.deployment);
+      const knownHpaNames = [
+        ...currentPoolNames.map((r) => r.hpa),
+        ...previousPoolNames.map((r) => r.hpa),
+      ];
+      const knownConfigMapNames = [
+        sanitizeK8sName(`${releaseName}-adapter-state`),
+        routingManifestSnapshotName(releaseName, buildId),
+        compositionPlanConfigMapName(releaseName, buildId),
+        emitMetadataConfigMapName(releaseName, buildId),
+        ...(previousBuildId && previousBuildId !== buildId
+          ? [
+              routingManifestSnapshotName(releaseName, previousBuildId),
+              compositionPlanConfigMapName(releaseName, previousBuildId),
+              emitMetadataConfigMapName(releaseName, previousBuildId),
+            ]
+          : []),
+      ];
+      const knownDeletableJobNames =
+        jobMetadata.hasRouteExtJob && previousBuildId && previousBuildId !== buildId
+          ? [routeExtJobName(releaseName, previousBuildId)]
+          : [];
+      const defaultPoolDigest = imageDigests[defaultPool as string];
+      const defaultPoolRepo = valuePools[defaultPool as string]?.image?.repository;
+      const retentionImage =
+        hasRetentionCleanup && defaultPoolDigest && defaultPoolRepo
+          ? `${registry}/${defaultPoolRepo}@${defaultPoolDigest}`
+          : undefined;
       writeFileSync(
         path.join(templatesDir, "cutover-rbac.yaml"),
         renderCutoverRbac({
@@ -1310,8 +1348,15 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           readiness: compositionSnapshot?.plan.operations.resources.readiness ?? [],
           hasEnvoyExtensionPolicy: jobMetadata.hasEnvoyExtensionPolicy === true,
           hasHealthCheckPolicy,
+          hasRoutingTier: jobMetadata.hasRoutingTier === true,
           knownSecretNames,
           stableServiceNames,
+          knownDeletableServiceNames,
+          knownScaleDeploymentNames,
+          knownDeletableDeploymentNames,
+          knownHpaNames,
+          knownConfigMapNames,
+          knownDeletableJobNames,
           hasRetention: hasRetentionCleanup,
         }),
       );
@@ -1322,6 +1367,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           namespace,
           reserveRetentionCleanup: hasRetentionCleanup,
           reserveCutoverJob: true,
+          ...(retentionImage ? { retentionImage } : {}),
           ...(preflightCutoverImage ? { cutoverImage: preflightCutoverImage } : {}),
           helmGated: true,
         }),

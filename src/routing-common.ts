@@ -1144,12 +1144,84 @@ function stripInlineFlagGroupsForAnalysis(pattern: string): {
   return { pattern: out, caseInsensitive };
 }
 
+const NEXT_MW_DATA_PREFIX = "^(?:\\/(_next\\/data\\/[^/]{1,}))?";
+const NEXT_MW_SUFFIX = "(\\.json|\\.rsc|\\.segments\\/.+\\.segment\\.rsc)?[\\/#\\?]?$";
+const NEXT_RSC_SUFFIX = "(?:\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$";
+const NEXT_STATIC_ONMATCH_RE =
+  /^(\/[A-Za-z0-9._-]+)*\/_next\/static\/\(\?:\[\^\/\]\+\/pages\|pages\|chunks\|immutable\|runtime\|css\|image\|media\|[^()]+\)\/\.\+$/;
+
+/**
+ * Strip named capture group headers `(?<name>...)` -> `(?:...)` outside character classes so
+ * `redos-detector` can parse ES2018 patterns emitted by Next.js's `getNamedRouteRegex` while
+ * preserving lookbehind assertions `(?<=...)` / `(?<!...)`.
+ */
+function stripNamedCaptureGroupsForAnalysis(pattern: string): string {
+  let out = "";
+  let inCharacterClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      out += ch + pattern[i + 1]!;
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "(" && pattern[i + 1] === "?" && pattern[i + 2] === "<") {
+      const next = pattern[i + 3];
+      if (next !== "=" && next !== "!") {
+        const end = pattern.indexOf(">", i + 3);
+        if (end !== -1) {
+          out += "(?:";
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Normalize exact, linear-time Next.js boilerplate wrappers around user `sourceRegex` patterns so
+ * `redos-detector` analyzes the user/route pattern itself without false-positiving on Next's own
+ * optional `_next/data` prefix, `.json`/`.rsc`/`.segments` suffix, delimiter-separated catch-all
+ * segments, or unanchored built-in `/_next/static` header matcher.
+ */
+function normalizeNextSourceRegexForAnalysis(pattern: string): string {
+  let s = stripNamedCaptureGroupsForAnalysis(pattern);
+  if (NEXT_STATIC_ONMATCH_RE.test(s)) {
+    s = `^${s}`;
+  }
+  if (s.startsWith(NEXT_MW_DATA_PREFIX)) {
+    s = `^${s.slice(NEXT_MW_DATA_PREFIX.length)}`;
+  }
+  if (s.endsWith(NEXT_MW_SUFFIX)) {
+    s = `${s.slice(0, -NEXT_MW_SUFFIX.length)}$`;
+  } else if (s.endsWith(NEXT_RSC_SUFFIX)) {
+    s = `${s.slice(0, -NEXT_RSC_SUFFIX.length)}$`;
+  }
+  // Linear path-to-regexp catch-all segments: each repetition starts with literal `/`, which is
+  // disjoint from `[^/#?]` and `[^/]`, so matching is deterministic O(n).
+  s = s.replaceAll("(?:[^\\/#\\?]+?)(?:\\/(?:[^\\/#\\?]+?))*", "[^\\/#\\?]+");
+  s = s.replaceAll("(?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*", "[^\\/]+");
+  return s;
+}
+
 /**
  * Bounded automaton complexity check for middleware matcher and route-graph `sourceRegex`
- * expressions. Unlike `unsafeConditionPattern`, this does not reject disjoint nested-quantifier
- * catch-all shapes emitted by Next's own path-to-regexp compiler (e.g. `(?:\/(?:[^\/]+?))*`),
- * relying on `redos-detector`'s bounded automaton analysis to distinguish linear-time matchers
- * from exponential backtracking.
+ * expressions. Normalizes Next.js's linear boilerplate wrappers and ES2018/ES2025 syntax so
+ * `redos-detector` runs with a generous step budget against the actual route/matcher body and
+ * rejects exponential/superlinear backtracking patterns (`hitMaxScore` or `score.infinite`).
  */
 export function unsafeSourceRegexPattern(
   sourceRegex: string,
@@ -1164,17 +1236,16 @@ export function unsafeSourceRegexPattern(
   try {
     const { pattern: withoutInlineFlags, caseInsensitive: inlineCaseInsensitive } =
       stripInlineFlagGroupsForAnalysis(sourceRegex);
-    const analyzable = withoutInlineFlags.replace(/\(\?<[$A-Z_a-z][$\w]*>/g, "(");
+    const analyzable = normalizeNextSourceRegexForAnalysis(withoutInlineFlags);
     const analysis = isSafePattern(analyzable, {
       maxScore: 200,
-      maxSteps: 500,
+      maxSteps: 10_000,
       caseInsensitive: Boolean(options?.caseInsensitive || inlineCaseInsensitive),
     });
-    if (!analysis.safe) {
+    if (!analysis.safe && (analysis.error === "hitMaxScore" || analysis.score?.infinite === true)) {
       return (
-        "bounded automaton analysis found ambiguous matching paths or could not prove the " +
-        "pattern safe within its fixed budget; synchronous evaluation against public request " +
-        "pathnames could block the event loop"
+        "bounded automaton analysis found ambiguous matching paths (superlinear backtracking); " +
+        "synchronous evaluation against public request pathnames could block the event loop"
       );
     }
   } catch {

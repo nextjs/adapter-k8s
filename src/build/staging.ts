@@ -1,6 +1,7 @@
 // src/build/staging.ts
 import { constants, existsSync, statSync } from "node:fs";
 import { copyFile, cp, lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { StaticAssetEntry } from "../types.js";
 import { ADAPTER_MODULE_DIR, OUTPUT_DIR } from "./config-loader.js";
@@ -39,29 +40,46 @@ function isPathWithin(root: string, candidate: string): boolean {
 }
 
 /**
- * Operator state under `<projectDir>/.k8s-adapter/` holds secret key material
- * (`internal-secret.key`), rendered inline Secret manifests, and deploy state. Never allow
- * traced assets or symlinks to copy anything from that directory into pushed images (except the
- * explicit adapter-generated `.k8s-adapter/cache-handler.cjs` runtime bundle when opted in).
+ * Operator state under any `.k8s-adapter/` directory (including monorepo sibling apps and
+ * `repoRoot`) holds secret key material (`internal-secret.key`), rendered inline Secret
+ * manifests, and deploy state. Never allow traced assets or symlinks to copy anything from a
+ * `.k8s-adapter` directory into pushed images — except this project's own adapter-generated
+ * `.k8s-adapter/cache-handler.cjs` runtime bundle when opted in.
  */
 export function isBlockedOperatorStatePath(
   realProjectDir: string,
   realSource: string,
   allowAdapterCacheHandler = false,
 ): boolean {
-  const stateDir = path.join(realProjectDir, ".k8s-adapter");
-  if (!isPathWithin(stateDir, realSource)) return false;
-  if (allowAdapterCacheHandler && realSource === path.join(stateDir, "cache-handler.cjs")) {
+  const projectStateDir = path.join(realProjectDir, ".k8s-adapter");
+  if (allowAdapterCacheHandler && realSource === path.join(projectStateDir, "cache-handler.cjs")) {
     return false;
   }
-  return true;
+  return realSource.split(path.sep).some((segment) => segment.toLowerCase() === ".k8s-adapter");
 }
 
-function hasPackageStoreSegment(canonicalPath: string): boolean {
-  const segments = canonicalPath.split(path.sep);
-  return segments.some(
-    (seg) => seg === "node_modules" || seg === ".pnpm" || seg === ".yarn" || seg === "pnpm-store",
-  );
+function knownPackageStoreRoots(): string[] {
+  const home = os.homedir();
+  const candidates = [
+    process.env.PNPM_HOME,
+    process.env.npm_config_store_dir,
+    process.env.YARN_CACHE_FOLDER,
+    process.env.COREPACK_HOME,
+    path.join(home, ".local", "share", "pnpm"),
+    path.join(home, ".pnpm-store"),
+    path.join(home, "Library", "pnpm"),
+    path.join(home, ".cache", "pnpm"),
+    path.join(home, ".cache", "yarn"),
+    path.join(home, ".yarn"),
+    path.join(home, ".npm"),
+  ];
+  return candidates
+    .filter((entry): entry is string => Boolean(entry && path.isAbsolute(entry)))
+    .map((entry) => path.resolve(entry));
+}
+
+function isInsideKnownPackageStore(canonicalPath: string): boolean {
+  return knownPackageStoreRoots().some((storeRoot) => isPathWithin(storeRoot, canonicalPath));
 }
 
 function isInsideApprovedNodeModules(absPath: string, approvedRoots: readonly string[]): boolean {
@@ -115,7 +133,10 @@ export function assertCanonicalSourceAllowed(
   }
   if (options?.trustResolvedPackageRoot) return;
   if (approvedRoots.some((root) => isPathWithin(root, realSource))) return;
-  if (isInsideApprovedNodeModules(absSource, approvedRoots) && hasPackageStoreSegment(realSource)) {
+  if (
+    isInsideApprovedNodeModules(absSource, approvedRoots) &&
+    isInsideKnownPackageStore(realSource)
+  ) {
     return;
   }
   throw new Error(

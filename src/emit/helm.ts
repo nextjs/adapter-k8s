@@ -312,10 +312,16 @@ export function generateHelmChart({
       ...(imageDigests?.[defaultPool] ? { imageDigest: imageDigests[defaultPool]! } : {}),
       ...(pullSecrets ? { pullSecrets } : {}),
     });
+    const retentionRepo =
+      config.containerStrategy === "shared-image" ? "nextjs-app" : `nextjs-app-${defaultPool}`;
+    const retentionImage = imageDigests?.[defaultPool]
+      ? `${imageRegistry}/${retentionRepo}@${imageDigests[defaultPool]!}`
+      : undefined;
     files["templates/lifecycle-admission-policy.yaml"] = renderLifecycleServiceAccountAdmission({
       releaseName,
       namespace: resolveK8sNamespace(namespace ?? compiledTarget?.plan.metadata.namespace),
       reserveRetentionCleanup: true,
+      ...(retentionImage ? { retentionImage } : {}),
       helmGated: true,
     });
   }

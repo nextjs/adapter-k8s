@@ -209,10 +209,13 @@ export function renderValuesYaml({
       scaleTargets: [] as string[],
     },
     // Cluster-scoped ValidatingAdmissionPolicy opt-in (Kubernetes 1.33+): reserves privileged
-    // lifecycle ServiceAccounts (retention-cleanup, cutover-job) strictly for their Job Pods.
-    // Off by default because namespace-scoped Helm installs cannot create cluster-scoped policies.
+    // lifecycle ServiceAccounts (retention-cleanup, cutover-job) strictly for their controllers
+    // (`kube-system:job-controller` for Pods, `kube-system:cronjob-controller` for retention Jobs,
+    // and optional `allowedCutoverJobCreators` for cutover Jobs). Off by default because
+    // namespace-scoped Helm installs cannot create cluster-scoped policies.
     admission: {
       reserveLifecycleServiceAccounts: false,
+      allowedCutoverJobCreators: [] as string[],
     },
   };
 

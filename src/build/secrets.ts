@@ -19,17 +19,27 @@ const OPERATOR_KEY_REL_PATH = ".k8s-adapter/internal-secret.key";
 const VALID_OPERATOR_KEY_RE = /^[\x21-\x7e]{32,512}$/;
 
 /**
- * Returns true if `relPath` is tracked in the Git index for `projectDir`.
- * Returns false if `projectDir` is not inside a Git repo, `git` is unavailable,
- * or the file is untracked.
+ * Returns true if `.k8s-adapter/internal-secret.key` (case-insensitively, guarding macOS/Windows
+ * case-folding filesystems) or a `.k8s-adapter` submodule gitlink is tracked in the Git index for
+ * `projectDir`. Legitimate GitOps artifacts under `.k8s-adapter/gitops/` remain allowed.
+ * Returns false if `projectDir` is not inside a Git repo, `git` is unavailable, or untracked.
  */
-function isGitTrackedFile(projectDir: string, relPath: string): boolean {
+function isGitTrackedOperatorKey(projectDir: string): boolean {
   try {
-    execFileSync("git", ["ls-files", "--error-unmatch", "--", relPath], {
-      cwd: projectDir,
-      stdio: "ignore",
+    const out = execFileSync(
+      "git",
+      ["ls-files", "-z", "--", ":(icase).k8s-adapter", ":(icase).k8s-adapter/*"],
+      {
+        cwd: projectDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const tracked = out.split("\0").filter(Boolean);
+    return tracked.some((entry) => {
+      const normalized = entry.replace(/\\/g, "/").toLowerCase();
+      return normalized === ".k8s-adapter" || normalized === OPERATOR_KEY_REL_PATH;
     });
-    return true;
   } catch {
     return false;
   }
@@ -43,7 +53,7 @@ export function assertSafeOperatorKeyPath(projectDir: string): string {
   const stateDir = path.join(projectDir, ".k8s-adapter");
   const keyPath = path.join(stateDir, "internal-secret.key");
 
-  if (isGitTrackedFile(projectDir, OPERATOR_KEY_REL_PATH)) {
+  if (isGitTrackedOperatorKey(projectDir)) {
     throw new Error(
       `[adapter-k8s] Refusing to use Git-tracked operator key "${OPERATOR_KEY_REL_PATH}". ` +
         `A source-controlled operator key lets anyone with repo access derive every per-build ` +

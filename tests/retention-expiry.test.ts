@@ -230,3 +230,60 @@ it("omits deployments/scale entirely when scaleTargets is empty and constrains r
   expect(scoped).toContain('verbs: ["patch"]');
   expect(scoped).not.toContain('verbs: ["get", "patch"]');
 });
+
+it("syncRetentionCleanupScaleTargets arms standby resourceNames post-cutover and revokes them on rollback (M2)", async () => {
+  const { syncRetentionCleanupScaleTargets } = await import("../src/cutover/retention-expiry.js");
+  const exec = await import("../src/cli/exec.js");
+  const spy = vi.spyOn(exec, "execCapture");
+  try {
+    const baseRole = {
+      rules: [
+        {
+          apiGroups: [""],
+          resources: ["configmaps"],
+          resourceNames: ["rel-adapter-state"],
+          verbs: ["get"],
+        },
+        { apiGroups: ["apps"], resources: ["deployments"], verbs: ["list"] },
+      ],
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    spy.mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "role") {
+        return { exitCode: 0, stdout: JSON.stringify(baseRole), stderr: "" };
+      }
+      if (args[0] === "patch" && args[1] === "role") {
+        patches.push(JSON.parse(args[args.indexOf("-p") + 1]!) as Record<string, unknown>);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    await syncRetentionCleanupScaleTargets({
+      releaseName: "rel",
+      namespace: "prod",
+      scaleTargets: ["rel-web-old"],
+    });
+    expect(patches[0]).toEqual({
+      rules: [
+        ...baseRole.rules,
+        {
+          apiGroups: ["apps"],
+          resources: ["deployments/scale"],
+          resourceNames: ["rel-web-old"],
+          verbs: ["patch"],
+        },
+      ],
+    });
+
+    // Clearing on rollback removes the deployments/scale rule completely.
+    await syncRetentionCleanupScaleTargets({
+      releaseName: "rel",
+      namespace: "prod",
+      scaleTargets: [],
+    });
+    expect(patches[1]).toEqual({ rules: baseRole.rules });
+  } finally {
+    spy.mockRestore();
+  }
+});

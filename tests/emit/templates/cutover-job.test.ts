@@ -311,7 +311,7 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
       // D1/D2 rollout waits (get/list/watch), N64 live replica read, edge revert patch,
       // E6 deletes.
       "apps/replicasets": ["list"],
-      "apps/deployments": ["get", "list", "watch", "patch", "delete"],
+      "apps/deployments": ["get", "list", "watch", "delete", "patch"],
       // kubectl scale (D6 capacity match, E5 park-at-zero) hits the scale subresource.
       "apps/deployments/scale": ["patch", "update"],
       // D6 warm-up patch, E5 delete, the revert path's `kubectl autoscale` create.
@@ -345,19 +345,44 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
     expect(out).not.toContain('resources: ["pods/exec"]');
   });
 
-  it("constrains secrets get and services patch via resourceNames and enables pods/exec only with retention (CWE-266)", () => {
+  it("constrains all write verbs via resourceNames when emit inventory is provided and omits pods/exec by default (CWE-266 / H3)", () => {
     const scoped = renderCutoverRbac({
       releaseName: RELEASE,
       namespace: NAMESPACE,
+      hasRoutingTier: true,
       knownSecretNames: ["my-app-ihs-build1-aaaaaaaa", "my-app-internal-header-secret"],
       stableServiceNames: ["my-app-ssr", "my-app-origin"],
+      knownDeletableServiceNames: ["my-app-ssr-prev"],
+      knownScaleDeploymentNames: ["my-app-ssr-curr", "my-app-ssr-prev"],
+      knownDeletableDeploymentNames: ["my-app-ssr-prev"],
+      knownHpaNames: ["my-app-ssr-curr-hpa", "my-app-ssr-prev-hpa"],
+      knownConfigMapNames: ["my-app-adapter-state", "my-app-routing-manifest-curr"],
+      knownDeletableJobNames: ["my-app-route-ext-prev"],
       hasRetention: false,
     });
     expect(scoped).toContain(
       'resourceNames: ["my-app-ihs-build1-aaaaaaaa","my-app-internal-header-secret"]',
     );
     expect(scoped).toContain('resourceNames: ["my-app-origin","my-app-ssr"]');
+    expect(scoped).toContain('resourceNames: ["my-app-ssr-prev"]');
+    expect(scoped).toContain('resourceNames: ["my-app-routing-service"]');
+    expect(scoped).toContain('resourceNames: ["my-app-ssr-curr","my-app-ssr-prev"]');
+    expect(scoped).toContain('resourceNames: ["my-app-ssr-curr-hpa","my-app-ssr-prev-hpa"]');
+    expect(scoped).toContain(
+      'resourceNames: ["my-app-adapter-state","my-app-routing-manifest-curr"]',
+    );
+    expect(scoped).toContain('resourceNames: ["my-app-route-ext-prev"]');
     expect(scoped).not.toContain('resources: ["pods/exec"]');
+
+    // Without routing tier and without retention, deployments patch is omitted completely.
+    const noRouting = renderCutoverRbac({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      hasRoutingTier: false,
+      knownDeletableDeploymentNames: [],
+      hasRetention: false,
+    });
+    expect(roleRules(noRouting).get("apps/deployments")).toEqual(["get", "list", "watch"]);
 
     const withRetention = renderCutoverRbac({
       releaseName: RELEASE,

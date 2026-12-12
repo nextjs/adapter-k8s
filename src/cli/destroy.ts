@@ -35,7 +35,11 @@ import type {
   KubernetesOwnedObject,
   RetainedExternalResource,
 } from "../composition-plan/index.js";
-import { buildDeleteMemorystoreCommand, cacheOwnerFingerprint } from "./provision-cache.js";
+import {
+  buildDeleteMemorystoreCommand,
+  cacheInstanceName,
+  cacheOwnerFingerprint,
+} from "./provision-cache.js";
 import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { hasDeletionFailureMarker, isAlreadyGoneError } from "./deletion-outcome.js";
 
@@ -1258,24 +1262,42 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
                     ?.clusterName,
             )
             .find((name): name is string => Boolean(name));
-        const ownership = planClusterName
-          ? {
-              instanceName: operation.name,
-              projectId: operation.projectId,
-              region: operation.region,
-              expectedOwner: cacheOwnerFingerprint({
-                projectId: operation.projectId,
-                clusterName: planClusterName,
-                namespace,
+        if (!planClusterName) {
+          console.warn(
+            `    WARNING: cannot verify tenant ownership for ${cleanup.desc} without a ` +
+              `clusterName in infrastructure.json or the composition plan; refusing to delete.`,
+          );
+          failures.push(cleanup.desc);
+          continue;
+        }
+        const legacyName = cacheInstanceName(releaseName);
+        const legacyDel =
+          operation.name !== legacyName
+            ? buildDeleteMemorystoreCommand(
                 releaseName,
-              }),
-            }
-          : undefined;
+                operation.region,
+                operation.projectId,
+                legacyName,
+              )
+            : undefined;
         const result = await cleanupManagedCache({
           releaseName,
           namespace,
           deletion: cleanup,
-          ...(ownership ? { ownership } : {}),
+          ownership: {
+            instanceName: operation.name,
+            projectId: operation.projectId,
+            region: operation.region,
+            expectedOwner: cacheOwnerFingerprint({
+              projectId: operation.projectId,
+              clusterName: planClusterName,
+              namespace,
+              releaseName,
+            }),
+          },
+          ...(legacyDel
+            ? { legacyFallback: { instanceName: legacyName, deletion: legacyDel } }
+            : {}),
           ...(infra ? { infrastructure: infra, infrastructurePath: infraPath } : {}),
         });
         if (result.status === "cloud-delete-failed") {
@@ -1385,49 +1407,63 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     const cacheProjectId: string | undefined = infra.cacheProjectId ?? projectId;
     const cacheRegion: string | undefined = infra.cacheRegion ?? region;
     if (cacheProjectId && cacheRegion) {
-      const legacyTenant = infra.clusterName
-        ? {
-            projectId: cacheProjectId,
-            clusterName: infra.clusterName,
-            namespace,
-            releaseName,
-          }
-        : undefined;
-      const cache = buildDeleteMemorystoreCommand(
-        releaseName,
-        cacheRegion,
-        cacheProjectId,
-        legacyTenant,
-      );
-      if (dryRun) {
-        console.log(`  [dry-run] ${cache.command} ${cache.args.join(" ")}`);
+      if (!infra.clusterName) {
+        if (infra.cacheRegion) {
+          console.warn(
+            `  ! WARNING: cannot verify tenant ownership for managed Memorystore in ` +
+              `${cacheProjectId}/${cacheRegion} without clusterName in infrastructure.json; ` +
+              `refusing to delete without verified ownership.`,
+          );
+          failures.push(`Memorystore instance for "${releaseName}"`);
+        }
       } else {
-        console.log(`  → Deleting ${cache.desc}`);
-        const ownership = legacyTenant
-          ? {
+        const legacyTenant = {
+          projectId: cacheProjectId,
+          clusterName: infra.clusterName,
+          namespace,
+          releaseName,
+        };
+        const cache = buildDeleteMemorystoreCommand(
+          releaseName,
+          cacheRegion,
+          cacheProjectId,
+          legacyTenant,
+        );
+        if (dryRun) {
+          console.log(`  [dry-run] ${cache.command} ${cache.args.join(" ")}`);
+        } else {
+          console.log(`  → Deleting ${cache.desc}`);
+          const legacyName = cacheInstanceName(releaseName);
+          const legacyDel =
+            cache.instanceName !== legacyName
+              ? buildDeleteMemorystoreCommand(releaseName, cacheRegion, cacheProjectId, legacyName)
+              : undefined;
+          const result = await cleanupManagedCache({
+            releaseName,
+            namespace,
+            deletion: cache,
+            ownership: {
               instanceName: cache.instanceName,
               projectId: cacheProjectId,
               region: cacheRegion,
               expectedOwner: cacheOwnerFingerprint(legacyTenant),
-            }
-          : undefined;
-        const result = await cleanupManagedCache({
-          releaseName,
-          namespace,
-          deletion: cache,
-          ...(ownership ? { ownership } : {}),
-          infrastructure: infra,
-          infrastructurePath: infraPath,
-        });
-        if (result.status === "cloud-delete-failed") {
-          console.warn(`    WARNING: deletion failed: ${result.detail}`);
-          failures.push(cache.desc);
-        } else if (result.status === "identity-delete-failed") {
-          console.warn(
-            `    WARNING: paid cache deletion succeeded, but the coordination ConfigMap could ` +
-              `not be removed: ${result.detail}. Local cache coordinates were preserved for retry.`,
-          );
-          failures.push(`managed-cache coordination ConfigMap "${releaseName}-cache-identity"`);
+            },
+            ...(legacyDel
+              ? { legacyFallback: { instanceName: legacyName, deletion: legacyDel } }
+              : {}),
+            infrastructure: infra,
+            infrastructurePath: infraPath,
+          });
+          if (result.status === "cloud-delete-failed") {
+            console.warn(`    WARNING: deletion failed: ${result.detail}`);
+            failures.push(cache.desc);
+          } else if (result.status === "identity-delete-failed") {
+            console.warn(
+              `    WARNING: paid cache deletion succeeded, but the coordination ConfigMap could ` +
+                `not be removed: ${result.detail}. Local cache coordinates were preserved for retry.`,
+            );
+            failures.push(`managed-cache coordination ConfigMap "${releaseName}-cache-identity"`);
+          }
         }
       }
     }

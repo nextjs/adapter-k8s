@@ -8,6 +8,11 @@ import {
   runDestroy,
 } from "../../src/cli/destroy.js";
 import { deployExtRoleId } from "../../src/cli/init.js";
+import {
+  CACHE_OWNER_LABEL_KEY,
+  cacheInstanceName,
+  cacheOwnerFingerprint,
+} from "../../src/cli/provision-cache.js";
 import * as exec from "../../src/cli/exec.js";
 import {
   compileTarget,
@@ -545,34 +550,93 @@ describe("runDestroy — confirmation gate (L12)", () => {
   });
 
   it("deletes a fully identified cache even when the cluster project is absent", async () => {
+    const tenant = {
+      projectId: "cache-project",
+      clusterName: "shared-cluster",
+      namespace: "default",
+      releaseName: "my-app",
+    };
+    const scopedName = cacheInstanceName("my-app", tenant);
+    const owner = cacheOwnerFingerprint(tenant);
     writeFileSync(
       path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ cacheProjectId: "cache-project", cacheRegion: "europe-west1" }),
+      JSON.stringify({
+        clusterName: "shared-cluster",
+        cacheProjectId: "cache-project",
+        cacheRegion: "europe-west1",
+      }),
     );
+    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: owner } }),
+          stderr: "",
+        };
+      }
+      return successfulDestroyCommand(args);
+    });
 
     await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
 
     const cacheDelete = vi
       .mocked(exec.execCapture)
       .mock.calls.find(
-        ([cmd, args]) =>
-          cmd === "gcloud" && args.includes("delete") && args.includes("my-app-cache"),
+        ([cmd, args]) => cmd === "gcloud" && args.includes("delete") && args.includes(scopedName),
       );
     expect(cacheDelete?.[1]).toEqual(
       expect.arrayContaining(["--project", "cache-project", "--region", "europe-west1"]),
     );
   });
 
+  it("refuses to delete a recorded managed cache when clusterName is missing (L1)", async () => {
+    writeFileSync(
+      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
+      JSON.stringify({ cacheProjectId: "cache-project", cacheRegion: "europe-west1" }),
+    );
+    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+      throw new Error(`process.exit(${code})`);
+    }) as never);
+
+    await expect(
+      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
+    ).rejects.toThrow("process.exit(1)");
+
+    expect(
+      vi
+        .mocked(exec.execCapture)
+        .mock.calls.some(([cmd, args]) => cmd === "gcloud" && args.includes("redis")),
+    ).toBe(false);
+  });
+
   it("clears cache coordinates only after confirmed deletion", async () => {
+    const tenant = {
+      projectId: "cache-project",
+      clusterName: "shared-cluster",
+      namespace: "default",
+      releaseName: "my-app",
+    };
+    const owner = cacheOwnerFingerprint(tenant);
     writeFileSync(
       path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
       JSON.stringify({
         ...INFRA,
+        clusterName: "shared-cluster",
         cacheProjectId: "cache-project",
         cacheRegion: "europe-west1",
         cacheProvisioningPending: "true",
       }),
     );
+    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: owner } }),
+          stderr: "",
+        };
+      }
+      return successfulDestroyCommand(args);
+    });
 
     await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
 
@@ -585,16 +649,31 @@ describe("runDestroy — confirmation gate (L12)", () => {
   });
 
   it("preserves cache coordinates and fails when the coordination claim cannot be deleted", async () => {
+    const tenant = {
+      projectId: "cache-project",
+      clusterName: "shared-cluster",
+      namespace: "default",
+      releaseName: "my-app",
+    };
+    const owner = cacheOwnerFingerprint(tenant);
     writeFileSync(
       path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
       JSON.stringify({
         ...INFRA,
+        clusterName: "shared-cluster",
         cacheProjectId: "cache-project",
         cacheRegion: "europe-west1",
         cacheProvisioningPending: "true",
       }),
     );
     vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: owner } }),
+          stderr: "",
+        };
+      }
       if (
         cmd === "kubectl" &&
         args[0] === "delete" &&
@@ -628,12 +707,13 @@ describe("runDestroy — confirmation gate (L12)", () => {
       path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
       JSON.stringify({
         ...INFRA,
+        clusterName: "shared-cluster",
         cacheProjectId: "cache-project",
         cacheRegion: "europe-west1",
       }),
     );
     vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "gcloud" && args.includes("delete") && args.includes("my-app-cache")) {
+      if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
         return { exitCode: 1, stdout: "", stderr: "NOT_FOUND: instance was not found" };
       }
       return successfulDestroyCommand(args);

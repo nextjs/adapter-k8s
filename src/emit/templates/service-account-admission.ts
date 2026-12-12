@@ -2,17 +2,27 @@
 //
 // Kubernetes 1.33+ ValidatingAdmissionPolicy + ValidatingAdmissionPolicyBinding reserving the
 // adapter's privileged lifecycle ServiceAccounts (`<release>-retire-<hash>` and
-// `<release>-cutover-sa`) exclusively for their legitimate Job-owned Pods.
+// `<release>-cutover-sa`) exclusively for their legitimate Kubernetes controllers and container
+// contracts.
 //
-// Why this exists (CWE-266): namespace-scoped RBAC cannot stop another principal with Pod
+// Why this exists (CWE-266): namespace-scoped RBAC cannot stop another principal with Pod or Job
 // creation in the same namespace from specifying `serviceAccountName: <lifecycle-sa>` and
-// harvesting its projected token. A cluster-scoped ValidatingAdmissionPolicy enforces that only
-// a `batch/v1` Job-owned Pod carrying the expected release labels and container image/command
-// may select either identity.
+// harvesting its projected token — and Pod-controlled fields (`ownerReferences`, labels, command)
+// can be forged by a Pod creator. This policy enforces **requester identity**
+// (`request.userInfo.username`):
+// - `pods`: ONLY `system:serviceaccount:kube-system:job-controller` may create/update Pods using
+//   either lifecycle ServiceAccount (plus strict container command/args/env/image contract).
+// - `pods/ephemeralcontainers`: ALWAYS denied on Pods selecting either lifecycle ServiceAccount.
+// - `batch/v1` `jobs`:
+//   - `retention-cleanup` SA: ONLY `system:serviceaccount:kube-system:cronjob-controller` may
+//     create/update Jobs selecting this ServiceAccount.
+//   - `cutover-sa`: enforces the exact container contract (no command/args override, allowlisted
+//     env names only — blocking `NODE_OPTIONS` injection — zero initContainers, digest-pinned
+//     image when supplied) AND restricts creator identity to `allowedCutoverJobCreators` when set.
 //
 // Opt-in in the Helm chart (`admission.reserveLifecycleServiceAccounts: true`) because
 // ValidatingAdmissionPolicy objects are cluster-scoped and namespace-only Helm installs lack
-// cluster-admin create permissions; GitOps bundles also emit a standalone cluster-admin manifest.
+// cluster-admin create permissions.
 import { createHash } from "node:crypto";
 import {
   assertSafeNamespace,
@@ -23,17 +33,26 @@ import {
 import { retentionCleanupServiceAccountName } from "./retention-cleanup.js";
 import { CUTOVER_JOB_COMPONENT, cutoverServiceAccountName } from "./cutover-job.js";
 
+const JOB_CONTROLLER_USERNAME = "system:serviceaccount:kube-system:job-controller";
+const CRONJOB_CONTROLLER_USERNAME = "system:serviceaccount:kube-system:cronjob-controller";
+
 export interface LifecycleServiceAccountAdmissionOptions {
   releaseName: string;
   namespace: string;
-  /** Include the retention-cleanup ServiceAccount reservation rule. */
+  /** Include the retention-cleanup ServiceAccount reservation rules. */
   reserveRetentionCleanup?: boolean;
-  /** Include the GitOps cutover-job ServiceAccount reservation rule. */
+  /** Include the GitOps cutover-job ServiceAccount reservation rules. */
   reserveCutoverJob?: boolean;
   /** Optional exact digest-pinned image reference required for the retention-cleanup container. */
   retentionImage?: string;
   /** Optional exact digest-pinned image reference required for the cutover-job container. */
   cutoverImage?: string;
+  /**
+   * Optional static list of Kubernetes usernames authorized to create/update `batch/v1` Jobs
+   * selecting `<release>-cutover-sa` (e.g. Argo CD or Flux controller ServiceAccount).
+   * In Helm-gated templates, `.Values.admission.allowedCutoverJobCreators` can also supply this.
+   */
+  allowedCutoverJobCreators?: readonly string[];
   /**
    * Wrap the emitted YAML in a Helm values gate (`admission.reserveLifecycleServiceAccounts`).
    * Keep false for standalone cluster-admin manifests.
@@ -55,12 +74,44 @@ function celStringLiteral(value: string): string {
   return JSON.stringify(value);
 }
 
+function buildRetentionContainerClauses(specPath: string, retentionImage?: string): string[] {
+  const c = `${specPath}.containers[0]`;
+  const clauses = [
+    `(!has(${specPath}.initContainers) || size(${specPath}.initContainers) == 0)`,
+    `size(${specPath}.containers) == 1`,
+    `${c}.command == ['node', '/app/retention-cleanup.cjs']`,
+    `(!has(${c}.args) || size(${c}.args) == 0)`,
+    `(!has(${c}.env) || ${c}.env.all(e, e.name in ['RELEASE_NAME', 'NAMESPACE']))`,
+    `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
+  ];
+  if (retentionImage) {
+    clauses.push(`${c}.image == ${celStringLiteral(retentionImage)}`);
+  }
+  return clauses;
+}
+
+function buildCutoverContainerClauses(specPath: string, cutoverImage?: string): string[] {
+  const c = `${specPath}.containers[0]`;
+  const clauses = [
+    `(!has(${specPath}.initContainers) || size(${specPath}.initContainers) == 0)`,
+    `size(${specPath}.containers) == 1`,
+    `(!has(${c}.command) || size(${c}.command) == 0)`,
+    `(!has(${c}.args) || size(${c}.args) == 0)`,
+    `(!has(${c}.env) || ${c}.env.all(e, e.name in ['RELEASE_NAME', 'NAMESPACE', 'EMIT_METADATA_PATH', 'FORCE_PROMOTION']))`,
+    `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
+  ];
+  if (cutoverImage) {
+    clauses.push(`${c}.image == ${celStringLiteral(cutoverImage)}`);
+  }
+  return clauses;
+}
+
 /**
  * Render a Kubernetes `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy +
- * ValidatingAdmissionPolicyBinding that denies any Pod in `namespace` selecting the adapter's
- * lifecycle ServiceAccounts unless it is owned by the expected `batch/v1` Job, carries the
- * expected release/component labels, has zero init/ephemeral containers, and runs the expected
- * container contract.
+ * ValidatingAdmissionPolicyBinding that binds the adapter's lifecycle ServiceAccounts strictly to
+ * their legitimate Kubernetes controllers (`job-controller` for Pods, `cronjob-controller` for
+ * retention Jobs, allowlisted deployer identities for cutover Jobs), blocks `ephemeralcontainers`
+ * attachment, and pins the container image/command/env contract.
  */
 export function renderLifecycleServiceAccountAdmission(
   options: LifecycleServiceAccountAdmissionOptions,
@@ -72,6 +123,7 @@ export function renderLifecycleServiceAccountAdmission(
     reserveCutoverJob = false,
     retentionImage,
     cutoverImage,
+    allowedCutoverJobCreators,
     helmGated = false,
   } = options;
   assertSafeReleaseName(releaseName);
@@ -81,61 +133,109 @@ export function renderLifecycleServiceAccountAdmission(
   }
 
   const policyName = lifecycleAdmissionPolicyName(releaseName, namespace);
-  const validations: Array<{ expression: string; message: string }> = [];
+  const validations: Array<{ expression: string; message: string; rawExpression?: boolean }> = [];
+
+  const isPodCreateOrUpdate = `request.resource.group == '' && request.resource.resource == 'pods' && request.subResource == ''`;
+  const isPodEphemeralContainers = `request.resource.group == '' && request.resource.resource == 'pods' && request.subResource == 'ephemeralcontainers'`;
+  const isBatchJob = `request.resource.group == 'batch' && request.resource.resource == 'jobs' && request.subResource == ''`;
 
   if (reserveRetentionCleanup) {
     const sa = retentionCleanupServiceAccountName(releaseName);
-    const clauses = [
-      `has(object.metadata.ownerReferences)`,
-      `object.metadata.ownerReferences.exists(o, o.apiVersion == 'batch/v1' && o.kind == 'Job')`,
+    const podClauses = [
+      `request.userInfo.username == ${celStringLiteral(JOB_CONTROLLER_USERNAME)}`,
       `has(object.metadata.labels)`,
       `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
       `object.metadata.labels['app.kubernetes.io/component'] == 'retention-cleanup'`,
-      `(!has(object.spec.initContainers) || size(object.spec.initContainers) == 0)`,
-      `(!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0)`,
-      `size(object.spec.containers) == 1`,
-      `object.spec.containers[0].command == ['node', '/app/retention-cleanup.cjs']`,
+      ...buildRetentionContainerClauses("object.spec", retentionImage),
     ];
-    if (retentionImage) {
-      clauses.push(`object.spec.containers[0].image == ${celStringLiteral(retentionImage)}`);
-    }
     validations.push({
       expression:
-        `object.spec.serviceAccountName != ${celStringLiteral(sa)} || (` +
-        clauses.join(" && ") +
+        `!(${isPodCreateOrUpdate}) || object.spec.serviceAccountName != ${celStringLiteral(sa)} || (` +
+        podClauses.join(" && ") +
         `)`,
-      message: `ServiceAccount ${sa} is reserved for release ${releaseName}'s retention-cleanup CronJob Pods.`,
+      message: `ServiceAccount ${sa} may only be used by job-controller Pods running release ${releaseName}'s retention-cleanup contract.`,
+    });
+    validations.push({
+      expression: `!(${isPodEphemeralContainers}) || object.spec.serviceAccountName != ${celStringLiteral(sa)}`,
+      message: `Ephemeral containers may not be attached to Pods using ServiceAccount ${sa}.`,
+    });
+    validations.push({
+      expression:
+        `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+        `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
+        `(request.userInfo.username == ${celStringLiteral(CRONJOB_CONTROLLER_USERNAME)} && ` +
+        buildRetentionContainerClauses("object.spec.template.spec", retentionImage).join(" && ") +
+        `)`,
+      message: `ServiceAccount ${sa} may only be selected on Jobs created by kube-system:cronjob-controller for release ${releaseName}.`,
     });
   }
 
   if (reserveCutoverJob) {
     const sa = cutoverServiceAccountName(releaseName);
-    const clauses = [
-      `has(object.metadata.ownerReferences)`,
-      `object.metadata.ownerReferences.exists(o, o.apiVersion == 'batch/v1' && o.kind == 'Job')`,
+    const podClauses = [
+      `request.userInfo.username == ${celStringLiteral(JOB_CONTROLLER_USERNAME)}`,
       `has(object.metadata.labels)`,
       `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
       `object.metadata.labels['app.kubernetes.io/component'] == ${celStringLiteral(CUTOVER_JOB_COMPONENT)}`,
-      `(!has(object.spec.initContainers) || size(object.spec.initContainers) == 0)`,
-      `(!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0)`,
-      `size(object.spec.containers) == 1`,
+      ...buildCutoverContainerClauses("object.spec", cutoverImage),
     ];
-    if (cutoverImage) {
-      clauses.push(`object.spec.containers[0].image == ${celStringLiteral(cutoverImage)}`);
-    }
     validations.push({
       expression:
-        `object.spec.serviceAccountName != ${celStringLiteral(sa)} || (` +
-        clauses.join(" && ") +
+        `!(${isPodCreateOrUpdate}) || object.spec.serviceAccountName != ${celStringLiteral(sa)} || (` +
+        podClauses.join(" && ") +
         `)`,
-      message: `ServiceAccount ${sa} is reserved for release ${releaseName}'s cutover Job Pods.`,
+      message: `ServiceAccount ${sa} may only be used by job-controller Pods running release ${releaseName}'s cutover Job contract.`,
     });
+    validations.push({
+      expression: `!(${isPodEphemeralContainers}) || object.spec.serviceAccountName != ${celStringLiteral(sa)}`,
+      message: `Ephemeral containers may not be attached to Pods using ServiceAccount ${sa}.`,
+    });
+
+    const jobContract = buildCutoverContainerClauses(
+      "object.spec.template.spec",
+      cutoverImage,
+    ).join(" && ");
+    if (allowedCutoverJobCreators && allowedCutoverJobCreators.length > 0) {
+      const list = `[${allowedCutoverJobCreators.map(celStringLiteral).join(", ")}]`;
+      validations.push({
+        expression:
+          `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+          `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
+          `(request.userInfo.username in ${list} && ${jobContract})`,
+        message: `ServiceAccount ${sa} may only be selected on cutover Jobs created by an authorized deployer identity.`,
+      });
+    } else if (helmGated) {
+      const prefix =
+        `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+        `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || (`;
+      // Render optional `.Values.admission.allowedCutoverJobCreators` directly into the CEL rule
+      // when provided by the cluster admin via Helm values.
+      const helmCreatorCheck =
+        `{{- if and .Values.admission .Values.admission.allowedCutoverJobCreators }}` +
+        `request.userInfo.username in [` +
+        `{{- range $i, $u := .Values.admission.allowedCutoverJobCreators }}` +
+        `{{- if $i }}, {{ end }}'{{ $u | replace "'" "\\'" }}'` +
+        `{{- end }}] && {{- end }}`;
+      validations.push({
+        expression: `${escapeHelmActions(JSON.stringify(prefix)).slice(0, -1)}${helmCreatorCheck}${escapeHelmActions(JSON.stringify(`${jobContract})`)).slice(1)}`,
+        message: `ServiceAccount ${sa} may only be selected on cutover Jobs matching release ${releaseName}'s cutover contract and authorized creator policy.`,
+        rawExpression: true,
+      });
+    } else {
+      validations.push({
+        expression:
+          `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+          `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
+          `(${jobContract})`,
+        message: `ServiceAccount ${sa} may only be selected on cutover Jobs matching release ${releaseName}'s cutover contract.`,
+      });
+    }
   }
 
   const validationsYaml = validations
     .map(
       (v) =>
-        `    - expression: ${escapeHelmActions(JSON.stringify(v.expression))}\n` +
+        `    - expression: ${v.rawExpression ? v.expression : escapeHelmActions(JSON.stringify(v.expression))}\n` +
         `      message: ${escapeHelmActions(JSON.stringify(v.message))}`,
     )
     .join("\n");
@@ -154,7 +254,11 @@ spec:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["pods"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["jobs"]
   validations:
 ${validationsYaml}
 ---

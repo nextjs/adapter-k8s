@@ -339,16 +339,24 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
   if (auth !== undefined && typeof auth !== "boolean") {
     throw new Error("Memorystore auth must be a boolean");
   }
-  const tenant: CacheTenantIdentity | undefined =
-    clusterName && namespace ? { projectId, clusterName, namespace, releaseName } : undefined;
-  const expectedOwner = tenant ? cacheOwnerFingerprint(tenant) : undefined;
-  const name = instanceName ?? cacheInstanceName(releaseName, tenant);
-  if (!MEMORYSTORE_INSTANCE_NAME_RE.test(name)) {
+  if (!clusterName || !namespace) {
     throw new Error(
-      `Invalid Memorystore instance name ${JSON.stringify(name)}: expected 2-40 lowercase ` +
+      `Cannot provision or reuse managed Memorystore for release "${releaseName}" without ` +
+        `both clusterName and namespace (tenant identity is required to bind ownership labels ` +
+        `and prevent cross-tenant cache access).`,
+    );
+  }
+  const tenant: CacheTenantIdentity = { projectId, clusterName, namespace, releaseName };
+  const expectedOwner = cacheOwnerFingerprint(tenant);
+  const scopedName = instanceName ?? cacheInstanceName(releaseName, tenant);
+  const legacyName = cacheInstanceName(releaseName);
+  if (!MEMORYSTORE_INSTANCE_NAME_RE.test(scopedName)) {
+    throw new Error(
+      `Invalid Memorystore instance name ${JSON.stringify(scopedName)}: expected 2-40 lowercase ` +
         `letters, digits, or hyphens starting with a letter`,
     );
   }
+  let name = scopedName;
 
   // S8 (SECURITY). AUTH + in-transit encryption now default ON. Memorystore's own defaults are
   // authEnabled=false / transitEncryption=disabled, so the previous `auth = false` handed every
@@ -390,21 +398,27 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
   const withAuth = async (
     endpoint: CacheEndpoint,
     hasAuth = wantAuthOnCreate,
+    targetInstanceName = name,
   ): Promise<CacheEndpoint> => {
     if (!hasAuth) return endpoint;
     const [authString, caCert] = await Promise.all([
-      fetchAuthString(name, region, projectId),
-      fetchServerCaCert(name, region, projectId),
+      fetchAuthString(targetInstanceName, region, projectId),
+      fetchServerCaCert(targetInstanceName, region, projectId),
     ]);
     return { ...endpoint, authString, caCert };
   };
 
   const expectedTier = tier ?? "BASIC";
-  const verifyExistingConfiguration = async (): Promise<boolean> => {
-    const details = await describeInstanceConfiguration(name, region, projectId);
+  const verifyExistingConfiguration = async (
+    targetInstanceName = name,
+    prefetchedDetails?: NonNullable<Awaited<ReturnType<typeof describeInstanceConfiguration>>>,
+  ): Promise<boolean> => {
+    const details =
+      prefetchedDetails ??
+      (await describeInstanceConfiguration(targetInstanceName, region, projectId));
     if (!details) {
       throw new Error(
-        `Could not verify the full configuration of the existing Memorystore instance ${name} ` +
+        `Could not verify the full configuration of the existing Memorystore instance ${targetInstanceName} ` +
           `(gcloud describe failed or returned incomplete data). Refusing to reuse paid state ` +
           `without proving it matches the authenticated cache plan.`,
       );
@@ -441,74 +455,111 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
     }
     if (mismatches.length > 0) {
       throw new Error(
-        `Existing Memorystore instance ${name} is incompatible with the authenticated cache ` +
+        `Existing Memorystore instance ${targetInstanceName} is incompatible with the authenticated cache ` +
           `plan: ${mismatches.join("; ")}. Recreate it intentionally or restore matching ` +
           `configuration; refusing to reuse or mutate paid state.`,
       );
     }
 
     // CWE-862: bind reuse and credential retrieval to the owning tenant's immutable provider label.
-    if (expectedOwner) {
-      const actualOwner = details.labels[CACHE_OWNER_LABEL_KEY];
-      if (actualOwner !== expectedOwner) {
-        if (actualOwner !== undefined) {
-          throw new Error(
-            `Existing Memorystore instance ${name} belongs to a different tenant ` +
-              `(${CACHE_OWNER_LABEL_KEY}=${actualOwner}, expected ${expectedOwner}). ` +
-              `Refusing to reuse or retrieve credentials across tenant boundaries.`,
-          );
-        }
-        const allowAdoption =
-          adoptLegacyInstance === true || process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE === name;
-        if (!allowAdoption) {
-          throw new Error(
-            `Existing Memorystore instance ${name} has no "${CACHE_OWNER_LABEL_KEY}" owner ` +
-              `label (unowned legacy instance). Refusing to reuse or retrieve credentials without ` +
-              `explicit adoption. Verify this instance belongs exclusively to ` +
-              `${projectId}/${clusterName}/${namespace}/${releaseName}, then re-run once with ` +
-              `ADAPTER_K8S_ADOPT_LEGACY_CACHE=${name} to stamp ownership.`,
-          );
-        }
-        log(
-          `    Adopting unowned legacy Memorystore ${name} for tenant ` +
-            `${clusterName}/${namespace}/${releaseName} (${CACHE_OWNER_LABEL_KEY}=${expectedOwner})…`,
+    const actualOwner = details.labels[CACHE_OWNER_LABEL_KEY];
+    if (actualOwner !== expectedOwner) {
+      if (actualOwner !== undefined) {
+        throw new Error(
+          `Existing Memorystore instance ${targetInstanceName} belongs to a different tenant ` +
+            `(${CACHE_OWNER_LABEL_KEY}=${actualOwner}, expected ${expectedOwner}). ` +
+            `Refusing to reuse or retrieve credentials across tenant boundaries.`,
         );
-        const adopt = await execCapture(
-          "gcloud",
-          [
-            "redis",
-            "instances",
-            "update",
-            name,
-            `--update-labels=${CACHE_OWNER_LABEL_KEY}=${expectedOwner}`,
-            "--region",
-            region,
-            "--project",
-            projectId,
-            "--quiet",
-          ],
-          { timeoutMs: EXEC_TIMEOUTS.cloudOperation },
+      }
+      const allowAdoption =
+        adoptLegacyInstance === true ||
+        process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE === targetInstanceName;
+      if (!allowAdoption) {
+        throw new Error(
+          `Existing Memorystore instance ${targetInstanceName} has no "${CACHE_OWNER_LABEL_KEY}" owner ` +
+            `label (unowned legacy instance). Refusing to reuse, retrieve credentials, or silently ` +
+            `create a second paid instance (${scopedName}) without explicit adoption. Verify ` +
+            `${targetInstanceName} belongs exclusively to ` +
+            `${projectId}/${clusterName}/${namespace}/${releaseName}, then re-run once with ` +
+            `ADAPTER_K8S_ADOPT_LEGACY_CACHE=${targetInstanceName} to stamp ownership.`,
         );
-        if (adopt.exitCode !== 0) {
-          throw new Error(
-            `Failed to stamp owner label on legacy Memorystore instance ${name}: ` +
-              `${adopt.stderr.trim() || `exit ${adopt.exitCode}`}`,
-          );
-        }
+      }
+      log(
+        `    Adopting unowned legacy Memorystore ${targetInstanceName} for tenant ` +
+          `${clusterName}/${namespace}/${releaseName} (${CACHE_OWNER_LABEL_KEY}=${expectedOwner})…`,
+      );
+      const adopt = await execCapture(
+        "gcloud",
+        [
+          "redis",
+          "instances",
+          "update",
+          targetInstanceName,
+          `--update-labels=${CACHE_OWNER_LABEL_KEY}=${expectedOwner}`,
+          "--region",
+          region,
+          "--project",
+          projectId,
+          "--quiet",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.cloudOperation },
+      );
+      if (adopt.exitCode !== 0) {
+        throw new Error(
+          `Failed to stamp owner label on legacy Memorystore instance ${targetInstanceName}: ` +
+            `${adopt.stderr.trim() || `exit ${adopt.exitCode}`}`,
+        );
       }
     }
     return secured;
   };
 
-  const existing = await describeInstance(name, region, projectId);
+  const existing = await describeInstance(scopedName, region, projectId);
   if (existing) {
-    const secured = await verifyExistingConfiguration();
+    const secured = await verifyExistingConfiguration(scopedName);
     if (existing.state === "READY" && existing.host) {
-      log(`    Reusing Memorystore ${name} at ${existing.host}:${existing.port}`);
-      return withAuth({ host: existing.host, port: existing.port }, secured);
+      log(`    Reusing Memorystore ${scopedName} at ${existing.host}:${existing.port}`);
+      return withAuth({ host: existing.host, port: existing.port }, secured, scopedName);
     }
-    log(`    Memorystore ${name} exists (state=${existing.state}); waiting for READY…`);
-    return withAuth(await waitForReady(name, region, projectId, log), secured);
+    log(`    Memorystore ${scopedName} exists (state=${existing.state}); waiting for READY…`);
+    return withAuth(await waitForReady(scopedName, region, projectId, log), secured, scopedName);
+  }
+
+  // Upgrade compatibility (M3): when the tenant-scoped instance does not exist yet, check
+  // whether a pre-tenant-binding legacy `<release>-cache` instance exists in this project/region.
+  // - Already adopted by THIS tenant -> reuse it cleanly without creating a second paid instance.
+  // - Owned by ANOTHER tenant -> ignore it and proceed to create our own tenant-scoped instance.
+  // - Unowned legacy instance -> require explicit ADAPTER_K8S_ADOPT_LEGACY_CACHE=<legacyName>
+  //   (or adoptLegacyInstance: true) to stamp ownership and reuse it; fail closed otherwise so we
+  //   never silently orphan a paid legacy instance or leak cross-tenant credentials.
+  if (!instanceName && legacyName !== scopedName) {
+    const legacyExisting = await describeInstance(legacyName, region, projectId);
+    if (legacyExisting) {
+      const legacyDetails = await describeInstanceConfiguration(legacyName, region, projectId);
+      const legacyOwner = legacyDetails?.labels[CACHE_OWNER_LABEL_KEY];
+      if (legacyOwner === undefined || legacyOwner === expectedOwner) {
+        name = legacyName;
+        const secured = await verifyExistingConfiguration(legacyName, legacyDetails ?? undefined);
+        if (legacyExisting.state === "READY" && legacyExisting.host) {
+          log(
+            `    Reusing Memorystore ${legacyName} at ${legacyExisting.host}:${legacyExisting.port}`,
+          );
+          return withAuth(
+            { host: legacyExisting.host, port: legacyExisting.port },
+            secured,
+            legacyName,
+          );
+        }
+        log(
+          `    Memorystore ${legacyName} exists (state=${legacyExisting.state}); waiting for READY…`,
+        );
+        return withAuth(
+          await waitForReady(legacyName, region, projectId, log),
+          secured,
+          legacyName,
+        );
+      }
+    }
   }
 
   const gcpTier = (tier ?? "").toUpperCase() === "STANDARD_HA" ? "standard" : "basic";
@@ -609,12 +660,22 @@ export async function verifyMemorystoreOwnershipForDelete(options: {
   }
   const actualOwner = labels[CACHE_OWNER_LABEL_KEY];
   if (actualOwner !== expectedOwner) {
+    if (actualOwner === undefined) {
+      const allowUnownedDelete = process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE === instanceName;
+      if (allowUnownedDelete) {
+        return { ok: true, alreadyAbsent: false };
+      }
+      return {
+        ok: false,
+        detail:
+          `Memorystore "${instanceName}" has no "${CACHE_OWNER_LABEL_KEY}" owner label; ` +
+          `refusing to delete an unowned legacy instance. Verify ownership and re-run with ` +
+          `ADAPTER_K8S_ADOPT_LEGACY_CACHE=${instanceName} to confirm deletion.`,
+      };
+    }
     return {
       ok: false,
-      detail:
-        actualOwner === undefined
-          ? `Memorystore "${instanceName}" has no "${CACHE_OWNER_LABEL_KEY}" owner label; refusing to delete an unowned instance`
-          : `Memorystore "${instanceName}" belongs to a different tenant (${CACHE_OWNER_LABEL_KEY}=${String(actualOwner)}, expected ${expectedOwner}); refusing to delete`,
+      detail: `Memorystore "${instanceName}" belongs to a different tenant (${CACHE_OWNER_LABEL_KEY}=${String(actualOwner)}, expected ${expectedOwner}); refusing to delete`,
     };
   }
   return { ok: true, alreadyAbsent: false };

@@ -159,4 +159,27 @@ describe("deriveInternalSecret", () => {
       /Invalid operator key/,
     );
   });
+
+  it("refuses a mixed-case Git-tracked operator key and allows tracked .k8s-adapter/gitops files (L3)", async () => {
+    execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+    const gitopsFile = path.join(tmpDir, ".k8s-adapter", "gitops", "README.md");
+    mkdirSync(path.dirname(gitopsFile), { recursive: true });
+    writeFileSync(gitopsFile, "# GitOps bundle\n");
+    execFileSync("git", ["add", "-f", ".k8s-adapter/gitops/README.md"], { cwd: tmpDir });
+
+    // Tracked .k8s-adapter/gitops/* does NOT block an untracked operator key.
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).resolves.toMatch(
+      /^[a-f0-9]{64}$/,
+    );
+
+    // Mixed-case tracked .K8s-Adapter/Internal-Secret.key IS rejected (macOS/Windows case-folding guard).
+    const mixedKey = path.join(tmpDir, ".K8s-Adapter", "Internal-Secret.key");
+    mkdirSync(path.dirname(mixedKey), { recursive: true });
+    writeFileSync(mixedKey, "d".repeat(64));
+    execFileSync("git", ["add", "-f", ".K8s-Adapter/Internal-Secret.key"], { cwd: tmpDir });
+
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).rejects.toThrow(
+      /Refusing to use Git-tracked operator key/,
+    );
+  });
 });

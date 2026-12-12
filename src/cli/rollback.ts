@@ -17,6 +17,7 @@ import {
   outputDirName,
 } from "./infrastructure-validation.js";
 import { sanitizeForTerminal } from "./terminal.js";
+import { syncRetentionCleanupScaleTargets } from "../cutover/retention-expiry.js";
 import {
   assertCompositionPlanInvocation,
   compositionPlanNeedsExplicitConfirmation,
@@ -455,6 +456,15 @@ export async function runRollback(options: {
   // state swap (N69), CDN invalidation (M13), current-build scale-down — moved verbatim to
   // src/cutover/run.ts (runRevert) with GitOps PR2. CutoverExitError maps back to the CLI
   // exit codes the inline code used.
+  // CWE-266 (M2): immediately revoke any `deployments/scale` grant on the retention-cleanup Role
+  // BEFORE scaling up or cutting traffic back to `previousBuildId`, so the restored production
+  // build is never exposed to scale-to-zero by the retention ServiceAccount.
+  await syncRetentionCleanupScaleTargets({
+    releaseName,
+    namespace,
+    scaleTargets: [],
+  });
+
   const rbOutputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
   try {
     await runRevert({

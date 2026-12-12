@@ -158,6 +158,7 @@ const HELM_3_UPGRADE_HELP = `
 interface InfraFixture {
   projectId?: string;
   region?: string;
+  clusterName?: string;
   containerRegistry?: string;
   cacheRegion?: string;
   cacheProjectId?: string;
@@ -1429,6 +1430,7 @@ describe("runDeploy — guards and teardown", () => {
     setupFs({
       infra: {
         ...BASE_INFRA,
+        clusterName: "test-cluster",
         cacheRegion: "us-central1",
         cacheProjectId: "my-project",
       },
@@ -1521,7 +1523,7 @@ describe("runDeploy — guards and teardown", () => {
       return { host: "10.0.0.1", port: 6379 };
     });
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: {
         buildId: "buildn",
         pools: ["ssr"],
@@ -1565,7 +1567,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("uses a custom namespace for Helm, cluster state, and routing retention", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: { buildId: "buildn", pools: ["ssr"], cacheEnabled: false, namespace: "prod" },
     });
     vi.mocked(execCapture).mockImplementation(happyCluster(events) as never);
@@ -1594,7 +1596,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("refuses build output emitted for a different namespace", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: {
         buildId: "buildn",
         pools: ["ssr"],
@@ -1611,7 +1613,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("treats legacy build output with no namespace as default", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: { buildId: "buildn", pools: ["ssr"], cacheEnabled: false },
     });
 
@@ -1623,7 +1625,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("rejects malformed namespace metadata instead of bypassing the fingerprint", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: { buildId: "buildn", pools: ["ssr"], cacheEnabled: false, namespace: 123 },
     });
 
@@ -3989,7 +3991,7 @@ describe("runDeploy — N67: the new build's HPA must not undo the pre-cutover w
 
   it("uses the configured namespace for every warm-up HPA read and patch", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: {
         buildId: "buildn",
         pools: ["ssr"],

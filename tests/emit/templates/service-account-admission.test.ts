@@ -13,7 +13,9 @@ describe("renderLifecycleServiceAccountAdmission (CWE-266)", () => {
       namespace: "prod",
       reserveRetentionCleanup: true,
       reserveCutoverJob: true,
+      retentionImage: "ghcr.io/example/nextjs-app-ssr@sha256:" + "b".repeat(64),
       cutoverImage: "ghcr.io/next-community/adapter-k8s-cutover@sha256:" + "a".repeat(64),
+      allowedCutoverJobCreators: ["system:serviceaccount:argocd:argocd-application-controller"],
     });
 
     const policyName = lifecycleAdmissionPolicyName("my-app", "prod");
@@ -25,10 +27,22 @@ describe("renderLifecycleServiceAccountAdmission (CWE-266)", () => {
     expect(yaml).toContain('kubernetes.io/metadata.name: "prod"');
     expect(yaml).toContain(retentionCleanupServiceAccountName("my-app"));
     expect(yaml).toContain(cutoverServiceAccountName("my-app"));
-    expect(yaml).toContain("o.apiVersion == 'batch/v1' && o.kind == 'Job'");
+    // Enforces controller identity rather than forgeable Pod ownerReferences (H2).
+    expect(yaml).not.toContain("ownerReferences");
+    expect(yaml).toContain("system:serviceaccount:kube-system:job-controller");
+    expect(yaml).toContain("system:serviceaccount:kube-system:cronjob-controller");
+    expect(yaml).toContain("system:serviceaccount:argocd:argocd-application-controller");
+    expect(yaml).toContain('resources: ["pods", "pods/ephemeralcontainers"]');
+    expect(yaml).toContain('resources: ["jobs"]');
+    expect(yaml).toContain("request.subResource == 'ephemeralcontainers'");
     expect(yaml).toContain("size(object.spec.initContainers) == 0");
-    expect(yaml).toContain("size(object.spec.ephemeralContainers) == 0");
+    // Blocks NODE_OPTIONS / arbitrary env and command/args overrides.
+    expect(yaml).toContain("e.name in ['RELEASE_NAME', 'NAMESPACE']");
+    expect(yaml).toContain(
+      "e.name in ['RELEASE_NAME', 'NAMESPACE', 'EMIT_METADATA_PATH', 'FORCE_PROMOTION']",
+    );
     expect(yaml).toContain("sha256:" + "a".repeat(64));
+    expect(yaml).toContain("sha256:" + "b".repeat(64));
   });
 
   it("wraps in Helm values gate when helmGated is true", () => {

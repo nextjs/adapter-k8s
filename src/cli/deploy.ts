@@ -70,6 +70,7 @@ import {
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 import { sanitizeForTerminal } from "./terminal.js";
+import { syncRetentionCleanupScaleTargets } from "../cutover/retention-expiry.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { parsePoolImageLayout } from "../pool-image-layout.js";
 // GitOps PR1: the pipeline-safe steps (A2 fingerprints, A6/A7 image build/push, A8 digest
@@ -1613,12 +1614,23 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         : compositionSnapshot?.plan.operations.cleanup.retained.find(
             (r) => r.kind === "gke-cluster",
           )?.clusterName);
-    const cacheTenant = cacheClusterName
-      ? { projectId, clusterName: cacheClusterName, namespace, releaseName }
-      : undefined;
+    if (!cacheClusterName) {
+      throw new Error(
+        `Cannot provision or reuse managed Memorystore for release "${releaseName}" without a ` +
+          `clusterName in infrastructure.json or the composition plan. Tenant identity ` +
+          `(project/cluster/namespace/release) is required to bind cache ownership.`,
+      );
+    }
+    const cacheTenant = {
+      projectId,
+      clusterName: cacheClusterName,
+      namespace,
+      releaseName,
+    };
     const expectedName = cacheInstanceName(releaseName, cacheTenant);
+    const legacyName = cacheInstanceName(releaseName);
     if (plannedMemorystore?.name !== undefined) {
-      if (plannedMemorystore.name !== expectedName) {
+      if (plannedMemorystore.name !== expectedName && plannedMemorystore.name !== legacyName) {
         throw new Error(
           `Composition plan Memorystore name ${JSON.stringify(plannedMemorystore.name)} does ` +
             `not match the tenant-scoped name ${JSON.stringify(expectedName)}`,
@@ -1958,7 +1970,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     previousBuildId !== buildId &&
     previousPools.length > 0 &&
     existsSync(path.join(outputDir, "chart", "templates", "retention-cleanup.yaml"))
-      ? previousPools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}-${previousBuildId}`))
+      ? previousPools.map(
+          (pool) => poolResourceNames(releaseName, pool, previousBuildId).deployment,
+        )
       : undefined;
   const overridesFile = path.join(projectDir, ".k8s-adapter", "helm", "values.override.yaml");
   const helmArgsBase = {
@@ -1976,7 +1990,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     previousDefaultPool: previousBuildId
       ? (state?.defaultPools?.[previousBuildId] ?? previousPools[0] ?? defaultPool)
       : defaultPool,
-    ...(retentionScaleTargets ? { retentionScaleTargets } : {}),
+    // CWE-266 (M2): NEVER grant `deployments/scale` on `previousBuildId` during `helm upgrade`
+    // because `previousBuildId` is still serving live production traffic until cutover commits.
+    // `syncRetentionCleanupScaleTargets` narrows the Role ONLY after cutover + state commit.
     // First-upgrade probe migration. `helm upgrade` rewrites the stable HealthCheckPolicy
     // BEFORE the cutover, while the ACTIVE pods are still the OUTGOING build's — and a build
     // produced by an adapter from before /readyz existed answers only /healthz. Flipping the
@@ -2530,6 +2546,16 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       if (err instanceof CutoverExitError) process.exit(err.code);
       throw err;
     }
+    // CWE-266 (M2): now that traffic has cut over and state is committed, arm the
+    // retention-cleanup Role's `deployments/scale` `resourceNames` strictly for the parked
+    // previous build (never live production).
+    if (!skipCleanup && retentionScaleTargets && retentionScaleTargets.length > 0) {
+      await syncRetentionCleanupScaleTargets({
+        releaseName,
+        namespace,
+        scaleTargets: retentionScaleTargets,
+      });
+    }
   }
 
   // A managed→BYO/disabled transition is cleanup, not rollout preparation. Deleting the
@@ -2550,7 +2576,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     }
 
     let cleanup:
-      | { projectId: string; region: string; instanceName: string; clusterName?: string }
+      | { projectId: string; region: string; instanceName: string; clusterName: string }
       | undefined;
     if (previousBuildId && previousPlanAnchor) {
       try {
@@ -2571,14 +2597,18 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
               ? previousPlan.plan.target.identity.clusterName
               : previousPlan.plan.operations.cleanup.retained.find((r) => r.kind === "gke-cluster")
                   ?.clusterName);
-          const prevTenant = prevClusterName
-            ? {
-                projectId: previousCache.projectId,
-                clusterName: prevClusterName,
-                namespace,
-                releaseName,
-              }
-            : undefined;
+          if (!prevClusterName) {
+            throw new Error(
+              `clusterName is absent from infrastructure.json and the outgoing composition plan; ` +
+                `refusing to delete managed Memorystore without verified tenant ownership`,
+            );
+          }
+          const prevTenant = {
+            projectId: previousCache.projectId,
+            clusterName: prevClusterName,
+            namespace,
+            releaseName,
+          };
           const expectedName = cacheInstanceName(releaseName, prevTenant);
           const legacyName = cacheInstanceName(releaseName);
           if (previousCache.name !== expectedName && previousCache.name !== legacyName) {
@@ -2608,7 +2638,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
             projectId: previousCache.projectId,
             region: previousCache.region,
             instanceName: previousCache.name,
-            ...(prevClusterName ? { clusterName: prevClusterName } : {}),
+            clusterName: prevClusterName,
           };
         }
       } catch (error) {
@@ -2633,24 +2663,32 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         cleanup.projectId,
         cleanup.instanceName,
       );
-      const ownership = cleanup.clusterName
-        ? {
-            instanceName: cleanup.instanceName,
-            projectId: cleanup.projectId,
-            region: cleanup.region,
-            expectedOwner: cacheOwnerFingerprint({
-              projectId: cleanup.projectId,
-              clusterName: cleanup.clusterName,
-              namespace,
+      const legacyName = cacheInstanceName(releaseName);
+      const legacyDel =
+        cleanup.instanceName !== legacyName
+          ? buildDeleteMemorystoreCommand(
               releaseName,
-            }),
-          }
-        : undefined;
+              cleanup.region,
+              cleanup.projectId,
+              legacyName,
+            )
+          : undefined;
       const result = await cleanupManagedCache({
         releaseName,
         namespace,
         deletion: del,
-        ...(ownership ? { ownership } : {}),
+        ownership: {
+          instanceName: cleanup.instanceName,
+          projectId: cleanup.projectId,
+          region: cleanup.region,
+          expectedOwner: cacheOwnerFingerprint({
+            projectId: cleanup.projectId,
+            clusterName: cleanup.clusterName,
+            namespace,
+            releaseName,
+          }),
+        },
+        ...(legacyDel ? { legacyFallback: { instanceName: legacyName, deletion: legacyDel } } : {}),
         infrastructure: infra,
         infrastructurePath: infraPath,
       });

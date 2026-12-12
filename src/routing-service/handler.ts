@@ -469,9 +469,11 @@ export function createRequestHandler(
     const method = getHeader(requestHeaders, ":method") ?? "GET";
     // Unified scheme witness between routing-service and pool-server (CWE-345):
     // The pool derives its effective scheme from `parseForwardedProtocol(x-forwarded-proto) ?? "http"`.
-    // Validate both `:scheme` and `x-forwarded-proto` with that shared normalizer and reject
-    // malformed or conflicting pairs with 400 so one dispatch proof can never bridge HTTP routing
-    // semantics to an HTTPS pool view (or vice versa).
+    // Validate `:scheme` and `x-forwarded-proto` with that shared normalizer and reject malformed
+    // protocol tokens with 400. Valid differing pairs (e.g. `:scheme=http` behind a TLS-terminating
+    // outer LB that sets `x-forwarded-proto: https`) are allowed because both tiers derive `https`
+    // from `x-forwarded-proto`; when the two tiers would still diverge (e.g. `:scheme=https` with
+    // absent `x-forwarded-proto`), dispatch-proof minting is skipped below so the pool re-resolves.
     const rawSchemeHeader = getHeader(requestHeaders, ":scheme");
     const rawScheme =
       rawSchemeHeader !== undefined ? rawSchemeHeader.trim().toLowerCase() : undefined;
@@ -483,9 +485,6 @@ export function createRequestHandler(
     if (forwardedProtoBytes !== undefined) {
       forwardedProto = parseForwardedProtocol(forwardedProtoBytes.toString("latin1"));
       if (forwardedProto === undefined) {
-        return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
-      }
-      if (rawScheme !== undefined && rawScheme !== forwardedProto) {
         return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
       }
     }

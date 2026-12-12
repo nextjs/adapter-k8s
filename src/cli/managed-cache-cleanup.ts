@@ -41,24 +41,54 @@ export async function cleanupManagedCache(options: {
   releaseName: string;
   namespace: string;
   deletion: ManagedCacheDeleteCommand;
-  ownership?: ManagedCacheOwnershipCheck;
+  ownership: ManagedCacheOwnershipCheck;
+  /**
+   * Optional pre-tenant-binding `<release>-cache` fallback checked when the tenant-scoped
+   * instance is already absent: deletes it if it carries `ownership.expectedOwner` (previously
+   * adopted) or explicit `ADAPTER_K8S_ADOPT_LEGACY_CACHE=<legacyName>`, leaves it untouched if
+   * owned by another tenant, and fails closed if unowned.
+   */
+  legacyFallback?: {
+    instanceName: string;
+    deletion: ManagedCacheDeleteCommand;
+  };
   infrastructure?: ManagedCacheInfrastructureState;
   infrastructurePath?: string;
 }): Promise<ManagedCacheCleanupResult> {
-  let cloudAlreadyAbsent = false;
-  if (options.ownership) {
-    const check = await verifyMemorystoreOwnershipForDelete(options.ownership);
-    if (!check.ok) {
+  const check = await verifyMemorystoreOwnershipForDelete(options.ownership);
+  if (!check.ok) {
+    return {
+      status: "cloud-delete-failed",
+      detail: sanitizeForTerminal(check.detail),
+    };
+  }
+  let cloudAlreadyAbsent = check.alreadyAbsent;
+  let activeDeletion = options.deletion;
+
+  if (
+    cloudAlreadyAbsent &&
+    options.legacyFallback &&
+    options.legacyFallback.instanceName !== options.ownership.instanceName
+  ) {
+    const legacyCheck = await verifyMemorystoreOwnershipForDelete({
+      instanceName: options.legacyFallback.instanceName,
+      projectId: options.ownership.projectId,
+      region: options.ownership.region,
+      expectedOwner: options.ownership.expectedOwner,
+    });
+    if (legacyCheck.ok && !legacyCheck.alreadyAbsent) {
+      cloudAlreadyAbsent = false;
+      activeDeletion = options.legacyFallback.deletion;
+    } else if (!legacyCheck.ok && !legacyCheck.detail.includes("belongs to a different tenant")) {
       return {
         status: "cloud-delete-failed",
-        detail: sanitizeForTerminal(check.detail),
+        detail: sanitizeForTerminal(legacyCheck.detail),
       };
     }
-    cloudAlreadyAbsent = check.alreadyAbsent;
   }
 
   if (!cloudAlreadyAbsent) {
-    const cloudDelete = await execCapture(options.deletion.command, options.deletion.args, {
+    const cloudDelete = await execCapture(activeDeletion.command, activeDeletion.args, {
       timeoutMs: EXEC_TIMEOUTS.cloudOperation,
     });
     cloudAlreadyAbsent = cloudDelete.exitCode !== 0 && isAlreadyGoneError(cloudDelete.stderr);

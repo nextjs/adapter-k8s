@@ -96,6 +96,7 @@ function extProcHeaders(
     { key: ":scheme", value: "https" },
     { key: ":authority", value: AUTHORITY },
     { key: "host", value: AUTHORITY },
+    { key: "x-forwarded-proto", value: "https" },
   ];
   for (const [key, value] of extra) {
     // Envoy delivers header values in `raw_value` (bytes) whenever it has them, and `raw_value`

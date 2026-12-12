@@ -1160,4 +1160,170 @@ describe("buildRoutingManifest public files", () => {
       }),
     ).not.toThrow();
   });
+
+  it("allows real Next.js 16.3.x getMiddlewareMatchers, getNamedRouteRegex, redirects, and onMatch patterns while catching evil matchers", async () => {
+    const { createRequire } = await import("node:module");
+    const req = createRequire(import.meta.url);
+    const { getMiddlewareMatchers } = req("next/dist/build/analysis/get-page-static-info") as {
+      getMiddlewareMatchers: (
+        matchers: string[],
+        opts: { nextConfig: Record<string, unknown> },
+      ) => Array<{ regexp: string; originalSource: string }>;
+    };
+    const { getNamedRouteRegex } = req("next/dist/shared/lib/router/utils/route-regex") as {
+      getNamedRouteRegex: (
+        route: string,
+        opts: { prefixRouteKeys: boolean },
+      ) => { namedRegex: string };
+    };
+    const { convertRedirects, convertRewrites } = req(
+      "next/dist/compiled/@vercel/routing-utils",
+    ) as {
+      convertRedirects: (
+        items: Array<{ source: string; destination: string; permanent: boolean }>,
+        status: number,
+      ) => Array<{ src: string }>;
+      convertRewrites: (
+        items: Array<{ source: string; destination: string }>,
+        locales: string[],
+      ) => Array<{ src: string }>;
+    };
+    const { modifyRouteRegex } = req("next/dist/lib/redirect-status") as {
+      modifyRouteRegex: (regex: string) => string;
+    };
+
+    const realMatchers = getMiddlewareMatchers(
+      [
+        "/about",
+        "/((?!api|_next/static|_next/image|favicon.ico).*)",
+        "/dashboard/:path*",
+        "/blog/:slug",
+        "/:path*",
+        "/api/:path+",
+      ],
+      { nextConfig: {} },
+    );
+    const realDynamicRoutes = [
+      "/blog/[slug]",
+      "/docs/[...slug]",
+      "/shop/[[...cat]]",
+      "/[lang]/items/[id]/[...rest]",
+    ].flatMap((route) => {
+      const base = getNamedRouteRegex(route, { prefixRouteKeys: true }).namedRegex.replace(
+        "^",
+        "^[/]?",
+      );
+      return [
+        { source: route, sourceRegex: base },
+        {
+          source: `${route}.rsc`,
+          sourceRegex: base.replace(
+            "(?:/)?$",
+            "(?<rscSuffix>\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+          ),
+        },
+      ];
+    });
+    const realRedirects = convertRedirects(
+      [
+        { source: "/old/:path*", destination: "/new/:path*", permanent: true },
+        { source: "/docs/:slug+", destination: "/v2/:slug+", permanent: true },
+      ],
+      307,
+    ).map((r) => ({ source: r.src, sourceRegex: modifyRouteRegex(r.src), destination: "/new" }));
+
+    const outputs = mockOutputs({
+      appPages: [mockAppPage({ pathname: "/" })],
+      middleware: {
+        id: "/middleware",
+        pathname: "/middleware",
+        filePath: "/app/.next/server/middleware.js",
+        runtime: "nodejs",
+        config: {
+          matchers: realMatchers.map((m) => ({ source: m.originalSource, sourceRegex: m.regexp })),
+        },
+      } as any,
+    });
+    const pools = new Map<string, PoolDefinition>([
+      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+    ]);
+    const routing = mockRouting({
+      beforeMiddleware: realRedirects as any,
+      dynamicRoutes: realDynamicRoutes as any,
+      onMatch: [
+        {
+          sourceRegex:
+            "/_next/static/(?:[^/]+/pages|pages|chunks|immutable|runtime|css|image|media|build123)/.+",
+          headers: { "cache-control": "public,max-age=31536000,immutable" },
+        },
+      ] as any,
+    });
+
+    expect(() =>
+      buildRoutingManifest({
+        routing,
+        outputs,
+        pools,
+        buildId: "build123",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.3.8",
+        projectDir: "/app",
+      }),
+    ).not.toThrow();
+
+    // Real Next.js compiled nested-repetition matcher & rewrite must still be rejected.
+    const [evilMw] = getMiddlewareMatchers(["/:path((?:a+)+)"], { nextConfig: {} });
+    expect(() =>
+      buildRoutingManifest({
+        routing: mockRouting(),
+        outputs: mockOutputs({
+          appPages: [mockAppPage({ pathname: "/" })],
+          middleware: {
+            id: "/middleware",
+            pathname: "/middleware",
+            filePath: "/app/.next/server/middleware.js",
+            runtime: "nodejs",
+            config: {
+              matchers: [{ source: evilMw!.originalSource, sourceRegex: evilMw!.regexp }],
+            },
+          } as any,
+        }),
+        pools,
+        buildId: "build123",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.3.8",
+        projectDir: "/app",
+      }),
+    ).toThrow(/unsafe sourceRegex/i);
+
+    const [evilRewrite] = convertRewrites(
+      [{ source: "/bad/:x((?:a|aa)+)", destination: "/ok" }],
+      [],
+    );
+    expect(() =>
+      buildRoutingManifest({
+        routing: mockRouting({
+          beforeFiles: [
+            {
+              source: "/bad/:x((?:a|aa)+)",
+              sourceRegex: modifyRouteRegex(evilRewrite!.src),
+              destination: "/ok",
+            },
+          ] as any,
+        }),
+        outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] }),
+        pools,
+        buildId: "build123",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.3.8",
+        projectDir: "/app",
+      }),
+    ).toThrow(/routeGraph\.beforeFiles\[0\].*unsafe sourceRegex/i);
+  });
 });

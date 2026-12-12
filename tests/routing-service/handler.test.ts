@@ -2606,7 +2606,7 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     releaseRoutingResponse(third);
   });
 
-  it("rejects conflicting or invalid :scheme and x-forwarded-proto pairs with 400 (CWE-345)", async () => {
+  it("validates :scheme and x-forwarded-proto with shared normalization and skips proof on tier divergence (CWE-345)", async () => {
     process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
     const handler = createRequestHandler(makeManifest(), null);
     vi.mocked(resolveRoutes).mockResolvedValue({
@@ -2621,21 +2621,32 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
       { key: "host", value: "app.example.com" },
     ];
 
-    // :scheme=http vs x-forwarded-proto=https
-    const httpVsHttps = await handler([
+    // :scheme=http behind a TLS-terminating outer LB setting x-forwarded-proto=https:
+    // both routing-service and pool-server derive "https", so the request succeeds and mints a valid proof.
+    const outerTlsLb = await handler([
       ...base,
       { key: ":scheme", value: "http" },
       { key: "x-forwarded-proto", value: "https" },
     ]);
-    expect(httpVsHttps.immediateResponse?.status?.code).toBe(400);
+    expect(outerTlsLb.immediateResponse).toBeUndefined();
+    const outerTlsMutation = outerTlsLb.requestHeaders!.response!.headerMutation!;
+    const outerTlsProof = outerTlsMutation.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    expect(
+      verifyAsPool(outerTlsProof, {
+        target: "/about",
+        headers: poolViewOf(outerTlsMutation, { "x-forwarded-proto": "https" }),
+      }),
+    ).toBe(true);
 
-    // :scheme=https vs x-forwarded-proto=http
-    const httpsVsHttp = await handler([
+    // Invalid :scheme value
+    const invalidScheme = await handler([
       ...base,
-      { key: ":scheme", value: "https" },
-      { key: "x-forwarded-proto", value: "http" },
+      { key: ":scheme", value: "javascript" },
+      { key: "x-forwarded-proto", value: "https" },
     ]);
-    expect(httpsVsHttp.immediateResponse?.status?.code).toBe(400);
+    expect(invalidScheme.immediateResponse?.status?.code).toBe(400);
 
     // Invalid x-forwarded-proto value
     const invalidProto = await handler([

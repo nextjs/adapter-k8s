@@ -578,4 +578,50 @@ describe("canonical source containment and symlink validation (CWE-59)", () => {
       ),
     ).toBe(true);
   });
+
+  it("blocks sibling app .k8s-adapter secrets in a monorepo and arbitrary outside node_modules targets (L2)", async () => {
+    const repoRoot = mkdtempSync(path.join(os.tmpdir(), "adapter-monorepo-"));
+    try {
+      const appA = path.join(repoRoot, "apps", "app-a");
+      const siblingKey = path.join(
+        repoRoot,
+        "apps",
+        "app-b",
+        ".k8s-adapter",
+        "internal-secret.key",
+      );
+      mkdirSync(appA, { recursive: true });
+      mkdirSync(path.dirname(siblingKey), { recursive: true });
+      writeFileSync(siblingKey, "c".repeat(64));
+
+      const stager = new BuildStager({ allowedSourceRoots: [appA, repoRoot] });
+      await expect(
+        stager.stageOutputAssets(
+          appA,
+          { assets: { "../app-b/.k8s-adapter/internal-secret.key": siblingKey } },
+          "ssr",
+          false,
+        ),
+      ).rejects.toThrow(/Refusing to stage operator state or secret file/);
+
+      // An arbitrary outside host directory named `node_modules` must NOT bypass containment.
+      const fakeHostNodeModules = path.join(outsideDir, "node_modules", "host-secret.txt");
+      mkdirSync(path.dirname(fakeHostNodeModules), { recursive: true });
+      writeFileSync(fakeHostNodeModules, "top-secret");
+      const linkInsideNodeModules = path.join(appA, "node_modules", "evil-pkg", "secret.txt");
+      mkdirSync(path.dirname(linkInsideNodeModules), { recursive: true });
+      symlinkSync(fakeHostNodeModules, linkInsideNodeModules);
+
+      await expect(
+        stager.stageOutputAssets(
+          appA,
+          { assets: { "node_modules/evil-pkg/secret.txt": linkInsideNodeModules } },
+          "ssr",
+          false,
+        ),
+      ).rejects.toThrow(/resolves outside the approved project and tracing roots/);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });
