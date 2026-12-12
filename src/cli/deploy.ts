@@ -61,6 +61,7 @@ import {
   ADAPTER_RELEASE_LABEL,
   assertSafeBuildId,
   assertSafeImageRegistry,
+  assertSafeKubernetesObjectName,
   assertSafeProbePath,
   assertSafeProjectId,
   assertSafeRegion,
@@ -531,6 +532,11 @@ export function buildHelmUpgradeArgs(options: {
   helmUpgradeMode?: HelmUpgradeMode;
   /** Explicit on every invocation so --reuse-values cannot retain an earlier enablement. */
   nativePoolRouting?: boolean;
+  /**
+   * Exact retained previous-build Deployment names the retention-cleanup Role may scale to zero
+   * via `resourceNames` (CWE-266). Empty/omitted leaves `deployments/scale` ungranted.
+   */
+  retentionScaleTargets?: string[];
 }): string[] {
   const {
     releaseName,
@@ -547,6 +553,7 @@ export function buildHelmUpgradeArgs(options: {
     imageDigests,
     poolHealthCheckPath,
     helmUpgradeMode = "server-side",
+    retentionScaleTargets,
   } = options;
   const namespace = resolveK8sNamespace(configuredNamespace);
   // H2: these values land in `helm --set` assignments — reject helm metacharacters
@@ -589,6 +596,13 @@ export function buildHelmUpgradeArgs(options: {
     // YAML scalar inside the rendered HealthCheckPolicy.
     assertSafeProbePath(poolHealthCheckPath, "poolHealthCheckPath");
     args.push("--set", `poolHealthCheckPath=${poolHealthCheckPath}`);
+  }
+
+  if (retentionScaleTargets && retentionScaleTargets.length > 0) {
+    for (const target of retentionScaleTargets) {
+      assertSafeKubernetesObjectName(target, "retention scale target");
+    }
+    args.push("--set-json", `retention.scaleTargets=${JSON.stringify(retentionScaleTargets)}`);
   }
 
   // S7: pin every image this deploy pushed to its immutable digest. Validated here for the
@@ -1939,6 +1953,13 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // more specific "collides with the currently-serving build" diagnosis.
   assertNoSelfNameCollision(releaseName, pools, buildId);
 
+  const retentionScaleTargets =
+    previousBuildId &&
+    previousBuildId !== buildId &&
+    previousPools.length > 0 &&
+    existsSync(path.join(outputDir, "chart", "templates", "retention-cleanup.yaml"))
+      ? previousPools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}-${previousBuildId}`))
+      : undefined;
   const overridesFile = path.join(projectDir, ".k8s-adapter", "helm", "values.override.yaml");
   const helmArgsBase = {
     releaseName,
@@ -1955,6 +1976,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     previousDefaultPool: previousBuildId
       ? (state?.defaultPools?.[previousBuildId] ?? previousPools[0] ?? defaultPool)
       : defaultPool,
+    ...(retentionScaleTargets ? { retentionScaleTargets } : {}),
     // First-upgrade probe migration. `helm upgrade` rewrites the stable HealthCheckPolicy
     // BEFORE the cutover, while the ACTIVE pods are still the OUTGOING build's — and a build
     // produced by an adapter from before /readyz existed answers only /healthz. Flipping the

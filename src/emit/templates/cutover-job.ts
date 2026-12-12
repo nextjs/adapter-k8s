@@ -15,10 +15,13 @@
 // correctness, and are deliberately absent here.
 import { createHash } from "node:crypto";
 import type { RoutingReadiness } from "../../composition-plan/index.js";
+import { legacyInternalSecretName } from "./internal-secret.js";
 import {
   assertSafeBuildId,
   assertSafeNamespace,
   assertSafeReleaseName,
+  assertSafeSecretName,
+  assertSafeServiceName,
   escapeHelmActions,
   keepAtBirthAnnotationEntries,
   renderImagePullSecrets,
@@ -38,6 +41,25 @@ export interface CutoverRbacOptions {
   readiness?: readonly RoutingReadiness[];
   hasEnvoyExtensionPolicy?: boolean;
   hasHealthCheckPolicy?: boolean;
+  /**
+   * Exact release-owned dispatch Secret names the Job may read (`get` only, `resourceNames`-bound)
+   * for edge revert and retention verification. Eliminates namespace-wide Secret disclosure.
+   * Defaults to the legacy release-scoped dispatch Secret name when omitted.
+   */
+  knownSecretNames?: readonly string[];
+  /**
+   * Exact stable Service names the Job may `patch` during selector cutover/revert. When provided,
+   * `services` `patch` is split into a `resourceNames`-scoped rule so unrelated namespace Services
+   * cannot be repointed.
+   */
+  stableServiceNames?: readonly string[];
+  /**
+   * Enable `pods/exec` ONLY when previous-build retention verification or explicit diagnostic exec
+   * is required. Off by default to avoid granting container exec across namespace pods.
+   */
+  hasRetention?: boolean;
+  /** Explicit opt-in for legacy namespace-wide dispatch-Secret GC (`list`/`delete` on secrets). */
+  allowNamespaceWideSecretGc?: boolean;
 }
 
 const BASE_RBAC_KEYS = new Set([
@@ -267,6 +289,7 @@ spec:
         app.kubernetes.io/component: ${CUTOVER_JOB_COMPONENT}
     spec:
       serviceAccountName: ${cutoverServiceAccountName(releaseName)}
+      automountServiceAccountToken: true
       restartPolicy: Never
 ${pullSecretsBlock}      securityContext:
         runAsNonRoot: true
@@ -329,12 +352,74 @@ ${pullSecretsBlock}      securityContext:
  * and cleanup uses the namespaced API directly.
  */
 export function renderCutoverRbac(options: CutoverRbacOptions): string {
-  const { releaseName, namespace } = options;
+  const {
+    releaseName,
+    namespace,
+    knownSecretNames,
+    stableServiceNames,
+    hasRetention = false,
+    allowNamespaceWideSecretGc = false,
+  } = options;
   assertSafeReleaseName(releaseName);
   assertSafeNamespace(namespace);
   const sa = cutoverServiceAccountName(releaseName);
   const role = cutoverRoleName(releaseName);
   const additionalRules = renderAdditionalRbacRules(options);
+
+  const normalizedSecretNames = [
+    ...new Set(
+      knownSecretNames && knownSecretNames.length > 0
+        ? knownSecretNames
+        : [legacyInternalSecretName(releaseName)],
+    ),
+  ].sort(compareStrings);
+  for (const name of normalizedSecretNames) assertSafeSecretName(name);
+
+  const normalizedServiceNames = stableServiceNames
+    ? [...new Set(stableServiceNames)].sort(compareStrings)
+    : undefined;
+  if (normalizedServiceNames) {
+    for (const name of normalizedServiceNames) assertSafeServiceName(name);
+  }
+
+  // CWE-266: bind `services` `patch` strictly to the release's known stable Services when known,
+  // so a reused SA token cannot repoint unrelated Services in the namespace.
+  const serviceRules =
+    normalizedServiceNames && normalizedServiceNames.length > 0
+      ? `  # E1 selector cutover + revert: patch ONLY this release's stable Services by exact name.
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ${JSON.stringify(normalizedServiceNames)}
+    verbs: ["patch"]
+  # E1/E6 read and superseded versioned-Service cleanup.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "delete"]`
+      : `  # E1 selector cutover + revert: read the exact live selectors, patch them by NAME.
+  # E6 deletes superseded builds' versioned Services.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "patch", "delete"]`;
+
+  // CWE-266: omit `pods/exec` by default (only retention index verification requires it;
+  // failure-path diagnostics fall back gracefully to `pods/log`).
+  const podExecRule = hasRetention
+    ? `  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]\n`
+    : "";
+
+  // CWE-266: constrain Secret reads strictly to this release's known dispatch Secret names via
+  // `resourceNames` instead of granting namespace-wide Secret `get`/`list`/`delete`.
+  const secretRule = allowNamespaceWideSecretGc
+    ? `  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "delete"]`
+    : `  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ${JSON.stringify(normalizedSecretNames)}
+    verbs: ["get"]`;
+
   return `{{- if eq .Values.cutover.mode "job" }}
 apiVersion: v1
 kind: ServiceAccount
@@ -347,6 +432,7 @@ metadata:
   annotations:
     {{- toYaml .Values.cutover.serviceAccount.annotations | nindent 4 }}
   {{- end }}
+automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -356,11 +442,7 @@ metadata:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: ${CUTOVER_JOB_COMPONENT}
 rules:
-  # E1 selector cutover + revert: read the exact live selectors, patch them by NAME.
-  # E6 deletes superseded builds' versioned Services.
-  - apiGroups: [""]
-    resources: ["services"]
-    verbs: ["get", "list", "patch", "delete"]
+${serviceRules}
   # D1/D2 rollout waits (get/list/watch), N64 live replica read (get), edge revert
   # patches the routing Deployment (patch), E6 deletes superseded builds' Deployments.
   - apiGroups: ["apps"]
@@ -380,15 +462,11 @@ rules:
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["get", "list", "create", "patch", "delete"]
-  # D7 readiness gate lists pods by label and reads their Ready condition; the failure
-  # diagnostics run the in-pod /readyz probe (pods/exec) and read pod logs.
+  # D7 readiness gate lists pods by label and reads their Ready condition; logs stay read-only.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ${JSON.stringify(options.hasHealthCheckPolicy ? ["get", "list", "patch"] : ["get", "list"])}
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
-  - apiGroups: [""]
+${podExecRule}  - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
   # D3 waits on the route-ext registration Job; E6 GCs superseded route-ext Jobs.
@@ -401,11 +479,8 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
-  # Edge revert probes the target build's per-build dispatch Secret BY NAME before
-  # moving the secretKeyRef (N87); E6 prunes unreferenced dispatch Secrets.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "list", "delete"]
+  # Edge revert and retention probe ONLY this release's known dispatch Secret(s) by exact name.
+${secretRule}
   # E6's retained stable-resource sweep lists PodDisruptionBudgets by label, reads each
   # to confirm it selects the pool it claims to, and deletes the obsolete ones. Without
   # this rule the sweep is forbidden — non-fatal (it runs after the state commit and is

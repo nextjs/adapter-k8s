@@ -36,6 +36,8 @@ import {
   renderCutoverRbac,
   renderEmitMetadataConfigMap,
 } from "../emit/templates/cutover-job.js";
+import { internalSecretName, legacyInternalSecretName } from "../emit/templates/internal-secret.js";
+import { renderLifecycleServiceAccountAdmission } from "../emit/templates/service-account-admission.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { assertCompositionPlanInvocation, loadLocalCompositionPlan } from "./composition-plan.js";
@@ -1227,6 +1229,15 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         if (previousBuildId) pinnedDefaultPool = values.activeDefaultPool as string;
       }
     }
+    const hasRetentionCleanup = chartFiles.includes("templates/retention-cleanup.yaml");
+    if (hasRetentionCleanup && previousBuildId && previousBuildId !== buildId) {
+      values.retention = {
+        ...(values.retention as Record<string, unknown> | undefined),
+        scaleTargets: pools.map((pool) =>
+          sanitizeK8sName(`${releaseName}-${pool}-${previousBuildId}`),
+        ),
+      };
+    }
     const valuesPath = path.join(stageDir, "values", "values.yaml");
     writeFileSync(valuesPath, header + JSON.stringify(values, null, 2));
 
@@ -1282,6 +1293,15 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           ...(imagePullSecrets.length > 0 ? { pullSecrets: imagePullSecrets } : {}),
         }),
       );
+      const knownSecretNames = [
+        internalSecretName(releaseName, buildId),
+        ...(previousBuildId ? [internalSecretName(releaseName, previousBuildId)] : []),
+        legacyInternalSecretName(releaseName),
+      ];
+      const stableServiceNames = [
+        ...pools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}`)),
+        ...(jobMetadata.hasPortableOrigin ? [sanitizeK8sName(`${releaseName}-origin`)] : []),
+      ];
       writeFileSync(
         path.join(templatesDir, "cutover-rbac.yaml"),
         renderCutoverRbac({
@@ -1290,6 +1310,20 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           readiness: compositionSnapshot?.plan.operations.resources.readiness ?? [],
           hasEnvoyExtensionPolicy: jobMetadata.hasEnvoyExtensionPolicy === true,
           hasHealthCheckPolicy,
+          knownSecretNames,
+          stableServiceNames,
+          hasRetention: hasRetentionCleanup,
+        }),
+      );
+      writeFileSync(
+        path.join(templatesDir, "lifecycle-admission-policy.yaml"),
+        renderLifecycleServiceAccountAdmission({
+          releaseName,
+          namespace,
+          reserveRetentionCleanup: hasRetentionCleanup,
+          reserveCutoverJob: true,
+          ...(preflightCutoverImage ? { cutoverImage: preflightCutoverImage } : {}),
+          helmGated: true,
         }),
       );
       writeFileSync(

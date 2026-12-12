@@ -1,12 +1,19 @@
 import { createHash } from "node:crypto";
 import {
   assertSafeBuildId,
+  assertSafeKubernetesObjectName,
   assertSafePoolName,
   assertSafeReleaseName,
   renderImagePullSecrets,
 } from "./utils.js";
 import { DIGEST_RE } from "../../pipeline/digests.js";
 import type { TargetArchitecture } from "../../target-platform.js";
+
+/** Stable ServiceAccount/Role/CronJob name for expired retention cleanup. */
+export function retentionCleanupServiceAccountName(releaseName: string): string {
+  assertSafeReleaseName(releaseName);
+  return `${releaseName.slice(0, 24)}-retire-${createHash("sha256").update(releaseName).digest("hex").slice(0, 8)}`;
+}
 
 export function renderRetentionCleanup(options: {
   releaseName: string;
@@ -15,6 +22,12 @@ export function renderRetentionCleanup(options: {
   imageDigest?: string;
   nodeArchitecture: TargetArchitecture;
   pullSecrets?: string[];
+  /**
+   * Optional static list of exact retained Deployment names permitted for `deployments/scale`
+   * `patch`. When omitted, the template binds `resourceNames` dynamically from
+   * `.Values.retention.scaleTargets` (emitting NO `deployments/scale` rule when empty).
+   */
+  scaleTargets?: string[];
 }): string {
   const {
     releaseName,
@@ -23,6 +36,7 @@ export function renderRetentionCleanup(options: {
     imageDigest,
     nodeArchitecture,
     pullSecrets = [],
+    scaleTargets,
   } = options;
   assertSafeReleaseName(releaseName);
   assertSafeBuildId(buildId);
@@ -31,7 +45,12 @@ export function renderRetentionCleanup(options: {
     throw new Error("Invalid cleanup image digest");
   if (nodeArchitecture !== "amd64" && nodeArchitecture !== "arm64")
     throw new Error("Invalid cleanup architecture");
-  const name = `${releaseName.slice(0, 24)}-retire-${createHash("sha256").update(releaseName).digest("hex").slice(0, 8)}`;
+  if (scaleTargets !== undefined) {
+    for (const target of scaleTargets) {
+      assertSafeKubernetesObjectName(target, "retention scale target");
+    }
+  }
+  const name = retentionCleanupServiceAccountName(releaseName);
   const pool = `(index .Values.pools "${poolName}")`;
   const image =
     `{{ .Values.global.image.registry }}/{{ ${pool}.image.repository }}` +
@@ -42,10 +61,33 @@ export function renderRetentionCleanup(options: {
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: retention-cleanup`;
+  // CWE-266: never grant namespace-wide `deployments/scale` without `resourceNames`.
+  // Constrain `patch` strictly to the exact retained previous-build Deployment names
+  // (populated at deploy/emit time via `.Values.retention.scaleTargets`, or omitted completely
+  // when no retained build exists).
+  const scaleRule =
+    scaleTargets !== undefined
+      ? scaleTargets.length > 0
+        ? `  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    resourceNames:
+${scaleTargets.map((t) => `      - "${t}"`).join("\n")}
+    verbs: ["patch"]\n`
+        : ""
+      : `{{- if and .Values.retention .Values.retention.scaleTargets }}
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    resourceNames:
+    {{- range .Values.retention.scaleTargets }}
+      - {{ . | quote }}
+    {{- end }}
+    verbs: ["patch"]
+{{- end }}\n`;
   return `apiVersion: v1
 kind: ServiceAccount
 metadata:
 ${metadata}
+automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -62,10 +104,7 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["list"]
-  - apiGroups: ["apps"]
-    resources: ["deployments/scale"]
-    verbs: ["get", "patch"]
-  - apiGroups: ["autoscaling"]
+${scaleRule}  - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["list"]
 ---
@@ -104,6 +143,7 @@ spec:
             app.kubernetes.io/component: retention-cleanup
         spec:
           serviceAccountName: ${name}
+          automountServiceAccountToken: true
           restartPolicy: Never
           nodeSelector:
             kubernetes.io/arch: "${nodeArchitecture}"

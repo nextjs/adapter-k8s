@@ -1,6 +1,6 @@
 // src/emit/helm.ts
 import { createHash } from "node:crypto";
-import { sanitizeK8sName } from "./templates/utils.js";
+import { resolveK8sNamespace, sanitizeK8sName } from "./templates/utils.js";
 import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../types.js";
 import { renderChartYaml } from "./templates/chart-yaml.js";
 import { renderInternalSecret } from "./templates/internal-secret.js";
@@ -8,6 +8,7 @@ import { renderValkeySecret } from "./templates/valkey-secret.js";
 import { renderValuesYaml } from "./templates/values-yaml.js";
 import { renderDeployment } from "./templates/deployment.js";
 import { renderRetentionCleanup } from "./templates/retention-cleanup.js";
+import { renderLifecycleServiceAccountAdmission } from "./templates/service-account-admission.js";
 import { renderService, renderActiveService, renderOriginService } from "./templates/service.js";
 import { renderHPA } from "./templates/hpa.js";
 import {
@@ -81,6 +82,7 @@ export function generateHelmChart({
   imageRegistry,
   routingManifest,
   releaseName = "nextjs",
+  namespace,
   extensionChainJson,
   routingFailOpen,
   infrastructure,
@@ -97,6 +99,7 @@ export function generateHelmChart({
   imageRegistry: string;
   routingManifest: RoutingManifest;
   releaseName?: string;
+  namespace?: string;
   extensionChainJson?: string;
   /** Mirrors the GCP callout failOpen to the server (ROUTING_FAIL_OPEN) for a consistent policy. */
   routingFailOpen?: boolean;
@@ -308,6 +311,12 @@ export function generateHelmChart({
       nodeArchitecture: targetArchitecture(targetPlatform),
       ...(imageDigests?.[defaultPool] ? { imageDigest: imageDigests[defaultPool]! } : {}),
       ...(pullSecrets ? { pullSecrets } : {}),
+    });
+    files["templates/lifecycle-admission-policy.yaml"] = renderLifecycleServiceAccountAdmission({
+      releaseName,
+      namespace: resolveK8sNamespace(namespace ?? compiledTarget?.plan.metadata.namespace),
+      reserveRetentionCleanup: true,
+      helmGated: true,
     });
   }
   for (const poolName of pools.keys()) {

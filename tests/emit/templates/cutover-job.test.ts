@@ -261,13 +261,20 @@ describe("renderCutoverJob", () => {
 /** Parse the rendered Role's rules into `apiGroup/resource -> verbs`. */
 function roleRules(yaml: string): Map<string, string[]> {
   const out = new Map<string, string[]>();
-  const re = /- apiGroups: \[(.*)\]\n\s+resources: \[(.*)\]\n\s+verbs: \[(.*)\]/g;
+  const re =
+    /- apiGroups: \[(.*)\]\n\s+resources: \[(.*)\]\n(?:\s+resourceNames: \[.*\]\n)?\s+verbs: \[(.*)\]/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(yaml))) {
     const groups = JSON.parse(`[${m[1]}]`) as string[];
     const resources = JSON.parse(`[${m[2]}]`) as string[];
     const verbs = JSON.parse(`[${m[3]}]`) as string[];
-    for (const g of groups) for (const r of resources) out.set(g ? `${g}/${r}` : r, verbs);
+    for (const g of groups) {
+      for (const r of resources) {
+        const key = g ? `${g}/${r}` : r;
+        const existing = out.get(key);
+        out.set(key, existing ? [...existing, ...verbs] : verbs);
+      }
+    }
   }
   return out;
 }
@@ -309,17 +316,16 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
       "apps/deployments/scale": ["patch", "update"],
       // D6 warm-up patch, E5 delete, the revert path's `kubectl autoscale` create.
       "autoscaling/horizontalpodautoscalers": ["get", "list", "create", "patch", "delete"],
-      // D7 lists pods and reads Ready; the diagnostics exec /readyz and read logs.
+      // D7 lists pods and reads Ready; pods/exec is omitted by default (CWE-266).
       pods: ["get", "list", "patch"],
-      "pods/exec": ["create"],
       "pods/log": ["get"],
       // D3 waits on the route-ext Job; E6 GCs superseded ones.
       "batch/jobs": ["get", "list", "watch", "delete"],
       // The state ConfigMap (create/replace under the N23 precondition), snapshot
       // retention (annotate/label = patch), E6 pruning.
       configmaps: ["get", "list", "create", "update", "patch", "delete"],
-      // The edge revert probes the target build's dispatch Secret by name (N87); E6 prunes.
-      secrets: ["get", "list", "delete"],
+      // CWE-266: Secrets are constrained to `get` on known release dispatch Secrets by name.
+      secrets: ["get"],
       // E6's retained stable-resource sweep lists PDBs by label, reads each to confirm it
       // selects the pool it claims to, and deletes the obsolete ones.
       "policy/poddisruptionbudgets": ["get", "list", "delete"],
@@ -335,6 +341,30 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
     });
     for (const verbs of rules.values()) expect(verbs).not.toContain("*");
     expect(out).not.toContain('resources: ["*"]');
+    expect(out).toContain("automountServiceAccountToken: false");
+    expect(out).not.toContain('resources: ["pods/exec"]');
+  });
+
+  it("constrains secrets get and services patch via resourceNames and enables pods/exec only with retention (CWE-266)", () => {
+    const scoped = renderCutoverRbac({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      knownSecretNames: ["my-app-ihs-build1-aaaaaaaa", "my-app-internal-header-secret"],
+      stableServiceNames: ["my-app-ssr", "my-app-origin"],
+      hasRetention: false,
+    });
+    expect(scoped).toContain(
+      'resourceNames: ["my-app-ihs-build1-aaaaaaaa","my-app-internal-header-secret"]',
+    );
+    expect(scoped).toContain('resourceNames: ["my-app-origin","my-app-ssr"]');
+    expect(scoped).not.toContain('resources: ["pods/exec"]');
+
+    const withRetention = renderCutoverRbac({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      hasRetention: true,
+    });
+    expect(withRetention).toContain('resources: ["pods/exec"]');
   });
 
   it("never grants WRITE on the objects the Job only reads", () => {

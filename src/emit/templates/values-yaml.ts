@@ -203,6 +203,17 @@ export function renderValuesYaml({
     // readiness; `deploy` overrides it to the liveness path for one cycle when the outgoing
     // build may predate /readyz (see AdapterState.readinessPathSupported).
     poolHealthCheckPath: POOL_READINESS_PATH,
+    // CWE-266: exact retained previous-build Deployment names the retention-cleanup Role may
+    // scale to zero via `resourceNames`. Empty on initial deploy / post-expiry (no scale grant).
+    retention: {
+      scaleTargets: [] as string[],
+    },
+    // Cluster-scoped ValidatingAdmissionPolicy opt-in (Kubernetes 1.33+): reserves privileged
+    // lifecycle ServiceAccounts (retention-cleanup, cutover-job) strictly for their Job Pods.
+    // Off by default because namespace-scoped Helm installs cannot create cluster-scoped policies.
+    admission: {
+      reserveLifecycleServiceAccounts: false,
+    },
   };
 
   // N68. NO wall-clock stamp here. The header used to carry

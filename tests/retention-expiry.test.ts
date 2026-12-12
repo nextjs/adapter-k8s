@@ -198,7 +198,35 @@ it("renders a bounded, credential-isolated cleanup job using the pinned pool ima
   expect(yaml).toContain("/app/retention-cleanup.cjs");
   expect(yaml).toContain("image.repository }}@sha256:");
   expect(yaml).toContain("registry-auth");
+  expect(yaml).toContain("automountServiceAccountToken: false");
   expect(yaml).not.toContain('resources: ["secrets"]');
+  // deployments/scale is gated on .Values.retention.scaleTargets and bound by resourceNames (CWE-266).
+  expect(yaml).toContain("{{- if and .Values.retention .Values.retention.scaleTargets }}");
   expect(yaml).toContain('resources: ["deployments/scale"]');
+  expect(yaml).toContain("resourceNames:");
+  expect(yaml).toContain('verbs: ["patch"]');
   expect(yaml).toContain("readOnlyRootFilesystem: true");
+});
+
+it("omits deployments/scale entirely when scaleTargets is empty and constrains resourceNames when set (CWE-266)", () => {
+  const empty = renderRetentionCleanup({
+    releaseName: "rel",
+    buildId: "new",
+    poolName: "web",
+    nodeArchitecture: "amd64",
+    scaleTargets: [],
+  });
+  expect(empty).not.toContain('resources: ["deployments/scale"]');
+
+  const scoped = renderRetentionCleanup({
+    releaseName: "rel",
+    buildId: "new",
+    poolName: "web",
+    nodeArchitecture: "amd64",
+    scaleTargets: ["rel-web-old1"],
+  });
+  expect(scoped).toContain('resources: ["deployments/scale"]');
+  expect(scoped).toContain('- "rel-web-old1"');
+  expect(scoped).toContain('verbs: ["patch"]');
+  expect(scoped).not.toContain('verbs: ["get", "patch"]');
 });

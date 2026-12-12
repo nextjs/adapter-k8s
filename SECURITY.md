@@ -125,6 +125,15 @@ Two rules regardless of provider:
 
 **Residual risk:** the namespace is configurable and defaults to `default`. Without admission restrictions, an actor who can create Pods in the registration Job’s namespace can select its Kubernetes service account and mount that namespace’s Secrets. The deploy identity’s permitted traffic-extension operations apply project-wide, including other releases’ resources. Separate namespaces alone do not narrow that IAM binding.
 
+## In-cluster lifecycle RBAC and admission reservation
+
+Two optional features emit namespace-scoped ServiceAccounts with Kubernetes API access:
+
+- **Previous-build retention cleanup (`<release>-retire-<hash>`)**: sets `automountServiceAccountToken: false` on the ServiceAccount and binds `deployments/scale` `patch` strictly via `resourceNames` from `.Values.retention.scaleTargets` (exact retained previous-build Deployment names — zero scale permission when no build is retained).
+- **GitOps cutover Job (`<release>-cutover-sa`, `--cutover job`)**: sets `automountServiceAccountToken: false` on the ServiceAccount, scopes `secrets` `get` strictly via `resourceNames` to this release's known dispatch Secret names (no namespace-wide Secret `list`/`delete` by default), scopes `services` `patch` via `resourceNames` to this release's stable pool/origin Services, and omits `pods/exec` unless previous-build retention is enabled.
+
+In shared namespaces where lower-trust principals can create Pods, apply the emitted Kubernetes 1.33+ `ValidatingAdmissionPolicy` (`templates/lifecycle-admission-policy.yaml`, opt-in via `--set admission.reserveLifecycleServiceAccounts=true` when installing with cluster-admin permissions) so the API server denies any non-Job or mismatched-image Pod selecting `<release>-retire-<hash>` or `<release>-cutover-sa`.
+
 ## Other defaults
 
 - **HTTPS redirect**: with TLS enabled, the chart emits an HTTP→HTTPS `RequestRedirect` route so plaintext is never served.

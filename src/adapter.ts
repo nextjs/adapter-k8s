@@ -852,6 +852,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         imageRegistry,
         routingManifest,
         releaseName,
+        namespace,
         ...(extensionChain ? { extensionChainJson: extensionChain } : {}),
         routingFailOpen: failureModeAllow,
         infrastructure: {

@@ -1,4 +1,6 @@
 import { renderRetentionInventory } from "../../src/emit/templates/retention.js";
+import { renderLifecycleServiceAccountAdmission } from "../../src/emit/templates/service-account-admission.js";
+import { renderCutoverJob, renderCutoverRbac } from "../../src/emit/templates/cutover-job.js";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -259,5 +261,116 @@ describe.skipIf(!helm || !kubeconform)("generated chart Kubernetes schemas", () 
     expect(output).toContain("Invalid: 0");
     expect(output).toContain("Errors: 0");
     expect(output).toMatch(/Skipped: [1-9]/);
+  });
+
+  it("strict-validates retention cleanup RBAC, cutover RBAC, and ValidatingAdmissionPolicy against K8s 1.33.0", () => {
+    const target = defineTarget({
+      cluster: kubernetesCluster(),
+      exposure: ingressExposure({
+        className: "nginx",
+        hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
+        tlsSecretName: "app-tls",
+        ingressSources: {
+          cidrs: [],
+          podSelectors: [
+            {
+              namespace: "network",
+              labels: { "app.kubernetes.io/instance": "external-ingress-nginx" },
+            },
+          ],
+        },
+      }),
+    });
+    const config = {
+      pools: { default: { routes: ["appPages"] } },
+      retention: { enabled: true, gracePeriodSeconds: 300 },
+      target,
+    } as K8sAdapterConfig;
+    const compiledTarget = compileTarget(target, {
+      releaseName: "schema-lifecycle",
+      namespace: "default",
+      buildId: "schema-build",
+      imageRegistry: "ghcr.io/example/apps",
+      pools: ["default"],
+      defaultPool: "default",
+      failurePolicy: "closed",
+    });
+    const files = generateHelmChart({
+      pools,
+      buildId: "schema-build",
+      nextVersion: "16.3.8",
+      config,
+      imageRegistry: "ghcr.io/example/apps",
+      routingManifest,
+      releaseName: "schema-lifecycle",
+      internalSecret: "d".repeat(64),
+      compiledTarget,
+    });
+    files["templates/cutover-job.yaml"] = renderCutoverJob({
+      releaseName: "schema-lifecycle",
+      buildId: "schema-build",
+    });
+    files["templates/cutover-rbac.yaml"] = renderCutoverRbac({
+      releaseName: "schema-lifecycle",
+      namespace: "default",
+      knownSecretNames: ["schema-lifecycle-ihs-schema-build-12345678"],
+      stableServiceNames: ["schema-lifecycle-default", "schema-lifecycle-origin"],
+      hasRetention: true,
+    });
+    files["templates/lifecycle-admission-policy.yaml"] = renderLifecycleServiceAccountAdmission({
+      releaseName: "schema-lifecycle",
+      namespace: "default",
+      reserveRetentionCleanup: true,
+      reserveCutoverJob: true,
+      cutoverImage: "ghcr.io/next-community/adapter-k8s-cutover@sha256:" + "a".repeat(64),
+    });
+
+    const root = mkdtempSync(path.join(tmpdir(), "adapter-k8s-schema-lifecycle-"));
+    tempDirs.push(root);
+    for (const [relativePath, body] of Object.entries(files)) {
+      const filePath = path.join(root, relativePath);
+      mkdirSync(path.dirname(filePath), { recursive: true });
+      writeFileSync(filePath, body);
+    }
+    const valuesPath = path.join(root, "schema-values.yaml");
+    writeFileSync(
+      valuesPath,
+      [
+        "global:",
+        "  networkPolicy:",
+        '    podCidrs: ["10.244.0.0/16"]',
+        '    nodeCidrs: ["10.0.0.0/16"]',
+        "    strict: true",
+        "cutover:",
+        '  mode: "job"',
+        "retention:",
+        '  scaleTargets: ["schema-lifecycle-default-prev"]',
+        "admission:",
+        "  reserveLifecycleServiceAccounts: true",
+        "",
+      ].join("\n"),
+    );
+    const rendered = path.join(root, "rendered.yaml");
+    writeFileSync(
+      rendered,
+      execFileSync(helm!, ["template", "schema-lifecycle", root, "--values", valuesPath], {
+        encoding: "utf8",
+      }),
+    );
+    const validation = execFileSync(
+      kubeconform!,
+      [
+        "-strict",
+        "-summary",
+        "-kubernetes-version",
+        "1.33.0",
+        "-schema-location",
+        "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/5a69f8365c9d3ed7de997f5365e22481cf775fa2/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json",
+        rendered,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(validation).toContain("Invalid: 0");
+    expect(validation).toContain("Errors: 0");
   });
 });
