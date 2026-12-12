@@ -82,10 +82,16 @@ export interface CutoverRbacOptions {
    */
   knownHpaNames?: readonly string[];
   /**
-   * Exact ConfigMap names (state CM, routing-manifest snapshots, composition plans, emit-metadata)
-   * the Job may `update`/`patch`/`delete`. Eliminates namespace-wide ConfigMap overwrite/delete.
+   * Exact ConfigMap names (state CM, current/previous routing-manifest snapshots, composition plans)
+   * the Job may `update`/`patch`. Eliminates namespace-wide ConfigMap overwrite.
    */
   knownConfigMapNames?: readonly string[];
+  /**
+   * Exact superseded (N-2) ConfigMap names the Job may `delete` during E6 GC.
+   * Separated from `knownConfigMapNames` so `<release>-adapter-state` and N-1 snapshots cannot
+   * be deleted by the cutover Role.
+   */
+  knownDeletableConfigMapNames?: readonly string[];
   /**
    * Exact superseded Job names (e.g. previous route-ext Job) the Job may `delete`.
    * When provided (including `[]`), eliminates namespace-wide `batch/jobs` `delete`.
@@ -401,6 +407,7 @@ export function renderCutoverRbac(options: CutoverRbacOptions): string {
     knownDeletableDeploymentNames,
     knownHpaNames,
     knownConfigMapNames,
+    knownDeletableConfigMapNames,
     knownDeletableJobNames,
     hasRetention = false,
     allowNamespaceWideSecretGc = false,
@@ -450,6 +457,10 @@ export function renderCutoverRbac(options: CutoverRbacOptions): string {
   );
   const hpaNames = normalizeObjectNames(knownHpaNames, "cutover HPA");
   const configMapNames = normalizeObjectNames(knownConfigMapNames, "cutover ConfigMap");
+  const deletableConfigMapNames = normalizeObjectNames(
+    knownDeletableConfigMapNames,
+    "cutover deletable ConfigMap",
+  );
   const deletableJobNames = normalizeObjectNames(knownDeletableJobNames, "cutover deletable Job");
 
   // CWE-266: bind `services` `patch` strictly to the release's known stable Services and
@@ -589,19 +600,28 @@ export function renderCutoverRbac(options: CutoverRbacOptions): string {
         `    verbs: ["get", "list", "watch", "delete"]`;
 
   const configMapRule =
-    configMapNames !== undefined
+    configMapNames !== undefined || deletableConfigMapNames !== undefined
       ? [
           `  # State ConfigMap creation (first deploy) and read-only snapshot/plan discovery.`,
           `  - apiGroups: [""]`,
           `    resources: ["configmaps"]`,
           `    verbs: ["get", "list", "create"]`,
-          ...(configMapNames.length > 0
+          ...(configMapNames && configMapNames.length > 0
             ? [
-                `  # State/snapshot/plan ConfigMap mutations scoped strictly to this release's known names.`,
+                `  # State/snapshot/plan ConfigMap updates scoped strictly to this release's known names.`,
                 `  - apiGroups: [""]`,
                 `    resources: ["configmaps"]`,
                 `    resourceNames: ${JSON.stringify(configMapNames)}`,
-                `    verbs: ["update", "patch", "delete"]`,
+                `    verbs: ${JSON.stringify(deletableConfigMapNames === undefined ? ["update", "patch", "delete"] : ["update", "patch"])}`,
+              ]
+            : []),
+          ...(deletableConfigMapNames && deletableConfigMapNames.length > 0
+            ? [
+                `  # E6 snapshot/plan/emit-meta ConfigMap GC scoped strictly to superseded (N-2) builds.`,
+                `  - apiGroups: [""]`,
+                `    resources: ["configmaps"]`,
+                `    resourceNames: ${JSON.stringify(deletableConfigMapNames)}`,
+                `    verbs: ["delete"]`,
               ]
             : []),
         ].join("\n")

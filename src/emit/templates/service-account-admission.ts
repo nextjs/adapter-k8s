@@ -33,8 +33,16 @@ import {
 import { retentionCleanupServiceAccountName } from "./retention-cleanup.js";
 import { CUTOVER_JOB_COMPONENT, cutoverServiceAccountName } from "./cutover-job.js";
 
-const JOB_CONTROLLER_USERNAME = "system:serviceaccount:kube-system:job-controller";
-const CRONJOB_CONTROLLER_USERNAME = "system:serviceaccount:kube-system:cronjob-controller";
+const POD_CONTROLLER_USERNAMES = [
+  "system:serviceaccount:kube-system:job-controller",
+  // Distributions running kube-controller-manager without --use-service-account-credentials
+  // authenticate both job and cronjob controllers as the cluster control-plane identity.
+  "system:kube-controller-manager",
+] as const;
+const JOB_CREATOR_CONTROLLER_USERNAMES = [
+  "system:serviceaccount:kube-system:cronjob-controller",
+  "system:kube-controller-manager",
+] as const;
 
 export interface LifecycleServiceAccountAdmissionOptions {
   releaseName: string;
@@ -135,14 +143,16 @@ export function renderLifecycleServiceAccountAdmission(
   const policyName = lifecycleAdmissionPolicyName(releaseName, namespace);
   const validations: Array<{ expression: string; message: string; rawExpression?: boolean }> = [];
 
-  const isPodCreateOrUpdate = `request.resource.group == '' && request.resource.resource == 'pods' && request.subResource == ''`;
-  const isPodEphemeralContainers = `request.resource.group == '' && request.resource.resource == 'pods' && request.subResource == 'ephemeralcontainers'`;
-  const isBatchJob = `request.resource.group == 'batch' && request.resource.resource == 'jobs' && request.subResource == ''`;
+  const isPodCreateOrUpdate = `request.resource.group == '' && request.resource.resource == 'pods' && (!has(request.subResource) || request.subResource == '')`;
+  const isPodEphemeralContainers = `request.resource.group == '' && request.resource.resource == 'pods' && has(request.subResource) && request.subResource == 'ephemeralcontainers'`;
+  const isBatchJob = `request.resource.group == 'batch' && request.resource.resource == 'jobs' && (!has(request.subResource) || request.subResource == '')`;
+  const podControllersList = `[${POD_CONTROLLER_USERNAMES.map(celStringLiteral).join(", ")}]`;
+  const cronjobControllersList = `[${JOB_CREATOR_CONTROLLER_USERNAMES.map(celStringLiteral).join(", ")}]`;
 
   if (reserveRetentionCleanup) {
     const sa = retentionCleanupServiceAccountName(releaseName);
     const podClauses = [
-      `request.userInfo.username == ${celStringLiteral(JOB_CONTROLLER_USERNAME)}`,
+      `request.userInfo.username in ${podControllersList}`,
       `has(object.metadata.labels)`,
       `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
       `object.metadata.labels['app.kubernetes.io/component'] == 'retention-cleanup'`,
@@ -163,7 +173,7 @@ export function renderLifecycleServiceAccountAdmission(
       expression:
         `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
         `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
-        `(request.userInfo.username == ${celStringLiteral(CRONJOB_CONTROLLER_USERNAME)} && ` +
+        `(request.userInfo.username in ${cronjobControllersList} && ` +
         buildRetentionContainerClauses("object.spec.template.spec", retentionImage).join(" && ") +
         `)`,
       message: `ServiceAccount ${sa} may only be selected on Jobs created by kube-system:cronjob-controller for release ${releaseName}.`,
@@ -173,7 +183,7 @@ export function renderLifecycleServiceAccountAdmission(
   if (reserveCutoverJob) {
     const sa = cutoverServiceAccountName(releaseName);
     const podClauses = [
-      `request.userInfo.username == ${celStringLiteral(JOB_CONTROLLER_USERNAME)}`,
+      `request.userInfo.username in ${podControllersList}`,
       `has(object.metadata.labels)`,
       `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
       `object.metadata.labels['app.kubernetes.io/component'] == ${celStringLiteral(CUTOVER_JOB_COMPONENT)}`,
@@ -208,16 +218,17 @@ export function renderLifecycleServiceAccountAdmission(
       const prefix =
         `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
         `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || (`;
-      // Render optional `.Values.admission.allowedCutoverJobCreators` directly into the CEL rule
-      // when provided by the cluster admin via Helm values.
+      // Render optional `.Values.admission.allowedCutoverJobCreators` via `toJson` inside a YAML
+      // literal block scalar (`|-`), so quotes, backslashes, and colons stay valid in both YAML
+      // and CEL without nested string escaping.
       const helmCreatorCheck =
         `{{- if and .Values.admission .Values.admission.allowedCutoverJobCreators }}` +
         `request.userInfo.username in [` +
         `{{- range $i, $u := .Values.admission.allowedCutoverJobCreators }}` +
-        `{{- if $i }}, {{ end }}'{{ $u | replace "'" "\\'" }}'` +
+        `{{- if $i }}, {{ end }}{{ $u | toJson }}` +
         `{{- end }}] && {{- end }}`;
       validations.push({
-        expression: `${escapeHelmActions(JSON.stringify(prefix)).slice(0, -1)}${helmCreatorCheck}${escapeHelmActions(JSON.stringify(`${jobContract})`)).slice(1)}`,
+        expression: `${escapeHelmActions(prefix)}${helmCreatorCheck}${escapeHelmActions(`${jobContract})`)}`,
         message: `ServiceAccount ${sa} may only be selected on cutover Jobs matching release ${releaseName}'s cutover contract and authorized creator policy.`,
         rawExpression: true,
       });
@@ -235,7 +246,7 @@ export function renderLifecycleServiceAccountAdmission(
   const validationsYaml = validations
     .map(
       (v) =>
-        `    - expression: ${v.rawExpression ? v.expression : escapeHelmActions(JSON.stringify(v.expression))}\n` +
+        `    - expression: |-\n        ${v.rawExpression ? v.expression : escapeHelmActions(v.expression)}\n` +
         `      message: ${escapeHelmActions(JSON.stringify(v.message))}`,
     )
     .join("\n");

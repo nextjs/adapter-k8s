@@ -352,9 +352,18 @@ export async function gcSupersededResources(opts: {
 
       // Delete only an object whose release ownership and template identity both agree.
       console.log(`  → Deleting old build: ${name}`);
-      await execCapture("kubectl", ["delete", "deployment", name, "-n", namespace], {
-        timeoutMs: EXEC_TIMEOUTS.kubectl,
-      });
+      const delDeploy = await execCapture(
+        "kubectl",
+        ["delete", "deployment", name, "-n", namespace],
+        {
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        },
+      );
+      if (delDeploy.exitCode !== 0 && !/not\s*found/i.test(delDeploy.stderr)) {
+        console.warn(
+          `  ! Could not delete old Deployment ${name}: ${sanitizeForTerminal(delDeploy.stderr.trim()) || `exit ${delDeploy.exitCode}`}`,
+        );
+      }
       await deleteOwnedVersionedCompanion({
         kind: "hpa",
         name: expected.hpa,

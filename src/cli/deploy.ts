@@ -2550,11 +2550,17 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     // retention-cleanup Role's `deployments/scale` `resourceNames` strictly for the parked
     // previous build (never live production).
     if (!skipCleanup && retentionScaleTargets && retentionScaleTargets.length > 0) {
-      await syncRetentionCleanupScaleTargets({
+      const syncStatus = await syncRetentionCleanupScaleTargets({
         releaseName,
         namespace,
         scaleTargets: retentionScaleTargets,
       });
+      if (syncStatus === "failed") {
+        console.warn(
+          `  ! Warning: could not update retention-cleanup Role scaleTargets for parked build ` +
+            `${previousBuildId}; expired standby scale-down will skip until RBAC is reconciled.`,
+        );
+      }
     }
   }
 

@@ -459,11 +459,18 @@ export async function runRollback(options: {
   // CWE-266 (M2): immediately revoke any `deployments/scale` grant on the retention-cleanup Role
   // BEFORE scaling up or cutting traffic back to `previousBuildId`, so the restored production
   // build is never exposed to scale-to-zero by the retention ServiceAccount.
-  await syncRetentionCleanupScaleTargets({
+  const revokeStatus = await syncRetentionCleanupScaleTargets({
     releaseName,
     namespace,
     scaleTargets: [],
   });
+  if (revokeStatus === "failed") {
+    throw new Error(
+      `Could not revoke retention-cleanup deployments/scale permissions before rollback in ` +
+        `namespace "${namespace}". Aborting rollback so the restored production build is not ` +
+        `left exposed to scale-to-zero.`,
+    );
+  }
 
   const rbOutputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
   try {

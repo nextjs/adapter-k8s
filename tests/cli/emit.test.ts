@@ -1878,4 +1878,55 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
       /requires sops >= 3\.7/,
     );
   });
+
+  it("scopes --cutover job Role delete grants to N-2 (superseded) builds and never to N-1 (live/rollback target) (B1/H3)", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
+    mkdirSync(bundleDir, { recursive: true });
+    // Prior bundle represents build N-1 (PREV_BUILD) whose own previousBuildId was N-2 ("build0old").
+    const SUPERSEDED_BUILD = "build0old";
+    writeFileSync(
+      path.join(bundleDir, "emit-metadata.json"),
+      JSON.stringify({
+        emitVersion: EMIT_VERSION,
+        buildId: PREV_BUILD,
+        previousBuildId: SUPERSEDED_BUILD,
+        releaseName: RELEASE,
+        namespace: "default",
+        registry: REGISTRY,
+        digests: {},
+        cdnTag: "t",
+        poolTopology: ["ssr"],
+        defaultPool: "ssr",
+        targetPlatforms: { [PREV_BUILD]: "linux/amd64" },
+        secretsMode: "external",
+      }),
+    );
+
+    await runEmit({
+      ...baseOptions(),
+      cutover: "job",
+      cutoverImage: `ghcr.io/next-community/adapter-k8s-cutover@sha256:${"a".repeat(64)}`,
+    });
+
+    const rbac = readFileSync(
+      path.join(bundleDir, "chart", "templates", "cutover-rbac.yaml"),
+      "utf-8",
+    );
+    // N-2 pool Deployment/Service delete IS granted (matching gcSupersededResources).
+    expect(rbac).toContain(
+      `resourceNames: ["${RELEASE}-ssr-${SUPERSEDED_BUILD}"]\n    verbs: ["delete"]`,
+    );
+    // N-1 (PREV_BUILD) is NEVER granted Deployment or Service delete!
+    expect(rbac).not.toContain(
+      `resourceNames: ["${RELEASE}-ssr-${PREV_BUILD}"]\n    verbs: ["delete"]`,
+    );
+    // Adapter state ConfigMap is update/patch only, NEVER deletable.
+    expect(rbac).toContain(`"${RELEASE}-adapter-state"`);
+    expect(rbac).not.toMatch(
+      new RegExp(
+        `resourceNames: \\[[^\\]]*"${RELEASE}-adapter-state"[^\\]]*\\]\\n\\s+verbs: \\[[^\\]]*"delete"`,
+      ),
+    );
+  });
 });

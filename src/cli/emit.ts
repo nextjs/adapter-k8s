@@ -32,6 +32,7 @@ import { gitopsDirName, infrastructurePath, outputDirName } from "./infrastructu
 import { assertSafeOperatorKeyPath } from "../build/secrets.js";
 import { execCapture, execOrThrow, EXEC_TIMEOUTS, type ExecCaptureResult } from "./exec.js";
 import {
+  cutoverJobName,
   emitMetadataConfigMapName,
   renderCutoverJob,
   renderCutoverRbac,
@@ -1303,19 +1304,42 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         ...(jobMetadata.hasPortableOrigin ? [sanitizeK8sName(`${releaseName}-origin`)] : []),
       ];
       const currentPoolNames = pools.map((pool) => poolResourceNames(releaseName, pool, buildId));
+      const prevPoolsForRbac =
+        previousPools && previousPools.length > 0
+          ? previousPools
+          : (priorBundle?.poolTopology ?? pools);
       const previousPoolNames =
         previousBuildId && previousBuildId !== buildId
-          ? pools.map((pool) => poolResourceNames(releaseName, pool, previousBuildId))
+          ? prevPoolsForRbac.map((pool) => poolResourceNames(releaseName, pool, previousBuildId))
           : [];
+      // B1 / H3: `gcSupersededResources` keeps BOTH `buildId` (N) and `previousBuildId` (N-1,
+      // the live serving build pre-cutover and rollback target post-cutover) and deletes N-2+.
+      // Derive N-2 (`supersededBuildId`) from the prior bundle's `previousBuildId` so the Role
+      // grants `delete` ONLY on N-2 (never on N-1!).
+      const supersededBuildId =
+        priorBundle &&
+        priorBundle.buildId === previousBuildId &&
+        priorBundle.previousBuildId &&
+        priorBundle.previousBuildId !== buildId &&
+        priorBundle.previousBuildId !== previousBuildId
+          ? priorBundle.previousBuildId
+          : undefined;
+      const supersededPools = [
+        ...new Set([...pools, ...prevPoolsForRbac, ...(priorBundle?.poolTopology ?? [])]),
+      ];
+      const supersededPoolNames = supersededBuildId
+        ? supersededPools.map((pool) => poolResourceNames(releaseName, pool, supersededBuildId))
+        : [];
       const knownScaleDeploymentNames = [
         ...currentPoolNames.map((r) => r.deployment),
         ...previousPoolNames.map((r) => r.deployment),
       ];
-      const knownDeletableDeploymentNames = previousPoolNames.map((r) => r.deployment);
-      const knownDeletableServiceNames = previousPoolNames.map((r) => r.deployment);
+      const knownDeletableDeploymentNames = supersededPoolNames.map((r) => r.deployment);
+      const knownDeletableServiceNames = supersededPoolNames.map((r) => r.deployment);
       const knownHpaNames = [
         ...currentPoolNames.map((r) => r.hpa),
         ...previousPoolNames.map((r) => r.hpa),
+        ...supersededPoolNames.map((r) => r.hpa),
       ];
       const knownConfigMapNames = [
         sanitizeK8sName(`${releaseName}-adapter-state`),
@@ -1326,14 +1350,30 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           ? [
               routingManifestSnapshotName(releaseName, previousBuildId),
               compositionPlanConfigMapName(releaseName, previousBuildId),
-              emitMetadataConfigMapName(releaseName, previousBuildId),
             ]
           : []),
       ];
-      const knownDeletableJobNames =
-        jobMetadata.hasRouteExtJob && previousBuildId && previousBuildId !== buildId
+      const knownDeletableConfigMapNames = supersededBuildId
+        ? [
+            routingManifestSnapshotName(releaseName, supersededBuildId),
+            compositionPlanConfigMapName(releaseName, supersededBuildId),
+            emitMetadataConfigMapName(releaseName, supersededBuildId),
+          ]
+        : [];
+      const knownDeletableJobNames = [
+        ...(jobMetadata.hasRouteExtJob && previousBuildId && previousBuildId !== buildId
           ? [routeExtJobName(releaseName, previousBuildId)]
-          : [];
+          : []),
+        ...(jobMetadata.hasRouteExtJob && supersededBuildId
+          ? [routeExtJobName(releaseName, supersededBuildId)]
+          : []),
+        ...(supersededBuildId
+          ? [
+              cutoverJobName(releaseName, supersededBuildId),
+              `${cutoverJobName(releaseName, supersededBuildId)}-force`,
+            ]
+          : []),
+      ];
       const defaultPoolDigest = imageDigests[defaultPool as string];
       const defaultPoolRepo = valuePools[defaultPool as string]?.image?.repository;
       const retentionImage =
@@ -1356,6 +1396,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           knownDeletableDeploymentNames,
           knownHpaNames,
           knownConfigMapNames,
+          knownDeletableConfigMapNames,
           knownDeletableJobNames,
           hasRetention: hasRetentionCleanup,
         }),

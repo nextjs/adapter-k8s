@@ -83,11 +83,13 @@ export async function protectRetentionBuild(
  *
  * No-ops cleanly if the retention-cleanup Role does not exist in the cluster (retention off).
  */
+export type RetentionScaleSyncResult = "patched" | "not-found" | "failed";
+
 export async function syncRetentionCleanupScaleTargets(options: {
   releaseName: string;
   namespace: string;
   scaleTargets: readonly string[];
-}): Promise<boolean> {
+}): Promise<RetentionScaleSyncResult> {
   const { releaseName, namespace, scaleTargets } = options;
   assertSafeReleaseName(releaseName);
   assertSafeNamespace(namespace);
@@ -101,16 +103,19 @@ export async function syncRetentionCleanupScaleTargets(options: {
     ["get", "role", roleName, "-n", namespace, "--ignore-not-found", "-o", "json"],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  if (existing.exitCode !== 0 || !existing.stdout.trim()) {
-    return false;
+  if (existing.exitCode !== 0) {
+    return "failed";
+  }
+  if (!existing.stdout.trim()) {
+    return "not-found";
   }
   let parsed: { rules?: Array<Record<string, unknown>> };
   try {
     parsed = JSON.parse(existing.stdout) as { rules?: Array<Record<string, unknown>> };
   } catch {
-    return false;
+    return "failed";
   }
-  if (!Array.isArray(parsed.rules)) return false;
+  if (!Array.isArray(parsed.rules)) return "not-found";
 
   const isScaleRule = (rule: Record<string, unknown>): boolean => {
     const groups = Array.isArray(rule.apiGroups) ? rule.apiGroups : [];
@@ -140,5 +145,5 @@ export async function syncRetentionCleanupScaleTargets(options: {
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  return patched.exitCode === 0;
+  return patched.exitCode === 0 ? "patched" : "failed";
 }

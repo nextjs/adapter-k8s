@@ -259,11 +259,12 @@ it("syncRetentionCleanupScaleTargets arms standby resourceNames post-cutover and
       return { exitCode: 0, stdout: "", stderr: "" };
     });
 
-    await syncRetentionCleanupScaleTargets({
+    const armed = await syncRetentionCleanupScaleTargets({
       releaseName: "rel",
       namespace: "prod",
       scaleTargets: ["rel-web-old"],
     });
+    expect(armed).toBe("patched");
     expect(patches[0]).toEqual({
       rules: [
         ...baseRole.rules,
@@ -277,12 +278,32 @@ it("syncRetentionCleanupScaleTargets arms standby resourceNames post-cutover and
     });
 
     // Clearing on rollback removes the deployments/scale rule completely.
-    await syncRetentionCleanupScaleTargets({
+    const cleared = await syncRetentionCleanupScaleTargets({
       releaseName: "rel",
       namespace: "prod",
       scaleTargets: [],
     });
+    expect(cleared).toBe("patched");
     expect(patches[1]).toEqual({ rules: baseRole.rules });
+
+    // Missing retention Role returns "not-found"; RBAC/API errors return "failed".
+    spy.mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: [],
+      }),
+    ).toBe("not-found");
+
+    spy.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "forbidden" });
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: [],
+      }),
+    ).toBe("failed");
   } finally {
     spy.mockRestore();
   }
