@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { cacheInstanceName } from "../cli/provision-cache.js";
 import {
   NATIVE_POOL_ROUTING_ANNOTATION,
   NATIVE_POOL_ROUTING_CANDIDATE,
@@ -407,7 +408,12 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
                 kind: "gcp-memorystore" as const,
                 projectId,
                 region: managedCache.region ?? region,
-                name: `${context.releaseName}-cache`,
+                name: cacheInstanceName(context.releaseName, {
+                  projectId,
+                  clusterName,
+                  namespace: context.namespace,
+                  releaseName: context.releaseName,
+                }),
                 network: "default",
                 sizeGb: managedCache.sizeGb,
                 tier: managedCache.tier,

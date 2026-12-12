@@ -648,6 +648,42 @@ describe("runDestroy — confirmation gate (L12)", () => {
     expect(persisted).not.toHaveProperty("cacheRegion");
   });
 
+  it("refuses to delete a Memorystore instance whose adapter-k8s-owner label mismatches (CWE-862)", async () => {
+    writeFileSync(
+      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
+      JSON.stringify({
+        ...INFRA,
+        clusterName: "shared-cluster",
+        cacheProjectId: "cache-project",
+        cacheRegion: "europe-west1",
+      }),
+    );
+    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+      if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ labels: { "adapter-k8s-owner": "other-tenant-fingerprint" } }),
+          stderr: "",
+        };
+      }
+      return successfulDestroyCommand(args);
+    });
+    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+      throw new Error(`process.exit(${code})`);
+    }) as never);
+
+    await expect(
+      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
+    ).rejects.toThrow("process.exit(1)");
+
+    const deleteCalls = vi
+      .mocked(exec.execCapture)
+      .mock.calls.filter(
+        ([cmd, args]) => cmd === "gcloud" && args.includes("redis") && args.includes("delete"),
+      );
+    expect(deleteCalls).toHaveLength(0);
+  });
+
   it("prompts for the release name on a TTY and proceeds on a match", async () => {
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
     mockAnswer.value = "my-app";

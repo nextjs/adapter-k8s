@@ -39,6 +39,7 @@ import {
   provisionMemorystore,
   buildDeleteMemorystoreCommand,
   cacheInstanceName,
+  cacheOwnerFingerprint,
 } from "./provision-cache.js";
 import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { MIN_GKE_VERSION_FOR_CDN } from "./gke-version.js";
@@ -1591,12 +1592,22 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const network = plannedMemorystore?.network;
     assertSafeProjectId(projectId);
     assertSafeRegion(cacheRegion);
+    const cacheClusterName =
+      infra.clusterName ??
+      (compositionSnapshot?.plan.target.identity.kind === "gke-resource"
+        ? compositionSnapshot.plan.target.identity.clusterName
+        : compositionSnapshot?.plan.operations.cleanup.retained.find(
+            (r) => r.kind === "gke-cluster",
+          )?.clusterName);
+    const cacheTenant = cacheClusterName
+      ? { projectId, clusterName: cacheClusterName, namespace, releaseName }
+      : undefined;
+    const expectedName = cacheInstanceName(releaseName, cacheTenant);
     if (plannedMemorystore?.name !== undefined) {
-      const expectedName = cacheInstanceName(releaseName);
       if (plannedMemorystore.name !== expectedName) {
         throw new Error(
           `Composition plan Memorystore name ${JSON.stringify(plannedMemorystore.name)} does ` +
-            `not match the release-scoped name ${JSON.stringify(expectedName)}`,
+            `not match the tenant-scoped name ${JSON.stringify(expectedName)}`,
         );
       }
     }
@@ -1641,6 +1652,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       projectId,
       region: cacheRegion,
       releaseName,
+      ...(cacheClusterName ? { clusterName: cacheClusterName } : {}),
+      namespace,
+      ...(plannedMemorystore?.name ? { instanceName: plannedMemorystore.name } : {}),
       ...(network ? { network } : {}),
       ...(sizeGb ? { sizeGb } : {}),
       ...(tier ? { tier } : {}),
@@ -2513,7 +2527,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       }
     }
 
-    let cleanup: { projectId: string; region: string } | undefined;
+    let cleanup:
+      | { projectId: string; region: string; instanceName: string; clusterName?: string }
+      | undefined;
     if (previousBuildId && previousPlanAnchor) {
       try {
         const previousPlan = await loadDeployedCompositionPlan({
@@ -2527,8 +2543,23 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         }
         const previousCache = previousPlan.plan.operations.cache;
         if (previousCache?.kind === "gcp-memorystore") {
-          const expectedName = cacheInstanceName(releaseName);
-          if (previousCache.name !== expectedName) {
+          const prevClusterName =
+            infra.clusterName ??
+            (previousPlan.plan.target.identity.kind === "gke-resource"
+              ? previousPlan.plan.target.identity.clusterName
+              : previousPlan.plan.operations.cleanup.retained.find((r) => r.kind === "gke-cluster")
+                  ?.clusterName);
+          const prevTenant = prevClusterName
+            ? {
+                projectId: previousCache.projectId,
+                clusterName: prevClusterName,
+                namespace,
+                releaseName,
+              }
+            : undefined;
+          const expectedName = cacheInstanceName(releaseName, prevTenant);
+          const legacyName = cacheInstanceName(releaseName);
+          if (previousCache.name !== expectedName && previousCache.name !== legacyName) {
             throw new Error(
               `previous composition plan names ${JSON.stringify(previousCache.name)} instead of ` +
                 JSON.stringify(expectedName),
@@ -2551,7 +2582,12 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
                 `${JSON.stringify(recordedIdentity?.projectId)}/${JSON.stringify(recordedIdentity?.region)}`,
             );
           }
-          cleanup = { projectId: previousCache.projectId, region: previousCache.region };
+          cleanup = {
+            projectId: previousCache.projectId,
+            region: previousCache.region,
+            instanceName: previousCache.name,
+            ...(prevClusterName ? { clusterName: prevClusterName } : {}),
+          };
         }
       } catch (error) {
         console.warn(
@@ -2569,11 +2605,30 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         `  → Deleting managed cache (Memorystore) after cutover — ` +
           `${metadata.cacheEnabled ? "switched to bring-your-own cache" : "cache is disabled"}...`,
       );
-      const del = buildDeleteMemorystoreCommand(releaseName, cleanup.region, cleanup.projectId);
+      const del = buildDeleteMemorystoreCommand(
+        releaseName,
+        cleanup.region,
+        cleanup.projectId,
+        cleanup.instanceName,
+      );
+      const ownership = cleanup.clusterName
+        ? {
+            instanceName: cleanup.instanceName,
+            projectId: cleanup.projectId,
+            region: cleanup.region,
+            expectedOwner: cacheOwnerFingerprint({
+              projectId: cleanup.projectId,
+              clusterName: cleanup.clusterName,
+              namespace,
+              releaseName,
+            }),
+          }
+        : undefined;
       const result = await cleanupManagedCache({
         releaseName,
         namespace,
         deletion: del,
+        ...(ownership ? { ownership } : {}),
         infrastructure: infra,
         infrastructurePath: infraPath,
       });

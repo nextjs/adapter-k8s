@@ -35,7 +35,7 @@ import type {
   KubernetesOwnedObject,
   RetainedExternalResource,
 } from "../composition-plan/index.js";
-import { buildDeleteMemorystoreCommand } from "./provision-cache.js";
+import { buildDeleteMemorystoreCommand, cacheOwnerFingerprint } from "./provision-cache.js";
 import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { hasDeletionFailureMarker, isAlreadyGoneError } from "./deletion-outcome.js";
 
@@ -1248,10 +1248,34 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
       }
       console.log(`  → Deleting ${cleanup.desc}`);
       if (operation.kind === "gcp-memorystore") {
+        const planClusterName =
+          infra?.clusterName ??
+          plannedSnapshots
+            .map((snapshot) =>
+              snapshot.plan.target.identity.kind === "gke-resource"
+                ? snapshot.plan.target.identity.clusterName
+                : snapshot.plan.operations.cleanup.retained.find((r) => r.kind === "gke-cluster")
+                    ?.clusterName,
+            )
+            .find((name): name is string => Boolean(name));
+        const ownership = planClusterName
+          ? {
+              instanceName: operation.name,
+              projectId: operation.projectId,
+              region: operation.region,
+              expectedOwner: cacheOwnerFingerprint({
+                projectId: operation.projectId,
+                clusterName: planClusterName,
+                namespace,
+                releaseName,
+              }),
+            }
+          : undefined;
         const result = await cleanupManagedCache({
           releaseName,
           namespace,
           deletion: cleanup,
+          ...(ownership ? { ownership } : {}),
           ...(infra ? { infrastructure: infra, infrastructurePath: infraPath } : {}),
         });
         if (result.status === "cloud-delete-failed") {
@@ -1361,15 +1385,37 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     const cacheProjectId: string | undefined = infra.cacheProjectId ?? projectId;
     const cacheRegion: string | undefined = infra.cacheRegion ?? region;
     if (cacheProjectId && cacheRegion) {
-      const cache = buildDeleteMemorystoreCommand(releaseName, cacheRegion, cacheProjectId);
+      const legacyTenant = infra.clusterName
+        ? {
+            projectId: cacheProjectId,
+            clusterName: infra.clusterName,
+            namespace,
+            releaseName,
+          }
+        : undefined;
+      const cache = buildDeleteMemorystoreCommand(
+        releaseName,
+        cacheRegion,
+        cacheProjectId,
+        legacyTenant,
+      );
       if (dryRun) {
         console.log(`  [dry-run] ${cache.command} ${cache.args.join(" ")}`);
       } else {
         console.log(`  → Deleting ${cache.desc}`);
+        const ownership = legacyTenant
+          ? {
+              instanceName: cache.instanceName,
+              projectId: cacheProjectId,
+              region: cacheRegion,
+              expectedOwner: cacheOwnerFingerprint(legacyTenant),
+            }
+          : undefined;
         const result = await cleanupManagedCache({
           releaseName,
           namespace,
           deletion: cache,
+          ...(ownership ? { ownership } : {}),
           infrastructure: infra,
           infrastructurePath: infraPath,
         });

@@ -37,7 +37,12 @@ import {
 import { invalidateCdnBuildTag } from "../../src/cli/cdn-invalidate.js";
 import { retainLiveRoutingManifest, revertRoutingServiceToBuild } from "../../src/cutover/edge.js";
 import { runDomainChecks } from "../../src/cli/doctor.js";
-import { provisionMemorystore } from "../../src/cli/provision-cache.js";
+import {
+  CACHE_OWNER_LABEL_KEY,
+  cacheInstanceName,
+  cacheOwnerFingerprint,
+  provisionMemorystore,
+} from "../../src/cli/provision-cache.js";
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { routingManifestSnapshotName } from "../../src/emit/templates/routing-manifest-configmap.js";
 import { compositionPlanConfigMapName } from "../../src/emit/templates/composition-plan-configmap.js";
@@ -780,7 +785,24 @@ function happyCompositionCluster(
         };
       }
     }
-    if (cmd === "gcloud" && args.includes("delete") && args.includes("rel-cache")) {
+    if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
+      const owner = cacheOwnerFingerprint({
+        projectId: "my-project",
+        clusterName: `${RELEASE}-cluster`,
+        namespace: "default",
+        releaseName: RELEASE,
+      });
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: owner } }),
+        stderr: "",
+      };
+    }
+    if (
+      cmd === "gcloud" &&
+      args.includes("delete") &&
+      args.some((arg) => arg.startsWith(`${RELEASE}-cache`))
+    ) {
       events.push("cache-delete");
     }
     return cluster(cmd, args);
@@ -1861,6 +1883,14 @@ describe("runDeploy — guards and teardown", () => {
       projectId: "my-project",
       region: "europe-west1",
       releaseName: RELEASE,
+      clusterName: `${RELEASE}-cluster`,
+      namespace: "default",
+      instanceName: cacheInstanceName(RELEASE, {
+        projectId: "my-project",
+        clusterName: `${RELEASE}-cluster`,
+        namespace: "default",
+        releaseName: RELEASE,
+      }),
       network: "default",
       sizeGb: 5,
       tier: "STANDARD_HA",
@@ -2072,7 +2102,10 @@ describe("runDeploy — guards and teardown", () => {
     const deleteCall = vi
       .mocked(execCapture)
       .mock.calls.find(
-        ([cmd, args]) => cmd === "gcloud" && args.includes("delete") && args.includes("rel-cache"),
+        ([cmd, args]) =>
+          cmd === "gcloud" &&
+          args.includes("delete") &&
+          args.some((arg) => arg.startsWith(`${RELEASE}-cache`)),
       );
     expect(deleteCall?.[1]).toContain("europe-west1");
     expect(deleteCall?.[1]).toContain("my-project");

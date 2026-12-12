@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { cacheInstanceName } from "../src/cli/provision-cache.js";
 import {
   compileTarget,
   defineClusterComponent,
@@ -1517,11 +1518,17 @@ describe("Kubernetes target composition", () => {
       }),
     );
 
+    const expectedCacheName = cacheInstanceName("test-app", {
+      projectId: "sample-project",
+      clusterName: "test-app-cluster",
+      namespace: "apps",
+      releaseName: "test-app",
+    });
     expect(compiled.plan.operations.cache).toEqual({
       kind: "gcp-memorystore",
       projectId: "sample-project",
       region: "europe-west1",
-      name: "test-app-cache",
+      name: expectedCacheName,
       network: "default",
       sizeGb: 5,
       tier: "STANDARD_HA",
@@ -1531,8 +1538,31 @@ describe("Kubernetes target composition", () => {
       kind: "gcp-memorystore",
       projectId: "sample-project",
       region: "europe-west1",
-      name: "test-app-cache",
+      name: expectedCacheName,
     });
+
+    // Different namespace in the same GCP project + cluster must get a distinct instance name.
+    const otherNamespace = compileTarget(
+      defineTarget({
+        cluster: gkeCluster(),
+        exposure: manualExposure({ hosts }),
+      }),
+      context({
+        namespace: "other-ns",
+        infrastructure: { projectId: "sample-project", region: "us-central1" },
+        cache: {
+          kind: "managed",
+          region: "europe-west1",
+          sizeGb: 5,
+          tier: "STANDARD_HA",
+          auth: true,
+        },
+      }),
+    );
+    expect(otherNamespace.plan.operations.cache.kind).toBe("gcp-memorystore");
+    if (otherNamespace.plan.operations.cache.kind === "gcp-memorystore") {
+      expect(otherNamespace.plan.operations.cache.name).not.toBe(expectedCacheName);
+    }
   });
 
   it("rejects managed-cache intent when no target component declares provisioning", () => {
