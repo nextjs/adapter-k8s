@@ -4,6 +4,7 @@ import { collectWriteHeadHeaderValues } from "./http-headers.js";
 import { createRetentionReader } from "../retention.js";
 import { proxyRetainedBuild } from "./retention.js";
 import { createReadStream, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { pipeline } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
@@ -75,9 +76,11 @@ import {
 import { nextStaticAssetHeaders } from "../static-asset-headers.js";
 import { createStaticAssetIndex } from "./static-asset-index.js";
 import {
+  getCachedStaticAssetEtag,
   ifNoneMatchMatches,
   STATIC_STREAM_THRESHOLD_BYTES,
   staticAssetEtagForFile,
+  staticAssetEtagForFileAsync,
 } from "./http-cache.js";
 import { decodePublicPathname } from "./public-files.js";
 import {
@@ -1695,17 +1698,20 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           })
         )
           return;
-        // S14: memoized per file — see staticAssetEtagForFile. Build chunks are immutable
-        // within a build, so re-hashing them per request was pure waste (and a full
-        // synchronous read of a multi-hundred-KiB chunk on the event loop each time).
-        const etag = staticAssetEtagForFile(filePath, staticStat, () => readFileSync(filePath));
-        const responseHeaders = {
+        // S14/S41: memoized per file via bounded async streaming hash. Plain HEAD without
+        // If-None-Match never reads a cold artifact; GET and conditional requests reuse the
+        // cached digest across revalidations.
+        const etag =
+          req.method === "HEAD" && !req.headers["if-none-match"]
+            ? (getCachedStaticAssetEtag(filePath, staticStat) ?? null)
+            : await staticAssetEtagForFileAsync(filePath, staticStat);
+        const responseHeaders: Record<string, string | string[]> = {
           "content-type": getContentType(staticPathname),
           "cache-control": cacheControl,
-          etag,
+          ...(etag !== null ? { etag } : {}),
           ...headers,
         };
-        if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+        if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
           res.writeHead(304, responseHeaders);
           res.end();
           return;
@@ -1727,7 +1733,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           pipeline(createReadStream(filePath), res, () => undefined);
           return;
         }
-        res.end(readFileSync(filePath));
+        res.end(await readFile(filePath));
         return;
       }
       // A missing `/_next/static/*` asset is a plain 404 — these paths are never app routes, so
@@ -1809,13 +1815,36 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             methodNotAllowed(res);
             return;
           }
-          const content = readFileSync(filePath);
-          res.writeHead(200, {
+          // Mirror S14/S41 static-asset controls: HEAD without If-None-Match answers from stat
+          // metadata without reading the file, conditional requests reuse the memoized async
+          // ETag for 304, and large GET artifacts stream instead of blocking the event loop.
+          const etag =
+            req.method === "HEAD" && !req.headers["if-none-match"]
+              ? (getCachedStaticAssetEtag(filePath, dataStat) ?? null)
+              : await staticAssetEtagForFileAsync(filePath, dataStat);
+          const responseHeaders: Record<string, string> = {
             "content-type": "application/json; charset=utf-8",
             "cache-control": "public, max-age=0, must-revalidate",
-            "content-length": String(content.length),
+            ...(etag !== null ? { etag } : {}),
+          };
+          if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+            res.writeHead(304, responseHeaders);
+            res.end();
+            return;
+          }
+          res.writeHead(200, {
+            ...responseHeaders,
+            "content-length": String(dataStat.size),
           });
-          res.end(req.method === "HEAD" ? undefined : content);
+          if (req.method === "HEAD") {
+            res.end();
+            return;
+          }
+          if (dataStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
+            pipeline(createReadStream(filePath), res, () => undefined);
+            return;
+          }
+          res.end(await readFile(filePath));
           return;
         }
         // Anything else falls through to normal resolution exactly as before — deliberately,

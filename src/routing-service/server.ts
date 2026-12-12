@@ -1,8 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  constants as http2Constants,
   createServer,
   createSecureServer,
   type Http2Server,
+  type Http2ServerRequest,
+  type Http2ServerResponse,
   type ServerHttp2Session,
+  type ServerHttp2Stream,
 } from "node:http2";
 import type { Socket } from "node:net";
 import { createServer as createHttpServer } from "node:http";
@@ -25,7 +30,7 @@ import type {
   ProcessingResponse as PlainProcessingResponse,
 } from "./ext-proc-types.js";
 import { buildHeaderMutationResponse } from "./response-builders.js";
-import { releaseRoutingResponse } from "./handler.js";
+import { getBoundTraceHeaders, releaseRoutingResponse } from "./handler.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
@@ -46,7 +51,10 @@ import {
 } from "../telemetry.js";
 
 export interface RoutingServerOptions {
-  handler: (requestHeaders: HeaderValue[]) => Promise<PlainProcessingResponse>;
+  handler: (
+    requestHeaders: HeaderValue[],
+    signal?: AbortSignal,
+  ) => Promise<PlainProcessingResponse>;
   port: number;
   /** Explicit bind host. Production defaults to every pod interface. */
   host?: string | undefined;
@@ -59,6 +67,16 @@ export interface RoutingServerOptions {
   timeoutMs?: number;
   /** Idle HTTP/2 session timeout (ms); closes only when zero streams are active. 0 disables. */
   idleTimeoutMs?: number;
+  /** Process-wide ceiling on open TCP sockets (0 disables). */
+  maxConnections?: number;
+  /** Process-wide ceiling on open HTTP/2 sessions (0 disables). */
+  maxSessions?: number;
+  /** Process-wide ceiling on active HTTP/2 streams across all sessions (0 disables). */
+  maxConcurrentStreamsTotal?: number;
+  /** Maximum time (ms) an opened ext_proc stream may wait for its first message (0 disables). */
+  streamFirstMessageTimeoutMs?: number;
+  /** Absolute maximum lifetime (ms) of any single ext_proc HTTP/2 stream (0 disables). */
+  streamMaxLifetimeMs?: number;
 }
 
 const EXT_PROC_READ_MAX_BYTES = 1024 * 1024; // 1 MiB per inbound ext_proc message
@@ -66,6 +84,16 @@ const EXT_PROC_WRITE_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB per outbound ext_proc
 const HTTP2_MAX_CONCURRENT_STREAMS = 1024;
 const HTTP2_MAX_SESSION_MEMORY_MB = 16;
 const DEFAULT_HTTP2_SESSION_IDLE_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_CONNECTIONS = 512;
+const DEFAULT_MAX_SESSIONS = 256;
+const DEFAULT_MAX_CONCURRENT_STREAMS_TOTAL = 2048;
+const DEFAULT_STREAM_FIRST_MESSAGE_TIMEOUT_MS = 10_000;
+const DEFAULT_STREAM_MAX_LIFETIME_MS = 60_000;
+
+// Carries the active HTTP/2 stream's first-message timer clearer from the transport adapter into
+// `createProcessHandler` without attaching a `data` listener to the raw stream (which would push
+// it into flowing mode ahead of ConnectRPC).
+const firstMessageReceivedHook = new AsyncLocalStorage<() => void>();
 
 const encoder = new TextEncoder();
 // N40: a body that is ALREADY bytes must pass through untouched. Encoding a string is only
@@ -260,15 +288,19 @@ function internalError500(): ProcessingResponse {
   });
 }
 
-// Reject a handler promise after `ms` so a slow request is shed deterministically
-// *before* the ext_proc deadline, instead of piling up. NOTE: this only bounds
-// ASYNC slowness (e.g. middleware awaiting a slow upstream) — a synchronously
-// CPU-blocking middleware stalls the single event loop and the timer can't fire;
-// isolating that needs worker threads (future work).
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+// Reject a handler promise after `ms` AND abort its shared AbortController so a slow request
+// is shed deterministically *before* the ext_proc deadline, instead of piling up. NOTE: this
+// only bounds ASYNC slowness (e.g. middleware awaiting a slow upstream) — a synchronously
+// CPU-blocking middleware stalls the single event loop and the timer can't fire; isolating that
+// needs worker threads (future work).
+function withTimeout<T>(p: Promise<T>, ms: number, controller?: AbortController): Promise<T> {
   if (!ms || ms <= 0) return p;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`routing handler timeout after ${ms}ms`)), ms);
+    const timer = setTimeout(() => {
+      const err = new Error(`routing handler timeout after ${ms}ms`);
+      controller?.abort(err);
+      reject(err);
+    }, ms);
     p.then(
       (v) => {
         clearTimeout(timer);
@@ -288,94 +320,143 @@ export function createProcessHandler(
   handler: RoutingServerOptions["handler"],
   failOpen: boolean,
   timeoutMs = 0,
+  firstMessageTimeoutMs = 0,
 ) {
   return async function* process(
     requests: AsyncIterable<ProcessingRequest>,
   ): AsyncGenerator<ProcessingResponse> {
-    for await (const req of requests) {
-      const requestHeaders = requestHeadersToPlain(req);
-      if (!requestHeaders) {
-        // Unexpected phase (we negotiate REQUEST_HEADERS only, but a config skew
-        // could deliver body/response phases): ext_proc requires one response per
-        // request message — answer with the phase-matching CONTINUE response
-        // instead of going silent and stalling the stream.
-        yield phaseEchoResponse(req);
-        continue;
-      }
-      const startedAt = performance.now();
-      const method = requestMetricHttpMethod(requestHeaders);
-      const providerAttributes = runtimeTelemetryAttributes();
-      const parentContext = requestParentContext(requestTraceCarrier(requestHeaders), false);
-      let plainResult: PlainProcessingResponse | undefined;
-      try {
-        const response = await withAdapterSpan(
-          "adapter-k8s.routing.request",
-          parentContext,
-          {
-            "adapter_k8s.component": "routing-service",
-            "http.request.method": method,
-            ...providerAttributes,
-          },
-          async ({ span, spanContext }) => {
-            let metricAttributes = {
+    const iterator = requests[Symbol.asyncIterator]();
+    let receivedAnyMessage = false;
+    try {
+      while (true) {
+        const nextPromise = iterator.next();
+        const step =
+          !receivedAnyMessage && firstMessageTimeoutMs > 0
+            ? await withTimeout(nextPromise, firstMessageTimeoutMs)
+            : await nextPromise;
+        if (step.done) break;
+        if (!receivedAnyMessage) {
+          receivedAnyMessage = true;
+          firstMessageReceivedHook.getStore()?.();
+        }
+        const req = step.value;
+        const requestHeaders = requestHeadersToPlain(req);
+        if (!requestHeaders) {
+          // Unexpected phase (we negotiate REQUEST_HEADERS only, but a config skew
+          // could deliver body/response phases): ext_proc requires one response per
+          // request message — answer with the phase-matching CONTINUE response
+          // instead of going silent and stalling the stream.
+          yield phaseEchoResponse(req);
+          continue;
+        }
+        const startedAt = performance.now();
+        const method = requestMetricHttpMethod(requestHeaders);
+        const providerAttributes = runtimeTelemetryAttributes();
+        const parentContext = requestParentContext(requestTraceCarrier(requestHeaders), false);
+        // Single deadline & ownership controller: if timeout/cancellation wins the race, we
+        // abort the handler AND keep a `.then()` hook on the raw handlerPromise so any late
+        // resolution still releases its immediate-body budget reservation idempotently.
+        const controller = new AbortController();
+        let plainResult: PlainProcessingResponse | undefined;
+        let callerSettledWithoutResult = false;
+        try {
+          const response = await withAdapterSpan(
+            "adapter-k8s.routing.request",
+            parentContext,
+            {
               "adapter_k8s.component": "routing-service",
               "http.request.method": method,
-              "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
               ...providerAttributes,
-            };
-            try {
-              const result = await withTimeout(handler(requestHeaders), timeoutMs);
-              plainResult = result;
-              const outcome = routingResult(result);
-              metricAttributes = {
+            },
+            async ({ span, spanContext }) => {
+              let metricAttributes = {
                 "adapter_k8s.component": "routing-service",
                 "http.request.method": method,
-                "adapter_k8s.routing.result": outcome.result,
+                "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
                 ...providerAttributes,
-                ...(outcome.pool ? { "adapter_k8s.pool.name": outcome.pool } : {}),
               };
-              setSpanAttributes(span, metricAttributes);
-              if (outcome.statusCode !== undefined) setSpanHttpStatus(span, outcome.statusCode);
+              const handlerPromise = Promise.resolve().then(() =>
+                handler(requestHeaders, controller.signal),
+              );
+              handlerPromise.then(
+                (lateResult) => {
+                  if (callerSettledWithoutResult) releaseRoutingResponse(lateResult);
+                },
+                () => {
+                  // Rejection is observed by the awaited race below (or discarded on timeout).
+                },
+              );
+              try {
+                const result = await withTimeout(handlerPromise, timeoutMs, controller);
+                plainResult = result;
+                const outcome = routingResult(result);
+                metricAttributes = {
+                  "adapter_k8s.component": "routing-service",
+                  "http.request.method": method,
+                  "adapter_k8s.routing.result": outcome.result,
+                  ...providerAttributes,
+                  ...(outcome.pool ? { "adapter_k8s.pool.name": outcome.pool } : {}),
+                };
+                setSpanAttributes(span, metricAttributes);
+                if (outcome.statusCode !== undefined) setSpanHttpStatus(span, outcome.statusCode);
 
-              // Propagate the routing span to the pool. The handler's header-budget guard keeps a
-              // 2 KiB reserve for post-ext_proc mutations; these bounded W3C fields fit inside it.
-              injectTraceHeaders(spanContext, (key, value) =>
-                setPlainRequestHeader(result, key, value),
-              );
-              return plainResponseToProto(result);
-            } catch (err) {
-              console.error("ext_proc handler error:", err);
-              recordSpanError(span, err);
-              setSpanAttributes(span, metricAttributes);
-              if (!failOpen) setSpanHttpStatus(span, 500);
-              if (!failOpen) return internalError500();
+                // Propagate the routing span to the pool, EXCEPT for any trace header explicitly
+                // bound by the dispatch proof (when a middleware matcher gates on traceparent or
+                // tracestate): overwriting a proof-bound trace header after signing would either
+                // break every proof for that build (A5-X3) or require leaving the matcher unbound.
+                const boundTrace = getBoundTraceHeaders(result);
+                injectTraceHeaders(spanContext, (key, value) => {
+                  if (boundTrace?.has(key.toLowerCase())) return;
+                  setPlainRequestHeader(result, key, value);
+                });
+                return plainResponseToProto(result);
+              } catch (err) {
+                if (!plainResult) {
+                  callerSettledWithoutResult = true;
+                  if (!controller.signal.aborted) controller.abort(err);
+                }
+                console.error("ext_proc handler error:", err);
+                recordSpanError(span, err);
+                setSpanAttributes(span, metricAttributes);
+                if (!failOpen) setSpanHttpStatus(span, 500);
+                if (!failOpen) return internalError500();
 
-              // The request still reaches a pool on fail-open. Strip every spoofable internal
-              // dispatch/credential header and clear the route cache so a client-supplied
-              // x-upstream-pool or dispatch header cannot survive fail-open, while still
-              // propagating this failed routing span so the trace stays connected.
-              const continued = buildHeaderMutationResponse(
-                [],
-                [
-                  ...INTERNAL_DISPATCH_HEADERS,
-                  ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-                  INTERNAL_SECRET_HEADER,
-                  INTERNAL_DISPATCH_PROOF_HEADER,
-                ],
-              );
-              injectTraceHeaders(spanContext, (key, value) =>
-                setPlainRequestHeader(continued, key, value),
-              );
-              return plainResponseToProto(continued);
-            } finally {
-              recordRoutingRequest(performance.now() - startedAt, metricAttributes);
+                // The request still reaches a pool on fail-open. Strip every spoofable internal
+                // dispatch/credential header and clear the route cache so a client-supplied
+                // x-upstream-pool or dispatch header cannot survive fail-open, while still
+                // propagating this failed routing span so the trace stays connected.
+                const continued = buildHeaderMutationResponse(
+                  [],
+                  [
+                    ...INTERNAL_DISPATCH_HEADERS,
+                    ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+                    INTERNAL_SECRET_HEADER,
+                    INTERNAL_DISPATCH_PROOF_HEADER,
+                  ],
+                );
+                injectTraceHeaders(spanContext, (key, value) =>
+                  setPlainRequestHeader(continued, key, value),
+                );
+                return plainResponseToProto(continued);
+              } finally {
+                recordRoutingRequest(performance.now() - startedAt, metricAttributes);
+              }
+            },
+          );
+          yield response;
+        } finally {
+          if (plainResult) {
+            releaseRoutingResponse(plainResult);
+          } else {
+            callerSettledWithoutResult = true;
+            if (!controller.signal.aborted) {
+              controller.abort(new DOMException("Stream cancelled", "AbortError"));
             }
-          },
-        );
-        yield response;
-      } finally {
-        if (plainResult) releaseRoutingResponse(plainResult);
+          }
+        }
       }
+    } finally {
+      void iterator.return?.().catch(() => {});
     }
   };
 }
@@ -444,9 +525,19 @@ export function createRoutingServer(options: RoutingServerOptions) {
     failOpen = true,
     timeoutMs = 0,
     idleTimeoutMs = DEFAULT_HTTP2_SESSION_IDLE_TIMEOUT_MS,
+    maxConnections = DEFAULT_MAX_CONNECTIONS,
+    maxSessions = DEFAULT_MAX_SESSIONS,
+    maxConcurrentStreamsTotal = DEFAULT_MAX_CONCURRENT_STREAMS_TOTAL,
+    streamFirstMessageTimeoutMs = DEFAULT_STREAM_FIRST_MESSAGE_TIMEOUT_MS,
+    streamMaxLifetimeMs = DEFAULT_STREAM_MAX_LIFETIME_MS,
   } = options;
 
-  const processImpl = createProcessHandler(handler, failOpen, timeoutMs);
+  const processImpl = createProcessHandler(
+    handler,
+    failOpen,
+    timeoutMs,
+    streamFirstMessageTimeoutMs,
+  );
   const routes = (router: ConnectRouter) =>
     router.service(ExternalProcessor, { process: processImpl });
 
@@ -471,6 +562,24 @@ export function createRoutingServer(options: RoutingServerOptions) {
     readMaxBytes: EXT_PROC_READ_MAX_BYTES,
     writeMaxBytes: EXT_PROC_WRITE_MAX_BYTES,
   });
+  const firstMessageTimers = new WeakMap<ServerHttp2Stream, NodeJS.Timeout>();
+  const clearFirstMessageTimer = (stream: ServerHttp2Stream | undefined) => {
+    if (!stream) return;
+    const timer = firstMessageTimers.get(stream);
+    if (timer) {
+      clearTimeout(timer);
+      firstMessageTimers.delete(stream);
+    }
+  };
+  const guardedNodeHandler = (req: Http2ServerRequest, res: Http2ServerResponse) => {
+    if (req.stream.closed || req.stream.destroyed) return;
+    firstMessageReceivedHook.run(
+      () => clearFirstMessageTimer(req.stream),
+      () => {
+        nodeHandler(req, res);
+      },
+    );
+  };
   const h2Limits = {
     settings: { maxConcurrentStreams: HTTP2_MAX_CONCURRENT_STREAMS },
     maxSessionMemory: HTTP2_MAX_SESSION_MEMORY_MB,
@@ -482,38 +591,133 @@ export function createRoutingServer(options: RoutingServerOptions) {
           cert: readFileSync(certFile!),
           key: readFileSync(keyFile!),
           allowHTTP1: false,
+          ...(streamFirstMessageTimeoutMs > 0
+            ? { handshakeTimeout: streamFirstMessageTimeoutMs }
+            : {}),
         },
-        nodeHandler,
+        guardedNodeHandler,
       )
-    : createServer(h2Limits, nodeHandler);
+    : createServer(h2Limits, guardedNodeHandler);
   console.log(`Routing service transport: ${useTls ? "TLS (h2)" : "plaintext (h2c)"}`);
 
   const sessions = new Set<ServerHttp2Session>();
   const sockets = new Set<Socket>();
+  let totalActiveStreams = 0;
   let closing = false;
   let stopped: Promise<void> | undefined;
-  server.on("connection", (socket) => {
+
+  // Prepend so maxConnections admission runs BEFORE Node's internal connection listener
+  // constructs an Http2Session. Incomplete TLS handshakes are bounded by `handshakeTimeout`
+  // above; incomplete h2c prefaces are bounded by `prefaceTimer` on the session below.
+  server.prependListener("connection", (socket: Socket) => {
+    if (closing || (maxConnections > 0 && sockets.size >= maxConnections)) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
-    socket.once("close", () => sockets.delete(socket));
-  });
-  server.on("session", (session) => {
-    sessions.add(session);
-    session.once("close", () => sessions.delete(session));
-    let activeStreams = 0;
-    session.on("stream", (stream) => {
-      activeStreams++;
-      stream.once("close", () => {
-        activeStreams = Math.max(0, activeStreams - 1);
-      });
+    socket.once("close", () => {
+      sockets.delete(socket);
     });
-    if (idleTimeoutMs > 0) {
-      session.setTimeout(idleTimeoutMs, () => {
+  });
+
+  server.on("session", (session) => {
+    session.on("error", () => {});
+    if (closing || (maxSessions > 0 && sessions.size >= maxSessions)) {
+      session.close();
+      session.destroy();
+      return;
+    }
+    sessions.add(session);
+    let activeStreams = 0;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let prefaceTimer: NodeJS.Timeout | undefined;
+    const clearPrefaceTimer = () => {
+      if (prefaceTimer) {
+        clearTimeout(prefaceTimer);
+        prefaceTimer = undefined;
+      }
+    };
+    if (streamFirstMessageTimeoutMs > 0) {
+      prefaceTimer = setTimeout(() => {
+        prefaceTimer = undefined;
+        if (!session.destroyed) session.destroy();
+      }, streamFirstMessageTimeoutMs);
+      prefaceTimer.unref();
+      session.once("remoteSettings", clearPrefaceTimer);
+    }
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const armIdleTimer = () => {
+      clearIdleTimer();
+      if (idleTimeoutMs <= 0 || activeStreams > 0 || session.closed || session.destroyed) return;
+      idleTimer = setTimeout(() => {
+        idleTimer = undefined;
         // Never sever a session carrying active ext_proc streams; close only when truly idle.
         if (activeStreams === 0 && !session.closed && !session.destroyed) {
           session.close();
         }
+      }, idleTimeoutMs);
+      idleTimer.unref();
+    };
+    session.once("close", () => {
+      clearPrefaceTimer();
+      clearIdleTimer();
+      sessions.delete(session);
+    });
+    armIdleTimer();
+    session.prependListener("stream", (stream: ServerHttp2Stream) => {
+      // Closing a ServerHttp2Stream with a non-zero HTTP/2 error code (NGHTTP2_REFUSED_STREAM /
+      // NGHTTP2_CANCEL) emits an `error` event on the server stream instance; attach a listener
+      // before refusing or cancelling so admission limits never crash the process.
+      stream.on("error", () => {});
+      if (
+        closing ||
+        (maxConcurrentStreamsTotal > 0 && totalActiveStreams >= maxConcurrentStreamsTotal)
+      ) {
+        if (!stream.closed && !stream.destroyed) {
+          stream.close(http2Constants.NGHTTP2_REFUSED_STREAM);
+        }
+        return;
+      }
+      activeStreams++;
+      totalActiveStreams++;
+      clearIdleTimer();
+      let streamClosed = false;
+      let lifetimeTimer: NodeJS.Timeout | undefined;
+      const cancelStream = () => {
+        if (stream.closed || stream.destroyed) return;
+        try {
+          stream.close(http2Constants.NGHTTP2_CANCEL);
+        } catch {
+          if (!stream.destroyed) stream.destroy();
+        }
+      };
+      if (streamFirstMessageTimeoutMs > 0) {
+        const firstMsgTimer = setTimeout(() => {
+          firstMessageTimers.delete(stream);
+          cancelStream();
+        }, streamFirstMessageTimeoutMs);
+        firstMsgTimer.unref();
+        firstMessageTimers.set(stream, firstMsgTimer);
+      }
+      if (streamMaxLifetimeMs > 0) {
+        lifetimeTimer = setTimeout(cancelStream, streamMaxLifetimeMs);
+        lifetimeTimer.unref();
+      }
+      stream.once("close", () => {
+        if (streamClosed) return;
+        streamClosed = true;
+        clearFirstMessageTimer(stream);
+        if (lifetimeTimer) clearTimeout(lifetimeTimer);
+        activeStreams = Math.max(0, activeStreams - 1);
+        totalActiveStreams = Math.max(0, totalActiveStreams - 1);
+        if (activeStreams === 0) armIdleTimer();
       });
-    }
+    });
     // A TLS handshake accepted before listener closure can finish after it.
     if (closing) session.close();
   });

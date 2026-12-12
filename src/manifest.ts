@@ -7,7 +7,11 @@ import type {
   PoolDefinition,
   RoutingManifest,
 } from "./types.js";
-import { unsafeConditionPattern, type RouteHasCondition } from "./routing-common.js";
+import {
+  unsafeConditionPattern,
+  unsafeSourceRegexPattern,
+  type RouteHasCondition,
+} from "./routing-common.js";
 import { assertSafePathname } from "./emit/templates/utils.js";
 import { collectPublicPathnames } from "./pool-server/public-files.js";
 import { normalizeNextDistDir } from "./next-runtime/dist-dir.js";
@@ -39,6 +43,15 @@ interface MiddlewareMatcherBuild {
  * *narrower* middleware coverage, i.e. potentially a skipped auth check.
  */
 function assertSafeMatcherConditions(m: MiddlewareMatcherBuild): void {
+  const unsafeSource = unsafeSourceRegexPattern(m.sourceRegex);
+  if (unsafeSource) {
+    throw new Error(
+      `Middleware matcher ${JSON.stringify(m.source)} has an unsafe sourceRegex ` +
+        `${JSON.stringify(m.sourceRegex)} — ${unsafeSource}. Middleware sourceRegexes run ` +
+        `synchronously on every public request pathname in both the routing service and pool ` +
+        `servers; rewrite the matcher without nested repetition or ambiguous alternation.`,
+    );
+  }
   for (const field of ["has", "missing"] as const) {
     for (const cond of m[field] ?? []) {
       if (cond.value === undefined) continue; // presence-only, never compiled
@@ -67,6 +80,36 @@ const ROUTE_GRAPH_CONDITION_BUCKETS = [
   "onMatch",
   "fallback",
 ] as const;
+
+/**
+ * Fail-closed ReDoS check for every `routeGraph.<bucket>[i].sourceRegex` evaluated synchronously
+ * against attacker-controlled request pathnames by `@next/routing` and runtime route matching.
+ */
+function assertSafeRouteGraphSources(
+  routing: BuildCompleteContext["routing"],
+  caseSensitive: boolean,
+): void {
+  for (const bucket of ROUTE_GRAPH_CONDITION_BUCKETS) {
+    const routes = routing[bucket] as Array<{ source?: string; sourceRegex?: string }> | undefined;
+    if (!Array.isArray(routes)) continue;
+    const bucketCaseInsensitive = !caseSensitive && bucket !== "dynamicRoutes";
+    for (let i = 0; i < routes.length; i++) {
+      const route = routes[i];
+      if (!route || typeof route.sourceRegex !== "string") continue;
+      const unsafe = unsafeSourceRegexPattern(route.sourceRegex, {
+        caseInsensitive: bucketCaseInsensitive,
+      });
+      if (!unsafe) continue;
+      throw new Error(
+        `Route rule in routeGraph.${bucket}[${i}]` +
+          `${route.source ? ` (${JSON.stringify(route.source)})` : ""} has an unsafe sourceRegex ` +
+          `${JSON.stringify(route.sourceRegex)} — ${unsafe}. Route sourceRegexes run ` +
+          `synchronously against public request pathnames in both routing and pool tiers; ` +
+          `rewrite the route pattern without nested repetition or ambiguous alternation.`,
+      );
+    }
+  }
+}
 
 /**
  * Advisory ReDoS check for `next.config` rewrites/redirects/headers `has`/`missing` conditions.
@@ -432,6 +475,7 @@ export function buildRoutingManifest({
     assertSafePathname(pathname);
   }
 
+  assertSafeRouteGraphSources(routing, caseSensitive);
   warnUnsafeRouteGraphConditions(routing);
 
   return {

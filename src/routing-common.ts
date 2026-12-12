@@ -243,29 +243,40 @@ export const PROOF_COVERED_CONTEXT_HEADERS = [
 // evaluation and clears the whole list on egress), so binding a wire value for them would compare
 // the edge's pre-strip bytes against the pool's post-clear absence and fail every proof.
 //
-// The W3C trace headers are excluded for that SAME rewritten-between-the-tiers reason, and are
-// worth naming explicitly because only a middleware `matcher` condition can pull them in (they
-// are in neither the dispatch vocabulary nor PROOF_COVERED_CONTEXT_HEADERS). An OTel-enabled
-// routing tier injects `traceparent`/`tracestate` with OVERWRITE_IF_EXISTS_OR_ADD *after*
-// handler() has already minted the proof (routing-service/server.ts injectTraceHeaders), so
-// binding them would compare the edge's pre-injection bytes against the pool's post-injection
-// value and fail EVERY proof for that build — silently and permanently: trusted dispatch off,
-// middleware run twice per request, `x-mw-request-headers` never applied, and nothing logged.
-//
-// ACCEPTED RESIDUAL: a matcher gating on a trace header is then an UNBOUND proof input. That
-// costs no integrity, because the value the pool sees is edge-controlled anyway — the routing
-// tier overwrites it unconditionally on every routed and continued response, so the client's own
-// bytes never reach the pool and there is nothing an attacker could swap that the edge has not
-// already replaced.
+// The W3C trace headers (`traceparent`/`tracestate`) are deliberately NOT excluded here: if a
+// middleware matcher gates on either header, the dispatch proof MUST bind it so a verdict minted
+// under one trace state cannot be transplanted onto another at the pool. To avoid the A5-X3
+// edge-vs-pool mismatch when OTel is enabled, routing-service/handler.ts marks any proof-bound
+// trace headers on the response so routing-service/server.ts preserves their wire values instead
+// of overwriting them after signing.
 const PROOF_EXCLUDED_MATCHER_HEADERS: ReadonlySet<string> = new Set<string>([
   ...INTERNAL_DISPATCH_HEADERS,
   ...UNTRUSTED_NEXT_REQUEST_HEADERS,
   INTERNAL_SECRET_HEADER,
   INTERNAL_DISPATCH_PROOF_HEADER,
   "host",
-  "traceparent",
-  "tracestate",
 ]);
+
+/**
+ * Shared forwarded-protocol normalizer used by BOTH the routing service and the pool server so
+ * both tiers derive the exact same effective client scheme from `x-forwarded-proto`.
+ *
+ * Picks the first non-empty comma-delimited element (RFC 9110 §5.3 — proxies append rightward, so
+ * the leftmost hop is the client-facing edge), normalized lowercase (RFC 3986 §3.1). Returns
+ * `undefined` when absent or not `"http"`/`"https"`.
+ */
+export function parseForwardedProtocol(
+  raw: string | readonly string[] | undefined,
+): "http" | "https" | undefined {
+  const chain = typeof raw === "string" ? raw : raw?.join(",");
+  if (!chain) return undefined;
+  for (const element of chain.split(",")) {
+    const value = element.trim().toLowerCase();
+    if (!value) continue;
+    return value === "https" || value === "http" ? value : undefined;
+  }
+  return undefined;
+}
 
 /**
  * Header names this build's middleware `matcher` has/missing conditions read — the "skip-nomatch
@@ -1085,6 +1096,91 @@ export function unsafeConditionPattern(value: string): string | null {
     return (
       "bounded automaton analysis could not parse or prove this pattern safe for synchronous " +
       "evaluation against a request-controlled value"
+    );
+  }
+  return null;
+}
+
+/**
+ * Normalize inline ES2025 modifier groups like `(?i:...)` so `redos-detector` 6.x (which does not
+ * yet parse inline-flag groups) can analyze route `sourceRegex` strings without false syntax
+ * failures. Sets `caseInsensitive` whenever any group turns `i` on.
+ */
+function stripInlineFlagGroupsForAnalysis(pattern: string): {
+  pattern: string;
+  caseInsensitive: boolean;
+} {
+  let caseInsensitive = false;
+  let inCharacterClass = false;
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      out += pattern.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "(" && pattern[i + 1] === "?") {
+      const m = /^\(\?([ims]*)(?:-[ims]*)?:/.exec(pattern.slice(i));
+      if (m && m[0].length > 3) {
+        if (m[1]?.includes("i")) caseInsensitive = true;
+        out += "(?:";
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return { pattern: out, caseInsensitive };
+}
+
+/**
+ * Bounded automaton complexity check for middleware matcher and route-graph `sourceRegex`
+ * expressions. Unlike `unsafeConditionPattern`, this does not reject disjoint nested-quantifier
+ * catch-all shapes emitted by Next's own path-to-regexp compiler (e.g. `(?:\/(?:[^\/]+?))*`),
+ * relying on `redos-detector`'s bounded automaton analysis to distinguish linear-time matchers
+ * from exponential backtracking.
+ */
+export function unsafeSourceRegexPattern(
+  sourceRegex: string,
+  options?: { caseInsensitive?: boolean },
+): string | null {
+  if (sourceRegex.length > 4096) {
+    return "the pattern exceeds the 4096-character analysis and compilation limit";
+  }
+  if (/\\k</.test(sourceRegex)) {
+    return "named backreferences are not supported by the bounded automaton analysis";
+  }
+  try {
+    const { pattern: withoutInlineFlags, caseInsensitive: inlineCaseInsensitive } =
+      stripInlineFlagGroupsForAnalysis(sourceRegex);
+    const analyzable = withoutInlineFlags.replace(/\(\?<[$A-Z_a-z][$\w]*>/g, "(");
+    const analysis = isSafePattern(analyzable, {
+      maxScore: 200,
+      maxSteps: 500,
+      caseInsensitive: Boolean(options?.caseInsensitive || inlineCaseInsensitive),
+    });
+    if (!analysis.safe) {
+      return (
+        "bounded automaton analysis found ambiguous matching paths or could not prove the " +
+        "pattern safe within its fixed budget; synchronous evaluation against public request " +
+        "pathnames could block the event loop"
+      );
+    }
+  } catch {
+    return (
+      "bounded automaton analysis could not parse or prove this pattern safe for synchronous " +
+      "evaluation against a public request pathname"
     );
   }
   return null;

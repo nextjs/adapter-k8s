@@ -634,4 +634,132 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
       expect(afterRelease!.response.value.status?.code).toBe(200);
     }
   });
+
+  it("releases late-resolving immediate-body budget after outer timeout (CWE-772)", async () => {
+    const { createRequestHandler } = await import("../../src/routing-service/handler.js");
+    const manifest = {
+      buildId: "b1",
+      basePath: "",
+      pathnames: ["/"],
+      poolAssignments: { "/": "default" },
+      pprRoutes: {},
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [],
+        afterFiles: [],
+        dynamicRoutes: [],
+        onMatch: [],
+        fallback: [],
+        shouldNormalizeNextData: false,
+      },
+      i18n: null,
+      trailingSlash: false,
+      middleware: { filePath: "mw.js", matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }] },
+      nextVersion: "16.3.8",
+    } as any;
+
+    let releaseLate!: () => void;
+    let callCount = 0;
+    // Deliberately ignore the abort signal on the first call to simulate a non-signal-aware
+    // middleware resolving with an 80-byte immediate body *after* the outer timeout fired.
+    const inner = createRequestHandler(
+      manifest,
+      {
+        default: async () => {
+          callCount++;
+          if (callCount === 1) {
+            await new Promise<void>((r) => {
+              releaseLate = r;
+            });
+          }
+          return {
+            response: new Response(new Uint8Array(80), { status: 200 }),
+            waitUntil: Promise.resolve(),
+          };
+        },
+      },
+      {
+        maxImmediateBodyBytes: 100,
+        maxTotalBodyBytes: 100,
+        releaseManagedByServer: true,
+      },
+    );
+
+    // Wrap `inner` without forwarding the signal on call 1 so the inner body read succeeds late
+    // AFTER `withTimeout` has already rejected — exercising the late-promise cleanup hook.
+    const lateWrapper = (headers: any, signal?: AbortSignal) =>
+      callCount === 0 ? inner(headers) : inner(headers, signal);
+
+    const proc = createProcessHandler(lateWrapper, false, 20);
+    const [timedOut] = await collect(proc(once(makeRequestHeadersCallout("/slow"))));
+    expect(timedOut!.response.case).toBe("immediateResponse");
+    if (timedOut!.response.case === "immediateResponse") {
+      expect(timedOut!.response.value.status?.code).toBe(500);
+    }
+
+    // Now let the discarded late handler finish and reserve 80 bytes; the server's late-result
+    // cleanup hook must release it immediately so the next 80-byte request gets 200 (not 503).
+    releaseLate();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const [nextRes] = await collect(proc(once(makeRequestHeadersCallout("/after"))));
+    expect(nextRes!.response.case).toBe("immediateResponse");
+    if (nextRes!.response.case === "immediateResponse") {
+      expect(nextRes!.response.value.status?.code).toBe(200);
+    }
+  });
+
+  it("closes silent active HTTP/2 streams at streamFirstMessageTimeoutMs and enforces aggregate limits (CWE-770)", async () => {
+    const server = createRoutingServer({
+      handler: async () => ({
+        requestHeaders: { response: { status: "CONTINUE" } },
+      }),
+      port: 0,
+      host: "127.0.0.1",
+      idleTimeoutMs: 80,
+      streamFirstMessageTimeoutMs: 60,
+      maxConcurrentStreamsTotal: 1,
+      maxSessions: 2,
+      maxConnections: 4,
+    });
+    const { port } = await server.start();
+    try {
+      const client = http2.connect(`http://127.0.0.1:${port}`);
+      await eventOnce(client, "connect");
+
+      // Open a silent active stream (headers only, no data/end) that occupies the 1-stream cap.
+      const silent = client.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+      });
+      silent.on("error", () => {});
+      silent.resume();
+      const silentClosed = new Promise<void>((r) => silent.once("close", r));
+
+      // Wait briefly for the server to register stream #1, then open stream #2 — must be refused.
+      await new Promise((r) => setTimeout(r, 15));
+      const second = client.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+      });
+      second.on("error", () => {});
+      const secondClosed = new Promise<void>((r) => second.once("close", r));
+      await secondClosed;
+      expect(second.rstCode).toBe(http2.constants.NGHTTP2_REFUSED_STREAM);
+
+      // The silent stream must be closed automatically at streamFirstMessageTimeoutMs.
+      await silentClosed;
+      expect(silent.closed).toBe(true);
+      // Session is still alive immediately after stream cancellation (handshake timer did not kill it).
+      expect(client.closed).toBe(false);
+
+      // Once activeStreams drops back to 0, the idle session timeout reaps the idle session.
+      await eventOnce(client, "close");
+      expect(client.closed).toBe(true);
+    } finally {
+      await server.stop({ graceMs: 1000 });
+    }
+  });
 });

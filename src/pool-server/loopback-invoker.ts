@@ -8,6 +8,7 @@ import { splitCookiesString } from "next/dist/server/web/utils.js";
 import { decodeNextPathname } from "../next-runtime/pathname.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
+  parseForwardedProtocol,
   parseRequestUrl,
   queryFromUrl,
   requestTargetPathname,
@@ -200,17 +201,7 @@ export function webHeadersToNodeHeaders(webHeaders: Headers): Record<string, str
 // element this picks. A multi-valued chain is a misconfigured ingress for the whole app, not
 // just for this witness.
 export function validatedForwardedProtocol(req: IncomingMessage): "http" | "https" | undefined {
-  const forwardedProto = req.headers["x-forwarded-proto"];
-  // Repeated header instances are semantically one comma-joined list (RFC 9110 §5.3). Node
-  // already joins them for this field; joining an array shape too keeps both identical.
-  const chain = Array.isArray(forwardedProto) ? forwardedProto.join(",") : forwardedProto;
-  if (!chain) return undefined;
-  for (const element of chain.split(",")) {
-    const value = element.trim().toLowerCase();
-    if (!value) continue;
-    return value === "https" || value === "http" ? value : undefined;
-  }
-  return undefined;
+  return parseForwardedProtocol(req.headers["x-forwarded-proto"]);
 }
 
 // Effective public scheme of a request that reached this pool. TLS terminates at the load

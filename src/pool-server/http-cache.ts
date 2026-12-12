@@ -69,6 +69,17 @@ function cachedEtag(key: string): string | undefined {
   return cached;
 }
 
+/**
+ * Zero-I/O cache lookup for a previously computed static asset ETag. Used by HEAD fast paths
+ * without `If-None-Match` so probing a cold artifact never reads or hashes its body.
+ */
+export function getCachedStaticAssetEtag(
+  filePath: string,
+  stat: { size: number; mtimeMs: number },
+): string | undefined {
+  return cachedEtag(etagCacheKey(filePath, stat));
+}
+
 export function staticAssetEtagForFile(
   filePath: string,
   stat: { size: number; mtimeMs: number },

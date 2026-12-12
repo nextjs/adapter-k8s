@@ -4,7 +4,11 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { signRetention } from "../../src/retention.js";
-import { createRequestHandler, releaseRoutingResponse } from "../../src/routing-service/handler.js";
+import {
+  createRequestHandler,
+  getBoundTraceHeaders,
+  releaseRoutingResponse,
+} from "../../src/routing-service/handler.js";
 import { createProcessHandler, plainResponseToProto } from "../../src/routing-service/server.js";
 import {
   ProcessingRequestSchema,
@@ -71,6 +75,7 @@ function makeHeaders(path: string): HeaderValue[] {
     { key: ":scheme", value: "https" },
     { key: ":authority", value: "app.example.com" },
     { key: "host", value: "app.example.com" },
+    { key: "x-forwarded-proto", value: "https" },
   ];
 }
 
@@ -85,7 +90,11 @@ function poolViewOf(
   mutation: { setHeaders?: { header: { key?: string; value?: string } }[] },
   wireHeaders: Record<string, string> = {},
 ): Record<string, string> {
-  const atPool: Record<string, string> = { host: "app.example.com", ...wireHeaders };
+  const atPool: Record<string, string> = {
+    host: "app.example.com",
+    "x-forwarded-proto": "https",
+    ...wireHeaders,
+  };
   for (const h of mutation.setHeaders ?? []) {
     if ((INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(h.header.key!)) {
       atPool[h.header.key!] = h.header.value!;
@@ -647,10 +656,7 @@ describe("createRequestHandler internal-header hygiene & forwarding", () => {
       invocationTarget: { pathname: "/about", query: {} },
     } as any);
 
-    const response = await handler([
-      ...makeHeaders("/about"),
-      { key: "x-forwarded-proto", value: "https" },
-    ] as HeaderValue[]);
+    const response = await handler(makeHeaders("/about"));
     const mutation = response.requestHeaders!.response!.headerMutation!;
     const proof = mutation.setHeaders!.find((h) => h.header.key === "x-internal-dispatch-proof")!
       .header.value!;
@@ -2598,5 +2604,184 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     const third = await handler(makeHeaders("/three"));
     expect(third.immediateResponse!.status!.code).toBe(200);
     releaseRoutingResponse(third);
+  });
+
+  it("rejects conflicting or invalid :scheme and x-forwarded-proto pairs with 400 (CWE-345)", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const handler = createRequestHandler(makeManifest(), null);
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: {} },
+    } as any);
+
+    const base = [
+      { key: ":path", value: "/about" },
+      { key: ":method", value: "GET" },
+      { key: ":authority", value: "app.example.com" },
+      { key: "host", value: "app.example.com" },
+    ];
+
+    // :scheme=http vs x-forwarded-proto=https
+    const httpVsHttps = await handler([
+      ...base,
+      { key: ":scheme", value: "http" },
+      { key: "x-forwarded-proto", value: "https" },
+    ]);
+    expect(httpVsHttps.immediateResponse?.status?.code).toBe(400);
+
+    // :scheme=https vs x-forwarded-proto=http
+    const httpsVsHttp = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "http" },
+    ]);
+    expect(httpsVsHttp.immediateResponse?.status?.code).toBe(400);
+
+    // Invalid x-forwarded-proto value
+    const invalidProto = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "ftp" },
+    ]);
+    expect(invalidProto.immediateResponse?.status?.code).toBe(400);
+
+    // Empty x-forwarded-proto value
+    const emptyProto = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "" },
+    ]);
+    expect(emptyProto.immediateResponse?.status?.code).toBe(400);
+
+    // :scheme=https with absent x-forwarded-proto: pool derives "http", so no proof may be minted
+    const missingProto = await handler([...base, { key: ":scheme", value: "https" }]);
+    const missingMutation = missingProto.requestHeaders?.response?.headerMutation;
+    expect(missingMutation?.setHeaders ?? []).toEqual([]);
+    expect(missingMutation?.removeHeaders).toContain(INTERNAL_DISPATCH_PROOF_HEADER);
+
+    // Consistent comma-joined / duplicate x-forwarded-proto normalizes identically to pool
+    const duplicateProto = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "HTTPS" },
+      { key: "x-forwarded-proto", value: "http" },
+    ]);
+    const dupMutation = duplicateProto.requestHeaders!.response!.headerMutation!;
+    const dupProof = dupMutation.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    const atPool = poolViewOf(dupMutation, { "x-forwarded-proto": "HTTPS, http" });
+    expect(verifyAsPool(dupProof, { target: "/about", headers: atPool })).toBe(true);
+  });
+
+  it("binds traceparent and tracestate matcher headers into the dispatch proof (CWE-345)", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const manifest = makeManifest({
+      middleware: {
+        filePath: "mw.js",
+        matchers: [
+          {
+            regexp: "^/about$",
+            has: [
+              { type: "header", key: "traceparent", value: "00-1111.*" },
+              { type: "header", key: "tracestate", value: "tenant=a" },
+            ],
+          },
+        ],
+      },
+    });
+    const proofNames = buildProofHeaderNames(manifest);
+    expect(proofNames).toContain("traceparent");
+    expect(proofNames).toContain("tracestate");
+
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(null, { status: 200, headers: { "x-middleware-next": "1" } }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({} as any);
+
+    const handler = createRequestHandler(manifest, middlewareModule);
+
+    // 1. skip-nomatch verdict under traceparent B cannot transplant to traceparent A
+    const skipRes = await handler([
+      ...makeHeaders("/about"),
+      { key: "traceparent", value: "00-2222-3333-01" },
+      { key: "tracestate", value: "tenant=b" },
+    ]);
+    expect(getBoundTraceHeaders(skipRes)).toEqual(new Set(["traceparent", "tracestate"]));
+    const skipMut = skipRes.requestHeaders!.response!.headerMutation!;
+    const skipProof = skipMut.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    expect(skipMut.setHeaders!.find((h) => h.header.key === "x-mw-evaluated")!.header.value).toBe(
+      "skip-nomatch",
+    );
+    const skipView = poolViewOf(skipMut, {
+      traceparent: "00-2222-3333-01",
+      tracestate: "tenant=b",
+    });
+    expect(
+      verifyAsPool(skipProof, {
+        target: "/about",
+        headers: skipView,
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(true);
+    expect(
+      verifyAsPool(skipProof, {
+        target: "/about",
+        headers: { ...skipView, traceparent: "00-1111-3333-01" },
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(false);
+    expect(
+      verifyAsPool(skipProof, {
+        target: "/about",
+        headers: { ...skipView, tracestate: "tenant=a" },
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(false);
+
+    // 2. ran verdict also rejects mutated traceparent/tracestate
+    const ranRes = await handler([
+      ...makeHeaders("/about"),
+      { key: "traceparent", value: "00-1111-3333-01" },
+      { key: "tracestate", value: "tenant=a" },
+    ]);
+    const ranMut = ranRes.requestHeaders!.response!.headerMutation!;
+    const ranProof = ranMut.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    expect(ranMut.setHeaders!.find((h) => h.header.key === "x-mw-evaluated")!.header.value).toBe(
+      "ran",
+    );
+    const ranView = poolViewOf(ranMut, {
+      traceparent: "00-1111-3333-01",
+      tracestate: "tenant=a",
+    });
+    expect(
+      verifyAsPool(ranProof, { target: "/about", headers: ranView, proofHeaderNames: proofNames }),
+    ).toBe(true);
+    expect(
+      verifyAsPool(ranProof, {
+        target: "/about",
+        headers: { ...ranView, traceparent: "00-9999-3333-01" },
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(false);
   });
 });

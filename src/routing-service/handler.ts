@@ -24,6 +24,7 @@ import {
   mergeHeaders,
   middlewareAuthoredRedirect,
   normalizeResolvedRedirect,
+  parseForwardedProtocol,
   parseRequestUrl,
   prepareMiddlewareOverrideResponse,
   prepareRequest,
@@ -250,6 +251,7 @@ const DEFAULT_MAX_IMMEDIATE_BODY_BYTES = 3 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BODY_BYTES = 32 * 1024 * 1024;
 
 const responseBodyReleasers = new WeakMap<ProcessingResponse, () => void>();
+const responseBoundTraceHeaders = new WeakMap<ProcessingResponse, ReadonlySet<string>>();
 
 /**
  * Release any deferred immediate-body byte budget attached to a `ProcessingResponse` after
@@ -260,6 +262,18 @@ export function releaseRoutingResponse(response: ProcessingResponse): void {
   if (!release) return;
   responseBodyReleasers.delete(response);
   release();
+}
+
+/**
+ * Trace header names (`traceparent` / `tracestate`) that are covered by this response's dispatch
+ * proof because a middleware matcher gates on them. `routing-service/server.ts` must NOT overwrite
+ * these headers after signing (otherwise the pool receives mutated trace bytes that fail proof
+ * verification, or worse, an unbound matcher input).
+ */
+export function getBoundTraceHeaders(
+  response: ProcessingResponse,
+): ReadonlySet<string> | undefined {
+  return responseBoundTraceHeaders.get(response);
 }
 
 type ReadBodyResult =
@@ -328,6 +342,9 @@ async function readBoundedResponseBody(
       out.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    if (aborted || signal?.aborted) {
+      throw signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }
     keepReserved = keepReservationOnSuccess && total > 0;
     return { ok: true, body: out, reservedBytes: keepReserved ? total : 0 };
   } finally {
@@ -369,6 +386,9 @@ export function createRequestHandler(
   // the `x-output-id` variant the pool dispatches. Derived once from the build's manifest — the
   // pool derives the identical list from its copy of the same manifest.
   const proofHeaderNames = buildProofHeaderNames(manifest);
+  const boundTraceHeaderSet = new Set(
+    proofHeaderNames.filter((name) => name === "traceparent" || name === "tracestate"),
+  );
   const rscConfig = getRscConfig(manifest);
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
   const poolOnlyEdgeMiddleware = manifest.middleware?.runtime === "edge";
@@ -420,6 +440,16 @@ export function createRequestHandler(
       wireTarget: Buffer;
     },
   ): Promise<ProcessingResponse> {
+    // Single request deadline covering every async stage (including retained-build lookup,
+    // middleware execution, and immediate-body streaming). Combine any caller-supplied signal
+    // (routing-service/server.ts's AbortController) with this handler's own timeoutMs so either
+    // deadline aborts promptly without minting a fresh budget on trailing-slash retry recursion.
+    const localSignal = !retry && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    const shedSignal =
+      inheritedShedSignal && localSignal
+        ? AbortSignal.any([inheritedShedSignal, localSignal])
+        : (inheritedShedSignal ?? localSignal);
+
     const rawPath = getHeader(requestHeaders, ":path") ?? "/";
     // N40c (SECURITY/AVAILABILITY). The request target the POOL will read back as `req.url`, and
     // therefore the only target the dispatch proof may be signed with.
@@ -437,7 +467,30 @@ export function createRequestHandler(
     const wireTarget =
       retry?.wireTarget ?? getRawHeader(requestHeaders, ":path") ?? Buffer.from("/", "latin1");
     const method = getHeader(requestHeaders, ":method") ?? "GET";
-    const scheme = getHeader(requestHeaders, ":scheme") ?? "https";
+    // Unified scheme witness between routing-service and pool-server (CWE-345):
+    // The pool derives its effective scheme from `parseForwardedProtocol(x-forwarded-proto) ?? "http"`.
+    // Validate both `:scheme` and `x-forwarded-proto` with that shared normalizer and reject
+    // malformed or conflicting pairs with 400 so one dispatch proof can never bridge HTTP routing
+    // semantics to an HTTPS pool view (or vice versa).
+    const rawSchemeHeader = getHeader(requestHeaders, ":scheme");
+    const rawScheme =
+      rawSchemeHeader !== undefined ? rawSchemeHeader.trim().toLowerCase() : undefined;
+    if (rawScheme !== undefined && rawScheme !== "http" && rawScheme !== "https") {
+      return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
+    }
+    const forwardedProtoBytes = getWireHeaderBytes(requestHeaders, "x-forwarded-proto");
+    let forwardedProto: "http" | "https" | undefined;
+    if (forwardedProtoBytes !== undefined) {
+      forwardedProto = parseForwardedProtocol(forwardedProtoBytes.toString("latin1"));
+      if (forwardedProto === undefined) {
+        return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
+      }
+      if (rawScheme !== undefined && rawScheme !== forwardedProto) {
+        return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
+      }
+    }
+    const poolScheme: "http" | "https" = forwardedProto ?? "http";
+    const scheme: "http" | "https" = forwardedProto ?? rawScheme ?? "http";
     // Raw authority, absence preserved: the dispatch proof covers it (the pool reads the same
     // value as `Host`, which Envoy writes from `:authority`), and ABSENT is a distinct covered
     // value from any present one. `:authority` is the HTTP/2-normalized form Envoy hands ext_proc;
@@ -499,6 +552,9 @@ export function createRequestHandler(
         ],
       );
     }
+    if (shedSignal?.aborted) {
+      throw shedSignal.reason ?? new DOMException("Aborted", "AbortError");
+    }
 
     // Edge middleware requires Next's sandbox, which only the pool runtime owns today. Do not
     // import the edge bundle as a Node module and do not stamp `none`: clear the whole internal
@@ -549,14 +605,6 @@ export function createRequestHandler(
     // Mirrors the pool resolver (resolve.ts): drop it for non-data requests.
     if (prep.isDataRequest) headers.set("x-nextjs-data", "1");
     else headers.delete("x-nextjs-data");
-
-    // The shed signal handed to middleware: aborts when the per-request budget
-    // expires (server.ts's withTimeout shed uses the same budget), so middleware
-    // awaiting a slow upstream is actually cancelled instead of racing a shed
-    // response it can no longer influence. AbortSignal.timeout is unref'd and
-    // self-cleaning — no manual timer to clear on the many return paths below.
-    const shedSignal =
-      inheritedShedSignal ?? (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
 
     // Body-capable requests (non-GET/HEAD) with middleware are NOT resolved at the edge: the
     // header-phase ext_proc callout never sees the request body, so body-reading middleware
@@ -997,6 +1045,22 @@ export function createRequestHandler(
     // Absent in emulate/tests (no secret configured) — the pool re-resolves locally. Computed
     // BEFORE the header-budget projection below so the proof counts against it, and so the bail
     // path (which clears the vocabulary and stamps nothing) stays consistent.
+    // If the routing tier resolved under a scheme the pool will NOT derive (specifically
+    // `:scheme: https` with no `x-forwarded-proto` header, where the pool's `requestProtocol`
+    // defaults to `http`), never mint a trusted dispatch proof: clear the dispatch vocabulary so
+    // the pool re-resolves locally under its own consistent scheme witness.
+    if (internalSecret && scheme !== poolScheme) {
+      return buildHeaderMutationResponse(
+        [],
+        [
+          ...INTERNAL_DISPATCH_HEADERS,
+          ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+          INTERNAL_SECRET_HEADER,
+          INTERNAL_DISPATCH_PROOF_HEADER,
+        ],
+      );
+    }
+
     if (internalSecret) {
       const covered: Record<string, ProofFieldValue> = {};
       for (const m of mutations) {
@@ -1095,6 +1159,10 @@ export function createRequestHandler(
       );
     }
 
-    return buildHeaderMutationResponse(mutations, [...clear]);
+    const response = buildHeaderMutationResponse(mutations, [...clear]);
+    if (internalSecret && boundTraceHeaderSet.size > 0) {
+      responseBoundTraceHeaders.set(response, boundTraceHeaderSet);
+    }
+    return response;
   };
 }

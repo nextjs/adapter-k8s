@@ -1055,4 +1055,109 @@ describe("buildRoutingManifest public files", () => {
       warn.mockRestore();
     }
   });
+
+  it("fails the build on backtracking middleware matcher sourceRegex (CWE-1333)", () => {
+    const outputs = mockOutputs({
+      appPages: [mockAppPage({ pathname: "/" })],
+      middleware: {
+        id: "/middleware",
+        pathname: "/middleware",
+        filePath: "/app/.next/server/middleware.js",
+        runtime: "nodejs",
+        config: {
+          matchers: [{ source: "/(a+)+", sourceRegex: "^/(a+)+$" }],
+        },
+      } as any,
+    });
+    const pools = new Map<string, PoolDefinition>([
+      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+    ]);
+    expect(() =>
+      buildRoutingManifest({
+        routing: mockRouting(),
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.3.8",
+        projectDir: "/app",
+      }),
+    ).toThrow(/unsafe sourceRegex/i);
+  });
+
+  it.each([
+    "beforeMiddleware",
+    "beforeFiles",
+    "afterFiles",
+    "dynamicRoutes",
+    "onMatch",
+    "fallback",
+  ] as const)("fails the build on backtracking routeGraph.%s sourceRegex (CWE-1333)", (bucket) => {
+    const outputs = mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] });
+    const pools = new Map<string, PoolDefinition>([
+      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+    ]);
+    const routing = mockRouting({
+      [bucket]: [{ source: "/bad", sourceRegex: "^/(a+)+$", destination: "/dest" }] as any,
+    });
+    expect(() =>
+      buildRoutingManifest({
+        routing,
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.3.8",
+        projectDir: "/app",
+      }),
+    ).toThrow(new RegExp(`routeGraph\\.${bucket}\\[0\\].*unsafe sourceRegex`, "i"));
+  });
+
+  it("allows linear Next.js catch-all and negative-lookahead sourceRegexes", () => {
+    const outputs = mockOutputs({
+      appPages: [mockAppPage({ pathname: "/" })],
+      middleware: {
+        id: "/middleware",
+        pathname: "/middleware",
+        filePath: "/app/.next/server/middleware.js",
+        runtime: "nodejs",
+        config: {
+          matchers: [
+            {
+              source: "/((?!_next/static|_next/image|favicon.ico).*)",
+              sourceRegex: "^/((?!_next/static|_next/image|favicon\\.ico).*)$",
+            },
+          ],
+        },
+      } as any,
+    });
+    const pools = new Map<string, PoolDefinition>([
+      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+    ]);
+    const routing = mockRouting({
+      dynamicRoutes: [
+        {
+          source: "/docs/[...slug]",
+          sourceRegex: "^\\/docs\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*)$",
+        },
+      ] as any,
+    });
+    expect(() =>
+      buildRoutingManifest({
+        routing,
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.3.8",
+        projectDir: "/app",
+      }),
+    ).not.toThrow();
+  });
 });

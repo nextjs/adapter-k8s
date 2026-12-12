@@ -101,8 +101,12 @@ function writeStagedDir(options: StageOptions = {}): Staged {
     path.join(serverPages, "_app.js.nft.json"),
     JSON.stringify({ version: 1, files: ["/home/build-machine/app/node_modules/next/x.js"] }),
   );
-  // The only legitimate data payload: `/ssg` IS in prerender-manifest.routes.
+  // The only legitimate data payloads: `/ssg` and `/large-ssg` are in prerender-manifest.routes.
   writeFileSync(path.join(serverPages, "ssg.json"), JSON.stringify({ pageProps: { a: 1 } }));
+  writeFileSync(
+    path.join(serverPages, "large-ssg.json"),
+    JSON.stringify({ pageProps: { blob: "x".repeat(600 * 1024) } }),
+  );
   // On disk but NOT a prerender of this build (`next start` 404s such a data URL — measured for
   // `/index.json` on a static `/` with no getStaticProps).
   writeFileSync(path.join(serverPages, "orphan.json"), JSON.stringify({ pageProps: { b: 2 } }));
@@ -116,6 +120,11 @@ function writeStagedDir(options: StageOptions = {}): Staged {
           initialRevalidateSeconds: false,
           srcRoute: null,
           dataRoute: `/_next/data/${BUILD_ID}/ssg.json`,
+        },
+        "/large-ssg": {
+          initialRevalidateSeconds: false,
+          srcRoute: null,
+          dataRoute: `/_next/data/${BUILD_ID}/large-ssg.json`,
         },
       },
       dynamicRoutes: {},
@@ -1101,6 +1110,45 @@ describe("A0-DP-5: a cross-pool proof binds a known-empty body", () => {
       if (pool) await pool.stop();
       lookup.mockRestore();
       if (target.listening) await new Promise<void>((resolve) => target.close(() => resolve()));
+    }
+  });
+});
+
+describe("CWE-400: /_next/data SSG fast path streams large artifacts and skips body reads on HEAD", () => {
+  it("answers cold HEAD from stat metadata, streams >512 KiB GET, and honors If-None-Match 304", async () => {
+    const pool = await boot();
+    try {
+      const url = `http://localhost:${pool.port}/_next/data/${BUILD_ID}/large-ssg.json`;
+      const expectedPayload = JSON.stringify({ pageProps: { blob: "x".repeat(600 * 1024) } });
+
+      // 1. Cold HEAD must answer from stat without reading or hashing the file body.
+      const headRes = await fetch(url, { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("content-length")).toBe(
+        String(Buffer.byteLength(expectedPayload)),
+      );
+      expect(headRes.headers.get("etag")).toBeNull();
+      expect(await headRes.text()).toBe("");
+
+      // 2. GET streams the >512 KiB artifact and populates the memoized ETag.
+      const getRes = await fetch(url);
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get("content-length")).toBe(String(Buffer.byteLength(expectedPayload)));
+      const etag = getRes.headers.get("etag");
+      expect(etag).toMatch(/^"[A-Za-z0-9_-]+"$/);
+      expect(await getRes.text()).toBe(expectedPayload);
+
+      // 3. Conditional revalidation returns 304 without sending the body.
+      const revalRes = await fetch(url, { headers: { "if-none-match": etag! } });
+      expect(revalRes.status).toBe(304);
+      expect(await revalRes.text()).toBe("");
+
+      // 4. Subsequent warm HEAD includes the memoized ETag without rereading.
+      const warmHead = await fetch(url, { method: "HEAD" });
+      expect(warmHead.status).toBe(200);
+      expect(warmHead.headers.get("etag")).toBe(etag);
+    } finally {
+      await pool.stop();
     }
   });
 });
