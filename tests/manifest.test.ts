@@ -1248,8 +1248,41 @@ describe("buildRoutingManifest public files", () => {
       ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
     ]);
     const routing = mockRouting({
-      beforeMiddleware: realRedirects as any,
-      dynamicRoutes: realDynamicRoutes as any,
+      beforeMiddleware: [
+        ...realRedirects,
+        {
+          source: "/:file((?!\\.well-known(?:/.*)?)(?:[^/]+/)*[^/]+\\.\\w+)/",
+          sourceRegex: "^(?:\\/((?!\\.well-known(?:\\/.*)?)(?:[^/]+\\/)*[^/]+\\.\\w+))\\/$",
+          destination: "/$file",
+        },
+        {
+          source: "/:path((?!\\.well-known(?:/.*)?)(?:[^/]+/)*[^/\\.]+)",
+          sourceRegex: "^(?:\\/((?!\\.well-known(?:\\/.*)?)(?:[^/]+\\/)*[^/\\.]+))$",
+          destination: "/$path/",
+        },
+      ] as any,
+      dynamicRoutes: [
+        ...realDynamicRoutes,
+        {
+          source: "/[...catchAll].rsc",
+          sourceRegex:
+            "^[/]?/(?<nxtPcatchAll>.+?)(?<rscSuffix>\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+        },
+        {
+          source: "/[[...slug]].rsc",
+          sourceRegex:
+            "^[/]?(?:/(?<nxtPslug>.+?))?(?<rscSuffix>\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+        },
+        {
+          source: "/[...slug]",
+          sourceRegex: "^/_next/data/build\\-TfctsWXpff2fKS[/]?/(?<nxtPslug>.+?)\\.json(?:/)?$",
+        },
+        {
+          source: "/[[...optionalName]]",
+          sourceRegex:
+            "^/docs/_next/data/build\\-TfctsWXpff2fKS[/]?(?:/(?<nxtPoptionalName>.+?))?\\.json(?:/)?$",
+        },
+      ] as any,
       onMatch: [
         {
           sourceRegex:
@@ -1258,6 +1291,12 @@ describe("buildRoutingManifest public files", () => {
         },
       ] as any,
     });
+
+    outputs.middleware!.config.matchers!.push({
+      source: "/base/path/((?!_next|favicon.ico).*)",
+      sourceRegex:
+        "^\\/base\\/path(?:\\/(_next\\/data\\/[^/]{1,}))?(?:\\/((?!_next|favicon.ico).*))(\\.json|\\.rsc|\\.segments\\/.+\\.segment\\.rsc)?[\\/#\\?]?$",
+    } as any);
 
     expect(() =>
       buildRoutingManifest({

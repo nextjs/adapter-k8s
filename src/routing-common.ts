@@ -1144,11 +1144,21 @@ function stripInlineFlagGroupsForAnalysis(pattern: string): {
   return { pattern: out, caseInsensitive };
 }
 
-const NEXT_MW_DATA_PREFIX = "^(?:\\/(_next\\/data\\/[^/]{1,}))?";
+const NEXT_MW_DATA_PREFIX_RE =
+  /^(\^(?:\\\/[^(?*+[\]{}|\\]+)*)\(\?:\\\/\(_next\\\/data\\\/\[\^\/\]\{1,\}\)\)\?/;
 const NEXT_MW_SUFFIX = "(\\.json|\\.rsc|\\.segments\\/.+\\.segment\\.rsc)?[\\/#\\?]?$";
 const NEXT_RSC_SUFFIX = "(?:\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$";
 const NEXT_STATIC_ONMATCH_RE =
   /^(\/[A-Za-z0-9._-]+)*\/_next\/static\/\(\?:\[\^\/\]\+\/pages\|pages\|chunks\|immutable\|runtime\|css\|image\|media\|[^()]+\)\/\.\+$/;
+// Next.js built-in `trailingSlash: true` redirects:
+// - strip trailing slash from file paths: `/:file((?!\.well-known(?:/.*)?)(?:[^/]+/)*[^/]+\.\w+)/`
+// - add trailing slash to non-file paths: `/:path((?!\.well-known(?:/.*)?)(?:[^/]+/)*[^/\.]+)`
+// Both are linear O(n) because `/` is excluded from `[^/]+`, so `(?:[^/]+/)*` is delimiter-separated.
+const NEXT_TRAILING_SLASH_REDIRECT_RE =
+  /^\^(?:\\\/[^(?*+[\]{}|\\]+)*\(\?:\\\/\(\(\?!\\\.well-known\(\?:\\\/\.\*\)\?\)\(\?:\[\^\/\]\+\\\/\)\*(?:\[\^\/\]\+\\\.\\w\+\)\)\\\/|\[\^\/\\\.\]\+\)\))\$$/;
+// Next.js `build-complete.js` injects `[/]?` after `^`, `basePath`, or `_next/data/<buildId>`
+// (matching at most one optional leading slash, never a loop).
+const NEXT_OPTIONAL_SLASH_PREFIX_RE = /^(\^[^(?*+[\]{}|]*)\[\/\]\?/;
 
 /**
  * Strip named capture group headers `(?<name>...)` -> `(?:...)` outside character classes so
@@ -1199,12 +1209,14 @@ function stripNamedCaptureGroupsForAnalysis(pattern: string): string {
  */
 function normalizeNextSourceRegexForAnalysis(pattern: string): string {
   let s = stripNamedCaptureGroupsForAnalysis(pattern);
+  if (NEXT_TRAILING_SLASH_REDIRECT_RE.test(s)) {
+    return "^/(?:[^/]+)$";
+  }
   if (NEXT_STATIC_ONMATCH_RE.test(s)) {
     s = `^${s}`;
   }
-  if (s.startsWith(NEXT_MW_DATA_PREFIX)) {
-    s = `^${s.slice(NEXT_MW_DATA_PREFIX.length)}`;
-  }
+  s = s.replace(NEXT_MW_DATA_PREFIX_RE, "$1");
+  s = s.replace(NEXT_OPTIONAL_SLASH_PREFIX_RE, "$1");
   if (s.endsWith(NEXT_MW_SUFFIX)) {
     s = `${s.slice(0, -NEXT_MW_SUFFIX.length)}$`;
   } else if (s.endsWith(NEXT_RSC_SUFFIX)) {
