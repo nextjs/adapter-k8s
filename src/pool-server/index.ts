@@ -1698,13 +1698,25 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           })
         )
           return;
-        // S14/S41: memoized per file via bounded async streaming hash. Plain HEAD without
-        // If-None-Match never reads a cold artifact; GET and conditional requests reuse the
-        // cached digest across revalidations.
-        const etag =
-          req.method === "HEAD" && !req.headers["if-none-match"]
-            ? (getCachedStaticAssetEtag(filePath, staticStat) ?? null)
-            : await staticAssetEtagForFileAsync(filePath, staticStat);
+        // S14/S41: memoized per file. Plain HEAD without If-None-Match never reads a cold
+        // artifact; small GETs (<= 512 KiB) read once and compute/cache the ETag in memory
+        // (avoiding a double open + stream setup on every tiny chunk); large artifacts (> 512 KiB)
+        // stream both ETag hashing and response body with O(1) memory.
+        let smallBody: Buffer | undefined;
+        let etag: string | null;
+        if (req.method === "HEAD" && !req.headers["if-none-match"]) {
+          etag = getCachedStaticAssetEtag(filePath, staticStat) ?? null;
+        } else {
+          const cachedEtag = getCachedStaticAssetEtag(filePath, staticStat);
+          if (cachedEtag !== undefined) {
+            etag = cachedEtag;
+          } else if (staticStat.size <= STATIC_STREAM_THRESHOLD_BYTES) {
+            smallBody = await readFile(filePath);
+            etag = staticAssetEtagForFile(filePath, staticStat, () => smallBody!);
+          } else {
+            etag = await staticAssetEtagForFileAsync(filePath, staticStat);
+          }
+        }
         const responseHeaders: Record<string, string | string[]> = {
           "content-type": getContentType(staticPathname),
           "cache-control": cacheControl,
@@ -1733,7 +1745,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           pipeline(createReadStream(filePath), res, () => undefined);
           return;
         }
-        res.end(await readFile(filePath));
+        res.end(smallBody ?? (await readFile(filePath)));
         return;
       }
       // A missing `/_next/static/*` asset is a plain 404 — these paths are never app routes, so
@@ -1816,12 +1828,23 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             return;
           }
           // Mirror S14/S41 static-asset controls: HEAD without If-None-Match answers from stat
-          // metadata without reading the file, conditional requests reuse the memoized async
-          // ETag for 304, and large GET artifacts stream instead of blocking the event loop.
-          const etag =
-            req.method === "HEAD" && !req.headers["if-none-match"]
-              ? (getCachedStaticAssetEtag(filePath, dataStat) ?? null)
-              : await staticAssetEtagForFileAsync(filePath, dataStat);
+          // metadata without reading the file, small GETs read once and reuse the memoized ETag,
+          // conditional requests return 304, and large GET artifacts (> 512 KiB) stream.
+          let smallBody: Buffer | undefined;
+          let etag: string | null;
+          if (req.method === "HEAD" && !req.headers["if-none-match"]) {
+            etag = getCachedStaticAssetEtag(filePath, dataStat) ?? null;
+          } else {
+            const cachedEtag = getCachedStaticAssetEtag(filePath, dataStat);
+            if (cachedEtag !== undefined) {
+              etag = cachedEtag;
+            } else if (dataStat.size <= STATIC_STREAM_THRESHOLD_BYTES) {
+              smallBody = await readFile(filePath);
+              etag = staticAssetEtagForFile(filePath, dataStat, () => smallBody!);
+            } else {
+              etag = await staticAssetEtagForFileAsync(filePath, dataStat);
+            }
+          }
           const responseHeaders: Record<string, string> = {
             "content-type": "application/json; charset=utf-8",
             "cache-control": "public, max-age=0, must-revalidate",
@@ -1844,7 +1867,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             pipeline(createReadStream(filePath), res, () => undefined);
             return;
           }
-          res.end(await readFile(filePath));
+          res.end(smallBody ?? (await readFile(filePath)));
           return;
         }
         // Anything else falls through to normal resolution exactly as before — deliberately,
