@@ -609,50 +609,53 @@ describe("buildRoutingManifest", () => {
     });
   });
 
-  it("captures shell cache tags + revalidate/expire from fallback.initialHeaders", () => {
-    const outputs = mockOutputs({
-      appPages: [mockAppPage({ pathname: "/dashboard" })],
-      prerenders: [
-        mockPrerender({
-          pathname: "/dashboard",
-          // @ts-ignore - mock property
-          parentOutputId: "/app/dashboard",
-          fallback: {
-            filePath: "/app/dist/dashboard.html",
-            postponedState: "abc123",
+  it.each(["x-next-cache-tags", "X-Next-Cache-Tags"])(
+    "captures shell cache tags + revalidate/expire from %s",
+    (name) => {
+      const outputs = mockOutputs({
+        appPages: [mockAppPage({ pathname: "/dashboard" })],
+        prerenders: [
+          mockPrerender({
+            pathname: "/dashboard",
             // @ts-ignore - mock property
-            initialHeaders: { "x-next-cache-tags": "_N_T_/layout,_N_T_/page,_N_T_/dashboard" },
-            initialRevalidate: 60,
-            initialExpiration: 300,
-          },
-          config: { renderingMode: "PARTIALLY_STATIC" as any },
-        }),
-      ],
-    });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      trailingSlash: false,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+            parentOutputId: "/app/dashboard",
+            fallback: {
+              filePath: "/app/dist/dashboard.html",
+              postponedState: "abc123",
+              // @ts-ignore - mock property
+              initialHeaders: { [name]: "_N_T_/layout,_N_T_/page,_N_T_/dashboard" },
+              initialRevalidate: 60,
+              initialExpiration: 300,
+            },
+            config: { renderingMode: "PARTIALLY_STATIC" as any },
+          }),
+        ],
+      });
+      const pools = new Map<string, PoolDefinition>([
+        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+      ]);
+      const manifest = buildRoutingManifest({
+        routing: mockRouting(),
+        outputs,
+        pools,
+        buildId: "test123",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.2.0",
+        projectDir: "/app",
+      });
 
-    expect(manifest.pprRoutes["/dashboard"]).toEqual({
-      postponedState: "abc123",
-      fallbackFilePath: "dist/dashboard.html",
-      initialHeaders: { "x-next-cache-tags": "_N_T_/layout,_N_T_/page,_N_T_/dashboard" },
-      tags: ["_N_T_/layout", "_N_T_/page", "_N_T_/dashboard"],
-      revalidate: 60,
-      expire: 300,
-    });
-  });
+      expect(manifest.pprRoutes["/dashboard"]).toEqual({
+        postponedState: "abc123",
+        fallbackFilePath: "dist/dashboard.html",
+        initialHeaders: { [name]: "_N_T_/layout,_N_T_/page,_N_T_/dashboard" },
+        tags: ["_N_T_/layout", "_N_T_/page", "_N_T_/dashboard"],
+        revalidate: 60,
+        expire: 300,
+      });
+    },
+  );
 
   it("excludes PPR routes when postponedState or filePath is missing", () => {
     const outputs = mockOutputs({
@@ -758,7 +761,7 @@ describe("buildRoutingManifest", () => {
       });
     }
 
-    function build(prerenders: ReturnType<typeof mockPrerender>[]) {
+    function build(prerenders: ReturnType<typeof mockPrerender>[], basePath = "") {
       const outputs = mockOutputs({
         appPages: [mockAppPage({ pathname: "/x/[id]" })],
         prerenders,
@@ -771,7 +774,7 @@ describe("buildRoutingManifest", () => {
         outputs,
         pools,
         buildId: "test123",
-        basePath: "",
+        basePath,
         i18n: null,
         trailingSlash: false,
         nextVersion: "16.2.0",
@@ -791,6 +794,16 @@ describe("buildRoutingManifest", () => {
     // The ROOT params that stopped the build from emitting a shell travel with the entry: they
     // are the only reason the pool may run such a route non-minimal, because upstream keeps
     // unknown root branches blocking and renders a runtime shell per root-param value.
+    it("matches base-prefixed outputs to app-relative root parameter metadata", () => {
+      writePrerenderManifest({
+        dynamicRoutes: { "/[team]/[region]": { fallbackRootParams: ["team", "region"] } },
+      });
+      const route = "/base/[team]/[region]";
+      expect(
+        build([template(route, 1), rscSibling(route, 1, undefined)], "/base").pprCapableRoutes,
+      ).toEqual({ [route]: { rootParams: ["team", "region"] } });
+    });
+
     it("carries the prerender manifest's fallbackRootParams", () => {
       writePrerenderManifest({
         dynamicRoutes: { "/[lang]/x/[id]": { fallbackRootParams: ["lang"] } },
@@ -938,7 +951,7 @@ describe("buildRoutingManifest public files", () => {
   // from build outputs, so @next/routing had no filesystem route for `/another.txt` and the
   // rewrite fell through (`next start` serves public files as filesystem routes between
   // beforeFiles and afterFiles). Public pathnames must join the manifest.
-  it("includes public/ file pathnames so rewrites can target them", async () => {
+  it.each(["", "/base"])("includes public/ files for rewrites under %s", async (basePath) => {
     const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
     const os = await import("node:os");
     const nodePath = await import("node:path");
@@ -956,14 +969,14 @@ describe("buildRoutingManifest public files", () => {
         outputs,
         pools,
         buildId: "b",
-        basePath: "",
+        basePath,
         i18n: null,
         trailingSlash: false,
         nextVersion: "16.2.0",
         projectDir,
       } as any);
-      expect(manifest.pathnames).toContain("/another.txt");
-      expect(manifest.pathnames).toContain("/static/data.txt");
+      expect(manifest.pathnames).toContain(basePath + "/another.txt");
+      expect(manifest.pathnames).toContain(basePath + "/static/data.txt");
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
     }
@@ -1161,7 +1174,7 @@ describe("buildRoutingManifest public files", () => {
     ).not.toThrow();
   });
 
-  it("allows real Next.js 16.3.x getMiddlewareMatchers, getNamedRouteRegex, redirects, and onMatch patterns while catching evil matchers", async () => {
+  it("allows real Next.js getMiddlewareMatchers, getNamedRouteRegex, redirects, and onMatch patterns while catching evil matchers", async () => {
     const { createRequire } = await import("node:module");
     const req = createRequire(import.meta.url);
     const { getMiddlewareMatchers } = req("next/dist/build/analysis/get-page-static-info") as {
@@ -1262,6 +1275,17 @@ describe("buildRoutingManifest public files", () => {
         },
       ] as any,
       dynamicRoutes: [
+        // Next 16.5 build-complete emits positional suffix captures with
+        // and without the empty document alternative (collapseAdapterRoutes).
+        {
+          source: "/edge-catchall/[[...slug]]",
+          sourceRegex:
+            "^[/]?/edge\\-catchall(?:/(?<nxtPslug>.+?))?(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+        },
+        {
+          source: "/[...slug].rsc",
+          sourceRegex: "^[/]?/(?<nxtPslug>.+?)(\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+        },
         ...realDynamicRoutes,
         {
           source: "/[...catchAll].rsc",

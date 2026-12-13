@@ -93,6 +93,12 @@ export function buildStaticManifest(
       filePath: path.relative(projectDir, file.filePath),
       cacheControl: MUTABLE_FILE_CACHE_CONTROL,
     };
+    // Next 16.5 emits the Pages error documents as static files with no
+    // initialStatus. Check both identities so a public or nested 404 stays ordinary.
+    const errorPage = /(?:^|[/\\])server[/\\]pages[/\\](404|500)\.html$/.exec(entry.filePath);
+    if (errorPage && file.pathname === basePath + "/" + errorPage[1]) {
+      entry.status = Number(errorPage[1]);
+    }
     if (isNextStaticPath(file.pathname)) {
       // `_next/static/*` follows Next's own header policy (immutable, except service workers).
       const { cacheControl, headers } = nextStaticAssetHeaders(file.pathname, basePath);
@@ -116,13 +122,11 @@ export function buildStaticManifest(
   // while local Phase-1 resolution still found the file on disk — enumerate
   // public/ with the same helper the pool's resolver uses so dispatch shares the
   // fast paths' inventory. filePath stays the decoded on-disk name; the pathname
-  // key is the canonical URL-encoded form requests actually carry. (basePath
-  // handling for public files is an existing gap shared with the pool's
-  // filesystem fast paths — pathnames here are deliberately un-prefixed, matching
-  // the routing manifest's `pathnames` convention.)
+  // key is the canonical URL-encoded form requests actually carry. Include the
+  // application's basePath in both manifests so a rewrite can select the file.
   const seenPathnames = new Set(entries.map((e) => e.pathname));
   for (const publicPathname of collectPublicPathnames(projectDir)) {
-    const pathname = canonicalPublicPathname(publicPathname);
+    const pathname = canonicalPublicPathname(basePath + publicPathname);
     if (seenPathnames.has(pathname)) continue;
     seenPathnames.add(pathname);
     entries.push({

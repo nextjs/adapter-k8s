@@ -17,6 +17,7 @@ import {
   outputDirName,
 } from "./infrastructure-validation.js";
 import { sanitizeForTerminal } from "./terminal.js";
+import { chartScaling, validateScaling } from "./build-policy.js";
 import { syncRetentionCleanupScaleTargets } from "../cutover/retention-expiry.js";
 import {
   assertCompositionPlanInvocation,
@@ -34,6 +35,7 @@ import {
 // (runRevert) — live in src/cutover/. Rollback stays the CLI CALLER: it validates argv and
 // infrastructure (S13), pins the kubectl context, reads and classifies state/topologies,
 // resolves the exact Deployment/HPA names, and hands the mutation sequence to runRevert.
+import { snapshotRevertSelectors } from "../cutover/traffic.js";
 import { runRevert } from "../cutover/run.js";
 import { CutoverExitError } from "../cutover/inputs.js";
 
@@ -103,12 +105,15 @@ export function classifyLocalRollbackComposition(options: {
 export async function runRollback(options: {
   projectDir: string;
   releaseName: string;
+  resumeLabel?: string | undefined;
   dryRun?: boolean;
   skipCleanup?: boolean;
   yes?: boolean;
 }): Promise<void> {
   const { projectDir, releaseName, dryRun, yes, skipCleanup } = options;
 
+  if (dryRun && options.resumeLabel !== undefined)
+    throw new Error("--resume-warmup requires a live rollback");
   const infraPath = infrastructurePath(projectDir);
   const infra = existsSync(infraPath) ? JSON.parse(readFileSync(infraPath, "utf-8")) : undefined;
   // S13: validate before these reach a gcloud/kubectl argv. Skip `hosts` (unused by rollback)
@@ -219,7 +224,11 @@ export async function runRollback(options: {
   }
 
   const state = await readState(projectDir, releaseName, {
-    ...(dryRun ? { localOnly: true } : {}),
+    ...(dryRun
+      ? { localOnly: true }
+      : options.resumeLabel !== undefined
+        ? { clusterOnly: true }
+        : {}),
     namespace,
   });
   if (!state?.previousBuildId) {
@@ -394,20 +403,19 @@ export async function runRollback(options: {
   // from build metadata above (the same source deploy's cutover uses); resolve each
   // pool's previous and current Deployment by exact name, and verify every previous pool
   // exists BEFORE touching traffic.
-  const scalingByPool = new Map<string, { min: number; max: number; targetCPU: number }>();
-  const valuesPath = path.join(projectDir, ".k8s-adapter", outputDirName(), "chart", "values.yaml");
-  if (existsSync(valuesPath)) {
+  const rbOutputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
+  const recorded = state.poolScaling?.[previousBuildId];
+  let scaling;
+  if (recorded !== undefined) {
+    scaling = validateScaling(recorded, poolNames);
+  } else {
     try {
-      const raw = readFileSync(valuesPath, "utf-8");
-      const values = JSON.parse(raw.slice(raw.indexOf("{")));
-      for (const pool of poolNames) {
-        const replicas = values.pools?.[pool]?.replicas;
-        if (replicas) scalingByPool.set(pool, replicas);
-      }
+      scaling = chartScaling(rbOutputDir, previousBuildId, poolNames);
     } catch {
-      // Defaults below match renderValuesYaml.
+      // Legacy state and no usable matching artifact: use live capacity plus defaults.
     }
   }
+  const scalingByPool = new Map(Object.entries(scaling ?? {}));
 
   const discovered = new Set(
     deploysResult.stdout
@@ -451,6 +459,24 @@ export async function runRollback(options: {
     );
   }
 
+  // Check the explicit overlap pin before changing retention grants or capacity.
+  // runRevert checks the same Service UID and pin again after serving readiness.
+  let resume;
+  if (options.resumeLabel !== undefined) {
+    if (!infra?.projectId) throw new Error("--resume-warmup requires a GKE project");
+    resume = (
+      await snapshotRevertSelectors({
+        releaseName,
+        namespace,
+        poolNames,
+        currentPoolNames,
+        previousBuildId,
+        state,
+        resumeLabel: options.resumeLabel,
+      })
+    ).resume;
+    if (!resume) throw new Error("Cannot resume warm-up without an interrupted Service");
+  }
   // Steps 1-5 — capacity plan/scale-up (N26), HPA recreate/widen, rollout wait, serving
   // gate, composition readiness, selector snapshot (N70), edge-first revert, selector flip,
   // state swap (N69), CDN invalidation (M13), current-build scale-down — moved verbatim to
@@ -472,9 +498,9 @@ export async function runRollback(options: {
     );
   }
 
-  const rbOutputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
   try {
     await runRevert({
+      resume,
       projectDir,
       releaseName,
       namespace,
@@ -491,7 +517,9 @@ export async function runRollback(options: {
       registry: infra?.containerRegistry,
       projectId: infra?.projectId,
       outputDir: rbOutputDir,
-      cdnEnabled: existsSync(path.join(rbOutputDir, "chart", "templates", "cdn-http-filter.yaml")),
+      cdnEnabled:
+        state.cdnInvalidationEnabled ??
+        existsSync(path.join(rbOutputDir, "chart", "templates", "cdn-http-filter.yaml")),
     });
   } catch (err) {
     if (err instanceof CutoverExitError) process.exit(err.code);

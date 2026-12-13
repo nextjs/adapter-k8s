@@ -154,6 +154,58 @@ describe("createRoutingServer", () => {
     }
   });
 
+  it("aborts pending middleware when a caller cancels a half-closed HTTP/2 stream", async () => {
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let cancelled!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      cancelled = resolve;
+    });
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    server = createRoutingServer({
+      port: 0,
+      host: "127.0.0.1",
+      timeoutMs: 0,
+      handler: async (_, signal) => {
+        signal!.addEventListener("abort", cancelled, { once: true });
+        entered();
+        await pending;
+        return { immediateResponse: { status: { code: 403 }, body: "late" } };
+      },
+    });
+    const { port } = await server.start();
+    const client = http2.connect(`http://127.0.0.1:${port}`);
+    try {
+      const call = client.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+        te: "trailers",
+      });
+      const payload = toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/"));
+      const frame = Buffer.alloc(5 + payload.length);
+      frame.writeUInt32BE(payload.length, 1);
+      frame.set(payload, 5);
+      call.end(frame);
+      await started;
+      call.close(http2.constants.NGHTTP2_CANCEL);
+      await expect(
+        Promise.race([
+          aborted.then(() => true),
+          new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+        ]),
+      ).resolves.toBe(true);
+    } finally {
+      finish();
+      client.destroy();
+    }
+  });
+
   it("tells the caller to reconnect while allowing an in-flight middleware verdict to finish", async () => {
     let entered!: () => void;
     let finish!: () => void;
@@ -635,79 +687,93 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
     }
   });
 
-  it("releases late-resolving immediate-body budget after outer timeout (CWE-772)", async () => {
-    const { createRequestHandler } = await import("../../src/routing-service/handler.js");
-    const manifest = {
-      buildId: "b1",
-      basePath: "",
-      pathnames: ["/"],
-      poolAssignments: { "/": "default" },
-      pprRoutes: {},
-      routeGraph: {
-        beforeMiddleware: [],
-        beforeFiles: [],
-        afterFiles: [],
-        dynamicRoutes: [],
-        onMatch: [],
-        fallback: [],
-        shouldNormalizeNextData: false,
-      },
-      i18n: null,
-      trailingSlash: false,
-      middleware: { filePath: "mw.js", matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }] },
-      nextVersion: "16.3.8",
-    } as any;
-
-    let releaseLate!: () => void;
-    let callCount = 0;
-    // Deliberately ignore the abort signal on the first call to simulate a non-signal-aware
-    // middleware resolving with an 80-byte immediate body *after* the outer timeout fired.
-    const inner = createRequestHandler(
-      manifest,
-      {
-        default: async () => {
-          callCount++;
-          if (callCount === 1) {
-            await new Promise<void>((r) => {
-              releaseLate = r;
-            });
-          }
-          return {
-            response: new Response(new Uint8Array(80), { status: 200 }),
-            waitUntil: Promise.resolve(),
-          };
+  it.each(["timeout", "stream reset"])(
+    "releases late-resolving immediate-body budget after %s",
+    async (cause) => {
+      const { createRequestHandler } = await import("../../src/routing-service/handler.js");
+      const manifest = {
+        buildId: "b1",
+        basePath: "",
+        pathnames: ["/"],
+        poolAssignments: { "/": "default" },
+        pprRoutes: {},
+        routeGraph: {
+          beforeMiddleware: [],
+          beforeFiles: [],
+          afterFiles: [],
+          dynamicRoutes: [],
+          onMatch: [],
+          fallback: [],
+          shouldNormalizeNextData: false,
         },
-      },
-      {
-        maxImmediateBodyBytes: 100,
-        maxTotalBodyBytes: 100,
-        releaseManagedByServer: true,
-      },
-    );
+        i18n: null,
+        trailingSlash: false,
+        middleware: {
+          filePath: "mw.js",
+          matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }],
+        },
+        nextVersion: "16.3.8",
+      } as any;
 
-    // Wrap `inner` without forwarding the signal on call 1 so the inner body read succeeds late
-    // AFTER `withTimeout` has already rejected — exercising the late-promise cleanup hook.
-    const lateWrapper = (headers: any, signal?: AbortSignal) =>
-      callCount === 0 ? inner(headers) : inner(headers, signal);
+      let releaseLate!: () => void;
+      let callCount = 0;
+      // Deliberately ignore the abort signal on the first call to simulate a non-signal-aware
+      // middleware resolving with an 80-byte immediate body *after* the outer timeout fired.
+      const inner = createRequestHandler(
+        manifest,
+        {
+          default: async () => {
+            callCount++;
+            if (callCount === 1) {
+              await new Promise<void>((r) => {
+                releaseLate = r;
+              });
+            }
+            return {
+              response: new Response(new Uint8Array(80), { status: 200 }),
+              waitUntil: Promise.resolve(),
+            };
+          },
+        },
+        {
+          maxImmediateBodyBytes: 100,
+          maxTotalBodyBytes: 100,
+          releaseManagedByServer: true,
+        },
+      );
 
-    const proc = createProcessHandler(lateWrapper, false, 20);
-    const [timedOut] = await collect(proc(once(makeRequestHeadersCallout("/slow"))));
-    expect(timedOut!.response.case).toBe("immediateResponse");
-    if (timedOut!.response.case === "immediateResponse") {
-      expect(timedOut!.response.value.status?.code).toBe(500);
-    }
+      // Wrap `inner` without forwarding the signal on call 1 so the inner body read succeeds late
+      // AFTER `withTimeout` has already rejected — exercising the late-promise cleanup hook.
+      const lateWrapper = (headers: any, signal?: AbortSignal) =>
+        callCount === 0 ? inner(headers) : inner(headers, signal);
 
-    // Now let the discarded late handler finish and reserve 80 bytes; the server's late-result
-    // cleanup hook must release it immediately so the next 80-byte request gets 200 (not 503).
-    releaseLate();
-    await new Promise((r) => setTimeout(r, 25));
+      const proc = createProcessHandler(lateWrapper, false, cause === "timeout" ? 20 : 0);
+      const controller = new AbortController();
+      const work = collect(proc(once(makeRequestHeadersCallout("/slow")), controller));
+      if (cause === "stream reset") {
+        await vi.waitFor(() => expect(releaseLate).toBeDefined());
+        controller.abort();
+        expect(await work).toEqual([]);
+      } else {
+        const [timedOut] = await work;
+        expect(timedOut!.response.case).toBe("immediateResponse");
+        if (timedOut!.response.case === "immediateResponse") {
+          expect(timedOut!.response.value.status?.code).toBe(500);
+        }
+      }
 
-    const [nextRes] = await collect(proc(once(makeRequestHeadersCallout("/after"))));
-    expect(nextRes!.response.case).toBe("immediateResponse");
-    if (nextRes!.response.case === "immediateResponse") {
-      expect(nextRes!.response.value.status?.code).toBe(200);
-    }
-  });
+      // Now let the discarded late handler finish and reserve 80 bytes; the server's late-result
+      // cleanup hook must release it immediately so the next 80-byte request gets 200 (not 503).
+      releaseLate();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const [nextRes] = await collect(proc(once(makeRequestHeadersCallout("/after"))));
+      expect(nextRes!.response.case).toBe("immediateResponse");
+      if (nextRes!.response.case === "immediateResponse") {
+        expect(nextRes!.response.value.status?.code).toBe(200);
+      }
+    },
+  );
 
   it("closes silent active HTTP/2 streams at streamFirstMessageTimeoutMs and enforces aggregate limits (CWE-770)", async () => {
     const server = createRoutingServer({

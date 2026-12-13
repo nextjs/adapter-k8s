@@ -313,3 +313,358 @@ describe("middleware rewrite status with real routing", () => {
     },
   );
 });
+
+describe("Next 16.5 collapsed routes with real @next/routing", () => {
+  // Captured from the edge fixture's build-complete output. $2 is the RSC
+  // suffix, including an empty capture on document requests.
+  const template = "/edge-catchall/[[...slug]]";
+  const manifest: RoutingManifest = {
+    routeGraph: {
+      caseSensitive: true,
+      beforeMiddleware: [],
+      beforeFiles: [],
+      afterFiles: [
+        {
+          sourceRegex: String.raw`(?i:^\/edge-rewrite(?:\/((?:[^\/]+?)(?:\/(?:[^\/]+?))*))?(?:\/)?$)`,
+          destination: "/edge-catchall/$1",
+        },
+      ],
+      dynamicRoutes: [
+        {
+          sourceRegex: String.raw`^[/]?/edge\-catchall(?:/(?<nxtPslug>.+?))?(\.rsc|\.segments/.+\.segment\.rsc|)(?:/)?$`,
+          destination: template + "$2?nxtPslug=$nxtPslug",
+        },
+      ],
+      onMatch: [],
+      fallback: [],
+      shouldNormalizeNextData: false,
+      rsc,
+    },
+    pathnames: [template],
+    i18n: null,
+    poolAssignments: { [template]: "default" },
+    middleware: null,
+    buildId: "test",
+    builtAt: "2026-01-01T00:00:00.000Z",
+    basePath: "",
+    pprRoutes: {},
+    nextVersion: "16.5.1",
+  };
+
+  it.each(["/from/blue", "/direct"])(
+    "orders configured headers, redirects and Proxy at %s",
+    async (path) => {
+      const app = {
+        ...manifest,
+        middleware: { filePath: "proxy.js" },
+        routeGraph: {
+          ...manifest.routeGraph,
+          beforeMiddleware: [
+            { sourceRegex: "^/.*$", headers: { "x-phase": "config", "x-overlap": "config" } },
+            {
+              sourceRegex: "^/from/([^/]+)$",
+              headers: { Location: "/dest?slug=$1&color=a&color=b#details" },
+              status: 307,
+            },
+          ],
+        },
+      };
+      let calls = 0;
+      const proxy = {
+        handler: async () => {
+          calls++;
+          return new Response("proxy", { status: 202, headers: { "x-overlap": "proxy" } });
+        },
+      };
+      const target = path + "?slug=old&tag=a&tag=b";
+      const local = await createLocalResolver(app, proxy).resolve(
+        new URL("http://localhost" + target),
+        new Headers(),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      const edge = await createRequestHandler(
+        app,
+        proxy,
+      )([
+        { key: ":path", value: target },
+        { key: ":method", value: "GET" },
+        { key: ":scheme", value: "http" },
+        { key: ":authority", value: "localhost" },
+      ]);
+      const header = (key: string) =>
+        edge.immediateResponse?.headers?.setHeaders?.find((h) => h.header.key === key)?.header
+          .value;
+      if (path === "/direct") {
+        expect(calls).toBe(2);
+        expect(local.kind).toBe("middleware-response");
+        if (local.kind === "middleware-response") {
+          expect(local.response.headers.get("x-phase")).toBe("config");
+          expect(local.response.headers.get("x-overlap")).toBe("proxy");
+          expect(await local.response.text()).toBe("proxy");
+        }
+        expect(header("x-phase")).toBe("config");
+        expect(header("x-overlap")).toBe("proxy");
+      } else {
+        expect(calls).toBe(0);
+        expect(local.kind).toBe("redirect");
+        if (local.kind === "redirect") {
+          expect(local.url.searchParams.getAll("slug")).toEqual(["blue"]);
+          expect(local.url.searchParams.getAll("tag")).toEqual(["a", "b"]);
+          expect(local.url.searchParams.getAll("color")).toEqual(["a", "b"]);
+          expect(local.url.hash).toBe("#details");
+          expect(header("location")).toBe(local.url.pathname + local.url.search + local.url.hash);
+        }
+        expect(edge.immediateResponse?.status?.code).toBe(307);
+      }
+    },
+  );
+
+  it.each(["a", "a/b"])("keeps a page rewrite capture scalar for %s", async (suffix) => {
+    const app = {
+      ...manifest,
+      pathnames: ["/"],
+      poolAssignments: { "/": "ssr" },
+      routeGraph: {
+        ...manifest.routeGraph,
+        afterFiles: [
+          {
+            source: "/some/:capture+",
+            sourceRegex: "(?i:^/some/(.+)$)",
+            destination: "/?pattern=one-or-more&capture=$1",
+          },
+        ],
+      },
+    };
+    const local = await createLocalResolver(app).resolve(
+      new URL("http://localhost/some/" + suffix),
+      new Headers(),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(local).toMatchObject({
+      kind: "route",
+      invocationQuery: { pattern: "one-or-more", capture: suffix },
+    });
+  });
+
+  it.each([
+    ["a/b", ["a", "b"]],
+    ["a%2Fb/c", ["a/b", "c"]],
+    ["one", ["one"]],
+  ] as const)("keeps catch-all fallback query segments distinct for %s", async (suffix, parts) => {
+    const app = {
+      ...manifest,
+      pathnames: ["/api/echo"],
+      poolAssignments: { "/api/echo": "api" },
+      routeGraph: {
+        ...manifest.routeGraph,
+        fallback: [
+          {
+            source: "/order/:path*",
+            sourceRegex: "(?i:^/order/(.+)$)",
+            destination: "/api/echo?stage=fallback&path=$1",
+          },
+        ],
+      },
+    };
+    const local = await createLocalResolver(app).resolve(
+      new URL("http://localhost/order/" + suffix),
+      new Headers(),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(local).toMatchObject({
+      kind: "route",
+      invocationQuery: { stage: "fallback", path: parts },
+    });
+  });
+
+  it.each([
+    ["/edge-catchall", undefined],
+    ["/edge-rewrite", undefined],
+    ["/edge-rewrite/a/b", { slug: ["a", "b"] }],
+    ["/EDGE-REWRITE/a%2Fb/c", { slug: ["a/b", "c"] }],
+  ] as const)(
+    "agrees on the optional catch-all and capture values for %s",
+    async (pathname, expected) => {
+      const local = await createLocalResolver(manifest).resolve(
+        new URL("http://localhost" + pathname),
+        new Headers(),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      expect(local.kind).toBe("route");
+      if (local.kind !== "route") return;
+      expect(local.matchedPathname).toBe(template);
+      const response = await createRequestHandler(
+        manifest,
+        null,
+      )([
+        { key: ":path", value: pathname },
+        { key: ":method", value: "GET" },
+        { key: ":scheme", value: "http" },
+        { key: ":authority", value: "localhost" },
+      ]);
+      const fields = Object.fromEntries(
+        (response.requestHeaders?.response?.headerMutation?.setHeaders ?? []).map(({ header }) => [
+          header.key,
+          header.value,
+        ]),
+      );
+      expect(fields["x-matched-pathname"]).toBe(template);
+      expect(fields["x-invoke-path"]).toBe(local.invokePath);
+      const target = local.invokePath ?? pathname;
+      expect(extractRouteParams(template, local.routeMatches, target)).toEqual(expected);
+      expect(
+        extractRouteParams(template, JSON.parse(fields["x-route-matches"] ?? "{}"), target),
+      ).toEqual(expected);
+    },
+  );
+
+  it.each([
+    ["hello%20world", "hello world"],
+    ["100%25", "100%"],
+    ["literal%2520value", "literal%20value"],
+  ])(
+    "matches a rewrite by wire spelling %s while dispatching the manifest output",
+    async (wire, decoded) => {
+      const destination = "/en/closed/" + wire;
+      const output = "/en/closed/" + decoded;
+      const app = {
+        ...manifest,
+        pathnames: ["/other", output],
+        poolAssignments: { "/other": "other", [output]: "articles" },
+        routeGraph: {
+          ...manifest.routeGraph,
+          dynamicRoutes: [],
+          afterFiles: [{ sourceRegex: "^/alias$", destination }],
+        },
+      };
+      const local = await createLocalResolver(app).resolve(
+        new URL("http://localhost/alias"),
+        new Headers(),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      expect(local).toMatchObject({
+        kind: "route",
+        pool: "articles",
+        matchedPathname: output,
+        invokePath: destination,
+      });
+      const response = await createRequestHandler(
+        app,
+        null,
+      )([
+        { key: ":path", value: "/alias" },
+        { key: ":method", value: "GET" },
+        { key: ":scheme", value: "http" },
+        { key: ":authority", value: "localhost" },
+      ]);
+      const fields = Object.fromEntries(
+        (response.requestHeaders?.response?.headerMutation?.setHeaders ?? []).map(({ header }) => [
+          header.key,
+          header.value,
+        ]),
+      );
+      expect(fields).toMatchObject({
+        "x-matched-pathname": output,
+        "x-invoke-path": destination,
+        "x-upstream-pool": "articles",
+      });
+    },
+  );
+
+  it("uses the proxy-prefixed path for Flight when the original URL also fits the template", async () => {
+    const page = "/[locale]/[...pages]";
+    const pathnames = [page, page + ".rsc"];
+    const app = {
+      ...manifest,
+      middleware: { filePath: "proxy.js" },
+      pathnames,
+      poolAssignments: Object.fromEntries(pathnames.map((p) => [p, "default"])),
+      routeGraph: {
+        ...manifest.routeGraph,
+        afterFiles: [],
+        dynamicRoutes: [
+          {
+            sourceRegex:
+              "^[/]?/(?<nxtPlocale>[^/]+?)/(?<nxtPpages>.+?)(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+            destination: page + "$3?nxtPlocale=$nxtPlocale&nxtPpages=$nxtPpages",
+          },
+        ],
+      },
+    };
+    const proxy = {
+      handler: async () =>
+        new Response(null, {
+          headers: { "x-middleware-rewrite": "http://localhost/en/one/two" },
+        }),
+    };
+    const result = await createLocalResolver(app, proxy).resolve(
+      new URL("http://localhost/one/two"),
+      new Headers({ rsc: "1" }),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(result).toMatchObject({ kind: "route", invokePath: "/en/one/two" });
+    const response = await createRequestHandler(
+      app,
+      proxy,
+    )([
+      { key: ":path", value: "/one/two" },
+      { key: ":method", value: "GET" },
+      { key: ":scheme", value: "http" },
+      { key: ":authority", value: "localhost" },
+      { key: "rsc", value: "1" },
+    ]);
+    const mutations = response.requestHeaders?.response?.headerMutation?.setHeaders;
+    expect(mutations?.find(({ header }) => header.key === "x-invoke-path")?.header.value).toBe(
+      "/en/one/two",
+    );
+  });
+
+  it.each(["", ".rsc", ".segments/_tree.segment.rsc"])(
+    "routes the 16.5 positional suffix %s to its own output",
+    async (suffix) => {
+      const page = "/isr-repro/[slug]";
+      const pathnames = [page, page + ".rsc", page + ".segments/_tree.segment.rsc"];
+      const app = {
+        ...manifest,
+        pathnames,
+        poolAssignments: Object.fromEntries(pathnames.map((p) => [p, "default"])),
+        routeGraph: {
+          ...manifest.routeGraph,
+          dynamicRoutes: [
+            {
+              sourceRegex: String.raw`^[/]?/isr\-repro/(?<nxtPslug>[^/]+?)(\.rsc|\.segments/.+\.segment\.rsc|)(?:/)?$`,
+              destination: page + "$2?nxtPslug=$nxtPslug",
+            },
+          ],
+        },
+      };
+      const pathname = "/isr-repro/one" + suffix;
+      const result = await createLocalResolver(app).resolve(
+        new URL("http://localhost" + pathname),
+        new Headers(),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      expect(result).toMatchObject({ kind: "route", matchedPathname: page + suffix });
+      const response = await createRequestHandler(
+        app,
+        null,
+      )([
+        { key: ":path", value: pathname },
+        { key: ":method", value: "GET" },
+        { key: ":scheme", value: "http" },
+        { key: ":authority", value: "localhost" },
+      ]);
+      const matched = response.requestHeaders?.response?.headerMutation?.setHeaders?.find(
+        ({ header }) => header.key === "x-matched-pathname",
+      );
+      expect(matched?.header.value).toBe(page + suffix);
+    },
+  );
+});

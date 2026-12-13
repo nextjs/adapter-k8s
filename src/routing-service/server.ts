@@ -293,22 +293,44 @@ function internalError500(): ProcessingResponse {
 // only bounds ASYNC slowness (e.g. middleware awaiting a slow upstream) — a synchronously
 // CPU-blocking middleware stalls the single event loop and the timer can't fire; isolating that
 // needs worker threads (future work).
-function withTimeout<T>(p: Promise<T>, ms: number, controller?: AbortController): Promise<T> {
-  if (!ms || ms <= 0) return p;
+function withTimeout<T>(
+  p: Promise<T>,
+  ms: number,
+  controller?: AbortController,
+  cancelled?: AbortSignal,
+  releaseLate?: (value: T) => void,
+): Promise<T> {
+  if (ms <= 0 && !cancelled) return p;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const err = new Error(`routing handler timeout after ${ms}ms`);
-      controller?.abort(err);
-      reject(err);
-    }, ms);
+    let discarded = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      cancelled?.removeEventListener("abort", onCancel);
+    };
+    const discard = (reason: unknown) => {
+      // Mark ownership synchronously. A handler may resolve from its abort listener
+      // before the awaiting generator has resumed to run its catch/finally.
+      discarded = true;
+      cleanup();
+      controller?.abort(reason);
+      reject(reason);
+    };
+    const onCancel = () => discard(cancelled!.reason);
+    const timer =
+      ms > 0
+        ? setTimeout(() => discard(new Error(`routing handler timeout after ${ms}ms`)), ms)
+        : undefined;
+    if (cancelled?.aborted) onCancel();
+    else cancelled?.addEventListener("abort", onCancel, { once: true });
     p.then(
-      (v) => {
-        clearTimeout(timer);
-        resolve(v);
+      (value) => {
+        cleanup();
+        if (discarded) releaseLate?.(value);
+        else resolve(value);
       },
-      (e) => {
-        clearTimeout(timer);
-        reject(e);
+      (error) => {
+        cleanup();
+        reject(error);
       },
     );
   });
@@ -324,6 +346,7 @@ export function createProcessHandler(
 ) {
   return async function* process(
     requests: AsyncIterable<ProcessingRequest>,
+    context?: { readonly signal: AbortSignal },
   ): AsyncGenerator<ProcessingResponse> {
     const iterator = requests[Symbol.asyncIterator]();
     let receivedAnyMessage = false;
@@ -339,6 +362,7 @@ export function createProcessHandler(
           receivedAnyMessage = true;
           firstMessageReceivedHook.getStore()?.();
         }
+        if (context?.signal.aborted) return;
         const req = step.value;
         const requestHeaders = requestHeadersToPlain(req);
         if (!requestHeaders) {
@@ -353,12 +377,10 @@ export function createProcessHandler(
         const method = requestMetricHttpMethod(requestHeaders);
         const providerAttributes = runtimeTelemetryAttributes();
         const parentContext = requestParentContext(requestTraceCarrier(requestHeaders), false);
-        // Single deadline & ownership controller: if timeout/cancellation wins the race, we
-        // abort the handler AND keep a `.then()` hook on the raw handlerPromise so any late
-        // resolution still releases its immediate-body budget reservation idempotently.
+        // Generator.return() queues behind an outstanding next(). Observe Connect's
+        // transport signal directly so a reset interrupts even a pending handler.
         const controller = new AbortController();
         let plainResult: PlainProcessingResponse | undefined;
-        let callerSettledWithoutResult = false;
         try {
           const response = await withAdapterSpan(
             "adapter-k8s.routing.request",
@@ -375,19 +397,18 @@ export function createProcessHandler(
                 "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
                 ...providerAttributes,
               };
-              const handlerPromise = Promise.resolve().then(() =>
-                handler(requestHeaders, controller.signal),
-              );
-              handlerPromise.then(
-                (lateResult) => {
-                  if (callerSettledWithoutResult) releaseRoutingResponse(lateResult);
-                },
-                () => {
-                  // Rejection is observed by the awaited race below (or discarded on timeout).
-                },
-              );
+              const handlerPromise = Promise.resolve().then(() => {
+                controller.signal.throwIfAborted();
+                return handler(requestHeaders, controller.signal);
+              });
               try {
-                const result = await withTimeout(handlerPromise, timeoutMs, controller);
+                const result = await withTimeout(
+                  handlerPromise,
+                  timeoutMs,
+                  controller,
+                  context?.signal,
+                  releaseRoutingResponse,
+                );
                 plainResult = result;
                 const outcome = routingResult(result);
                 metricAttributes = {
@@ -412,9 +433,9 @@ export function createProcessHandler(
                 return plainResponseToProto(result);
               } catch (err) {
                 if (!plainResult) {
-                  callerSettledWithoutResult = true;
                   if (!controller.signal.aborted) controller.abort(err);
                 }
+                if (context?.signal.aborted) return;
                 console.error("ext_proc handler error:", err);
                 recordSpanError(span, err);
                 setSpanAttributes(span, metricAttributes);
@@ -443,12 +464,12 @@ export function createProcessHandler(
               }
             },
           );
+          if (!response || context?.signal.aborted) return;
           yield response;
         } finally {
           if (plainResult) {
             releaseRoutingResponse(plainResult);
           } else {
-            callerSettledWithoutResult = true;
             if (!controller.signal.aborted) {
               controller.abort(new DOMException("Stream cancelled", "AbortError"));
             }

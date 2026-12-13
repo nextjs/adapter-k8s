@@ -1,4 +1,5 @@
 // src/manifest.ts
+import { nextCacheTags } from "./next-cache-tags.js";
 import path from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import type {
@@ -9,6 +10,7 @@ import type {
 } from "./types.js";
 import {
   unsafeConditionPattern,
+  stripBasePath,
   unsafeSourceRegexPattern,
   type RouteHasCondition,
 } from "./routing-common.js";
@@ -401,7 +403,8 @@ export function buildRoutingManifest({
     // prerender-manifest `dynamicRoutes` members, i.e. route TEMPLATES: an earlier revision keyed
     // this by every PARTIALLY_STATIC output, which pulled in the concrete generateStaticParams
     // prerenders (`/without-io/foo`) and `/_global-error` and flipped them non-minimal.
-    const rootParams = dynamicRouteRootParams.get(prerender.pathname);
+    // Adapter outputs include basePath, prerender-manifest dynamicRoutes are app-relative.
+    const rootParams = dynamicRouteRootParams.get(stripBasePath(prerender.pathname, basePath));
     if (config.renderingMode === "PARTIALLY_STATIC" && rootParams !== undefined) {
       // Shell-BEARING templates are handled via pprRoutes/handlerPprInfo and are deliberately
       // DISJOINT from this map, so keep the existing `fallback: null` restriction.
@@ -423,19 +426,7 @@ export function buildRoutingManifest({
       // `_N_T_/…` implicit path tags). The pool checks them against the shared Valkey manifest
       // to decide resume-vs-blocking-render. Not `x-nextjs-stale-time` — that's client-router
       // stale time, not server expiry.
-      const rawTags = fb.initialHeaders?.["x-next-cache-tags"];
-      const tags =
-        typeof rawTags === "string"
-          ? rawTags
-              .split(",")
-              .map((t) => t.trim())
-              .filter(Boolean)
-          : Array.isArray(rawTags)
-            ? rawTags
-                .flatMap((t) => t.split(","))
-                .map((t) => t.trim())
-                .filter(Boolean)
-            : undefined;
+      const tags = nextCacheTags(fb.initialHeaders);
       pprRoutes[prerender.pathname] = {
         postponedState: fb.postponedState,
         fallbackFilePath: path.relative(projectDir, fb.filePath),
@@ -449,7 +440,7 @@ export function buildRoutingManifest({
         ...(typeof (fb as { initialStatus?: unknown }).initialStatus === "number"
           ? { initialStatus: (fb as { initialStatus: number }).initialStatus }
           : {}),
-        ...(tags && tags.length > 0 ? { tags } : {}),
+        ...(tags.length > 0 ? { tags } : {}),
         ...(typeof fb.initialRevalidate === "number" ? { revalidate: fb.initialRevalidate } : {}),
         ...(typeof fb.initialExpiration === "number" ? { expire: fb.initialExpiration } : {}),
         // The build's statement of which params PARTITION the platform
@@ -469,7 +460,10 @@ export function buildRoutingManifest({
   // without them @next/routing fell through and every rewrite-to-public-file 404'd
   // (full-run v4: custom-routes-catchall, i18n-ignore-rewrite-source-locale).
   const pathnames = [
-    ...new Set([...collectOutputPathnames(outputs), ...collectPublicPathnames(projectDir)]),
+    ...new Set([
+      ...collectOutputPathnames(outputs),
+      ...collectPublicPathnames(projectDir).map((name) => basePath + name),
+    ]),
   ].sort();
   for (const pathname of pathnames) {
     assertSafePathname(pathname);

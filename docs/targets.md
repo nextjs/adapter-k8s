@@ -14,7 +14,7 @@
 - **routing** — where `@next/routing` executes: in the application origin (portable, the default), or at the data plane as an ext_proc callout (Envoy Gateway in-cluster, or a GKE traffic extension).
 - **resources** — additional typed Kubernetes objects deployed and cleaned up with the release.
 
-Routing defaults to `portableRouting()` when omitted.
+Routing defaults to `portableRouting()` when omitted. See [Choosing a routing mode](routing.md) for a side-by-side comparison and examples of request flow during cutover.
 
 ## Portable Gateway API or Ingress
 
@@ -268,7 +268,7 @@ target: defineTarget({
                                           HTTPRoute --> Pools
 ```
 
-- **Gateway class** must be controlled by `gateway.envoyproxy.io/gatewayclass-controller`—`deploy` verifies the extension policy reports `Accepted=True` before cutting traffic. A non-Envoy class would program the Gateway and then silently never call the routing service.
+- **Gateway class** must be managed by Envoy Gateway. For a custom Envoy controller, set `envoyNativeRouting({ gatewayClassName: "lab", controllerName: "example.org/lab-gateway" })` using the class name and its exact `spec.controllerName`. The default controller is `gateway.envoyproxy.io/gatewayclass-controller`. Before cutover, deploy waits for that controller to report `Accepted=True` on the extension policy and any generated client traffic policy. A mismatched controller name causes readiness to time out.
 - **Verified Envoy Gateway range: >=1.5.4 <1.9.** The adapter's full surface (ext_proc, ClientTrafficPolicy, deploy gates, cutover, rollback) is live-verified on Envoy Gateway v1.5.4, v1.5.5, and v1.8.3 — identical manifests Accepted on all, no adapter-visible behavior change between 1.5.5 and 1.8.3 (1.6/1.7 are untested but inside the range). `deploy` and `doctor` print a soft warning (never a failure) when the detected controller image is outside this range.
 - **Streaming timeout:** set `requestTimeout: "0s"` on the exposure for long streams.
   Without it, the controller's default whole-response deadline applies even while

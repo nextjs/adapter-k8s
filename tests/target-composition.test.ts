@@ -304,6 +304,52 @@ describe("Kubernetes target composition", () => {
     );
   });
 
+  it.each([undefined, "adapter-k8s.dev/lab-gateway", "example.org/edge/tenant-A"])(
+    "pins both Envoy policy checks to controller %s",
+    (controllerName) => {
+      const compiled = compileTarget(
+        defineTarget({
+          cluster: kubernetesCluster(),
+          exposure: gatewayApiExposure({ className: "lab", hosts }),
+          routing: envoyNativeRouting({ gatewayClassName: "lab", controllerName }),
+        }),
+        context(),
+      );
+      const checks = compiled.plan.operations.resources.readiness.flatMap((check) =>
+        check.kind === "kubernetes-condition" && check.conditionsAt.kind === "ancestors"
+          ? [[check.object.resource, check.conditionsAt.controllerName]]
+          : [],
+      );
+      const expected = controllerName ?? "gateway.envoyproxy.io/gatewayclass-controller";
+      expect(checks.sort()).toEqual([
+        ["clienttrafficpolicies", expected],
+        ["envoyextensionpolicies", expected],
+      ]);
+      expect(compiled.plan.operations.routing.dataplane).toMatchObject({
+        readiness: [
+          expect.objectContaining({
+            conditionsAt: { kind: "ancestors", controllerName: expected },
+          }),
+        ],
+      });
+    },
+  );
+
+  it.each([
+    "",
+    "missing-domain",
+    "Bad.domain/path",
+    "eg.example/",
+    "eg.example/a b",
+    "eg.example/x\n",
+    "a/" + "x".repeat(252),
+    null,
+  ])("rejects invalid Envoy controller name %j", (controllerName) => {
+    expect(() => envoyNativeRouting({ controllerName: controllerName as string })).toThrow(
+      /controllerName/,
+    );
+  });
+
   it("changes target identity when exposure or routing composition changes", () => {
     const manual = compileTarget(
       defineTarget({

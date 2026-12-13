@@ -432,6 +432,14 @@ describe("stripBasePath", () => {
 });
 
 describe("templateOutputCandidates", () => {
+  it("ranks literal segments before dynamic siblings even with an empty catch-all tail", () => {
+    expect(templateOutputCandidates("/optional", ["/[slug]", "/optional/[[...parts]]"])[0]).toBe(
+      "/optional/[[...parts]]",
+    );
+    expect(templateOutputCandidates("/shop/item", ["/[slug]/item", "/shop/[...parts]"])[0]).toBe(
+      "/shop/[...parts]",
+    );
+  });
   const ids = ["/blog/[slug]", "/docs/[...parts]", "/opt/[[...rest]]", "/static", "/a/[b]/c"];
 
   it("matches dynamic segments", () => {

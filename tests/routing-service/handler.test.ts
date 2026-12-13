@@ -335,6 +335,96 @@ describe("createRequestHandler middleware invocation (Fix A)", () => {
     vi.clearAllMocks();
   });
 
+  it("defers the whole decision on version skew and recovers native routing after projection refresh", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dispatch-build-"));
+    const file = path.join(dir, "committed-build");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const manifest = makeManifest({
+        middleware: { filePath: "proxy.js", runtime: "nodejs", matchers: [] },
+      });
+      const handler = createRequestHandler(
+        manifest,
+        { default: vi.fn() },
+        { committedBuildFile: file },
+      );
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      writeFileSync(file, "blue");
+      const response = await handler(makeHeaders("/about"));
+      const mutation = response.requestHeaders!.response!.headerMutation!;
+      expect(mutation.setHeaders ?? []).toEqual([]);
+      expect(mutation.removeHeaders).toEqual(
+        expect.arrayContaining([
+          ...INTERNAL_DISPATCH_HEADERS,
+          INTERNAL_SECRET_HEADER,
+          INTERNAL_DISPATCH_PROOF_HEADER,
+        ]),
+      );
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      for (const value of [manifest.buildId, "", "wrong\nid", "a".repeat(129), null]) {
+        if (value === null) rmSync(file);
+        else writeFileSync(file, value);
+        vi.setSystemTime(Date.now() + 1000);
+        await handler(makeHeaders("/about"));
+      }
+      expect(resolveRoutes).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers redirects even when the incoming revision removed middleware", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "removed-middleware-"));
+    try {
+      const file = path.join(dir, "committed-build");
+      writeFileSync(file, "blue");
+      const handler = createRequestHandler(makeManifest(), null, { committedBuildFile: file });
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        resolvedHeaders: new Headers({ location: "/green" }),
+        statusCode: 307,
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      const response = await handler(makeHeaders("/about"));
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      expect(response.requestHeaders!.response!.headerMutation!.setHeaders ?? []).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers during an upgrade from legacy state until a valid build is projected", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "legacy-build-"));
+    const file = path.join(dir, "committed-build");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const manifest = makeManifest({
+        middleware: { filePath: "proxy.js", runtime: "nodejs", matchers: [] },
+      });
+      const handler = createRequestHandler(
+        manifest,
+        { default: vi.fn() },
+        { committedBuildFile: file, initialBuildMismatch: true },
+      );
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      writeFileSync(file, manifest.buildId);
+      vi.setSystemTime(Date.now() + 1000);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("delegates edge middleware to the pool without stamping a trusted skip", async () => {
     const manifest = makeManifest({
       middleware: { filePath: ".next/server/middleware.js", runtime: "edge", matchers: [] },
@@ -1649,7 +1739,7 @@ describe("rewrite invocation transport (x-invoke-path / x-invoke-query)", () => 
     expect(removeHeaders).toContain("x-invoke-query");
   });
 
-  it("does not stamp an invocation target for RSC requests (client reconciles via headers)", async () => {
+  it("does not stamp an invocation path for static RSC targets (client reconciles via headers)", async () => {
     const manifest = rewriteManifest();
     const handler = createRequestHandler(manifest, null);
     vi.mocked(resolveRoutes).mockResolvedValue({

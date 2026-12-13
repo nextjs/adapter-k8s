@@ -6,7 +6,11 @@
 // stale-Accepted, N67, S18, N32).
 import { execCapture, EXEC_TIMEOUTS } from "../cli/exec.js";
 import { sanitizeForTerminal } from "../cli/terminal.js";
-import { poolResourceNames } from "../emit/templates/utils.js";
+import {
+  poolResourceNames,
+  assertSafeNamespace,
+  assertSafeReleaseName,
+} from "../emit/templates/utils.js";
 import { routingServiceDeploymentName } from "../emit/templates/routing-manifest-configmap.js";
 import {
   MIN_READY_SECONDS,
@@ -383,6 +387,56 @@ export async function waitRoutingRollout(ctx: GateContext): Promise<void> {
         `Inspect: kubectl logs -l app.kubernetes.io/component=routing-service -n ${namespace} --tail=40`,
         ...deps.edgeStatusLines(edge),
       ].join("\n"),
+    );
+  }
+}
+
+// The earlier rollout wait can be minutes old by the time pools and GKE
+// backends are ready. Count only a fully observed, matching rollout. Ready
+// replicas alone can include the outgoing ReplicaSet during maxSurge.
+export async function confirmRoutingReady(
+  releaseName: string,
+  namespace: string,
+  safeBuildId: string,
+) {
+  assertSafeNamespace(namespace);
+  assertSafeReleaseName(releaseName);
+  const deployment = routingServiceDeploymentName(releaseName);
+  const fields = [
+    ".spec.template.metadata.labels.app\\.kubernetes\\.io/version",
+    ".metadata.generation",
+    ".status.observedGeneration",
+    ".spec.replicas",
+    ".status.replicas",
+    ".status.updatedReplicas",
+    ".status.readyReplicas",
+    ".status.availableReplicas",
+  ];
+  const result = await execCapture(
+    "kubectl",
+    [
+      "get",
+      "deployment",
+      deployment,
+      "-n",
+      namespace,
+      "-o",
+      "jsonpath=" + fields.map((f) => "{" + f + "}").join("|"),
+    ],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  );
+  const [version, generation, observed, desired, ...counts] = result.stdout.trim().split("|");
+  if (
+    result.exitCode !== 0 ||
+    version !== safeBuildId ||
+    !/^[1-9]\d*$/.test(generation ?? "") ||
+    observed !== generation ||
+    !/^[1-9]\d*$/.test(desired ?? "") ||
+    counts.length !== 4 ||
+    counts.some((n) => n !== desired)
+  ) {
+    throw new Error(
+      `Routing deployment ${deployment} is not fully available for build ${safeBuildId}; refusing selector switch`,
     );
   }
 }

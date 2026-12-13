@@ -161,6 +161,13 @@ routingService: {
 },
 ```
 
+[Build mismatch handling](routing.md#during-promotion-and-rollback) is automatic.
+The routing pod reads one key from the deploy-state ConfigMap. When upgrading
+from an older release without this key, Helm's initial active selector supplies
+the startup hint. Once a valid projection arrives it supersedes that hint.
+A missing or invalid value after that restores ordinary native routing.
+Keep middleware side effects idempotent.
+
 `requestTimeoutMs` is the per-request handler budget in milliseconds. When it is omitted,
 GKE uses a 4000ms handler budget and a 5s callout deadline, leaving one second for transport.
 Explicit settings keep their existing behavior: a configured handler budget derives a GKE

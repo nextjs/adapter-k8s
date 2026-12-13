@@ -20,6 +20,7 @@ import {
   renderEmitMetadataConfigMap,
 } from "../../../src/emit/templates/cutover-job.js";
 import { sanitizeK8sName } from "../../../src/emit/templates/utils.js";
+import { retentionCleanupServiceAccountName } from "../../../src/emit/templates/retention-cleanup.js";
 
 const RELEASE = "my-app";
 const BUILD = "buildn";
@@ -390,6 +391,10 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
       hasRetention: true,
     });
     expect(withRetention).toContain('resources: ["pods/exec"]');
+    expect(withRetention).toContain(
+      `resources: ["roles"]\n    resourceNames: ["${retentionCleanupServiceAccountName(RELEASE)}"]\n    verbs: ["get", "patch"]`,
+    );
+    expect(noRouting).not.toContain('resources: ["roles"]');
   });
 
   it("never grants WRITE on the objects the Job only reads", () => {

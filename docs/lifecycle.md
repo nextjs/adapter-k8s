@@ -23,19 +23,117 @@ outgoing and incoming pods together using temporary labels. This lets GKE regist
 incoming endpoints while outgoing endpoints remain available. The adapter requires
 every incoming endpoint to be healthy in each attached backend for 30 consecutive
 seconds, and verifies that the backend's 60-second connection drain policy has applied,
-before selecting only the incoming build. Middleware can run on either verified build
-during this overlap. Deploy and rollback use the same sequence.
+before selecting only the incoming build. After the final backend health response,
+the CLI checks each verified pod's UID, IP address and readiness again. That check
+and the Service update are separate Kubernetes operations. Deploy and rollback
+use the same sequence.
+
+During overlap the routing service and the pool can be on different builds.
+A pool that cannot verify the routing decision re-runs middleware locally.
+A single request can therefore execute middleware twice, once at the edge and
+again at the pool. The [K3s lifecycle test](verification.md) observed both
+executions for the same request IDs. Keep side effects idempotent. For example,
+deduplicate writes using an application operation ID or move them to the final
+handler. A response header identifies only the tier that supplied that header.
+For a Gateway API deployment that can run all routing in the origin,
+[`portableRouting()`](targets.md) avoids this particular source of duplicate
+execution. It gives up routing at the load balancer. Applications still need
+to account for independent client or proxy retries.
+
+On [native targets](routing.md), routing pods automatically defer resolution
+during observed build mismatch. Before each selector change, the CLI checks
+that the routing Deployment reports the intended revision, has observed its
+current generation, and has the full desired count updated, ready and available.
+GKE checks after backend discovery and pod labelling, then again after warm-up
+before dropping outgoing endpoints. A failed check blocks promotion even when
+the app pool is healthy. The CLI stops switching pools and attempts to restore
+the changed selectors and outgoing routing revision. If autoscaling changes the
+desired count during cutover, wait for the rollout to settle before retrying.
+Rollback also stops if the target has a recorded routing image digest but the
+routing Deployment is missing.
+
+Readiness and request routing answer different questions. The CLI checks pool
+and routing rollouts before switching active Services. A new routing pod can
+have a healthy matching pool even while the active Service selects the old
+pool. Requiring the new routing pod to see its build behind that active Service
+before becoming ready would block promotion, since the CLI waits for the
+routing rollout first. Requiring both tiers to wait on each other's readiness
+could also block a cold start.
+
 The backend policy explicitly preserves GKE Gateway's default access logging at 100%
 sampling. Omitting logging from a `GCPBackendPolicy` would disable those logs.
 
-Backend warm-up has a five-minute polling budget. Failed health checks, a changed
-incoming pod set, or a failed final selector update restore the original selector and
-leave the outgoing build running. If restoration cannot be confirmed, both builds and
+Backend warm-up has a five-minute polling budget. A healthy response that
+arrives after that deadline cannot authorize the final switch. Failed health checks, a changed
+incoming pod set, or a rejected final selector update trigger restoration of the original
+selector while the Service still has this command's overlap. If the final patch
+response is lost, the CLI reads the Service again. It accepts the exact target
+selector with the recovery marker cleared after attempting the final patch.
+Switching straight back could send traffic to drained endpoints.
+If restoration cannot be confirmed, both builds and
 the temporary labels remain in place and the command fails. The
 `adapter-k8s.io/backend-warmup` Service annotation holds the exact original and target
 selectors for recovery if the CLI or Job is killed during overlap. Stop any active
 cutover before repairing an interrupted one; do not scale either build down while that
 annotation remains. Successful completion or confirmed restoration removes the annotation.
+
+### Resuming an interrupted GKE rollback
+
+Ordinary deploy and rollback commands reject a Service snapshot containing the recovery annotation
+or an `adapter-k8s.io/warm-*` selector. A temporary label belongs to individual
+pods. Keeping it in the permanent selector would exclude replacement pods.
+
+**First confirm the original rollback process has stopped.** An active cutover
+uses the same markers. Pause other release automation. For a GKE rollback with
+one unchanged pool and one active Service, inspect that Service in the intended
+context and namespace. Compare `original` and `next` in the annotation to the
+committed current and previous builds. Copy the entire `label` value, including
+the `adapter-k8s.io/warm-` prefix, into `WARMUP_LABEL`.
+
+```sh
+kubectl --context "$CONTEXT" -n "$NAMESPACE" get service "$SERVICE" \
+  -o jsonpath='{.metadata.annotations.adapter-k8s\.io/backend-warmup}'
+# After reviewing that record, run from the same application checkout.
+npx adapter-k8s rollback --resume-warmup "${WARMUP_LABEL:?set the reviewed label}"
+```
+
+This **completes** the interrupted rollback. The CLI checks cluster state, the
+Service UID, selector, marker and capacity. It reuses the labelled pods and
+starts a fresh backend health interval. The final conditional patch tests the
+Service UID, complete selector and original annotation. Normal state commit,
+cache invalidation and cleanup follow. Verify the committed generation and
+serving build. Running plain `rollback` again after success would reverse it.
+
+The option requires live cluster access. It cannot recover a deploy, a Job,
+a changed topology or a replaced set of pods. If any check fails, inspect the
+actual Service and state before attempting recovery. Keep both builds available.
+
+### Manual recovery
+
+1. Stop competing commands and Jobs. Verify the cluster, namespace, release,
+   committed state generation and build pair. Save the Service UID, complete
+   selector and raw recovery annotation. Inspect all affected Services.
+2. Compare the annotation's `original`, `next` and `label` with the intended
+   transition and an independent pre-cutover snapshot. Verify that the original
+   pods are still ready, selected and healthy in the load balancer. If a marker
+   is missing or the evidence disagrees, keep both builds running and investigate.
+3. Use one JSON Patch per affected Service. Test the UID, full overlap selector
+   and raw annotation for equality, then replace `/spec/selector` with the exact
+   original selector and remove `/metadata/annotations/adapter-k8s.io~1backend-warmup`.
+   Stop on a failed test and re-read the live objects.
+4. Confirm the restored endpoints. Remove the recorded temporary label from
+   each affected pod with tests for its UID and the label value. Recheck the
+   committed generation before retrying the interrupted command. The routing
+   tier may already have moved. Verify it again after the retry.
+
+Run one promotion or rollback at a time per release. Before removing an outgoing
+autoscaler and again before scaling its Deployment, cleanup checks the committed
+build pair and generation in the cluster. A mismatch or unavailable state leaves
+remaining capacity in place. These reads and writes are separate Kubernetes
+operations, so the checks cannot prevent every overlap. Versioned pool cleanup
+only deletes the displaced rollback build. Interrupted and uncommitted deployments
+can therefore leave resources behind. Verify live selectors and any active rollout
+before retiring them.
 
 The CLI's Google identity needs permission to list backend services and read their
 configuration and health. GKE cutover Jobs use the Google metadata token endpoint and
@@ -130,6 +228,10 @@ flag resumes normal cleanup. Use it explicitly on both legs of a retention exerc
 ## Rollback
 
 `npx adapter-k8s rollback` returns to the previous build: pools scale back up, the routing tier reverts to that build's image and manifest snapshot, and the Service selectors patch back. It is symmetric—running it again rolls forward. Recovery takes the routing image, dispatch Secret reference, and architecture from the live routing Deployment or its retained ReplicaSets, verifying controller ownership by Deployment UID. ConfigMap state cannot authorize a replacement image. Missing or conflicting workload history stops recovery before the routing Deployment changes. Keep the Deployment’s revision history (Kubernetes defaults to 10 retained revisions); deleting or recreating the Deployment also removes that rollback evidence. A legacy tag is usable only when workload history records it, with a warning that the tag may have moved.
+
+Deployment state records the generated scaling policy for the two retained builds. Rollback uses the target pool's policy and the outgoing workload's live capacity. For legacy state, the CLI accepts a local chart only when its build ID matches the rollback target. Otherwise it uses the live capacity and adapter defaults. Later Helm overrides are outside the generated policy.
+
+The installed CDN configuration stays in place when you roll back or roll forward. The CLI records whether to invalidate the outgoing build's tag, including the `invalidateOnDeploy` setting. A new checkout can use that decision without the chart. For older state without that decision, keep the installed chart and its CDN sidecar available for rollback.
 
 The routing pod refuses to start on a manifest that does not match its own image, so a mismatched image/manifest pair fails loudly rather than serving another build's route classification.
 

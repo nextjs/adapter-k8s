@@ -204,8 +204,13 @@ for _var in NEXT_TEST_DEPLOY_SCRIPT_PATH NEXT_TEST_DEPLOY_LOGS_SCRIPT_PATH NEXT_
 done
 echo "Topology:  ${NEXT_TEST_DEPLOY_SCRIPT_PATH}"
 
+runner=(node)
+if [[ "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "$ADAPTER_DIR/scripts/e2e-deploy.sh" ]] &&
+    grep -q 'public async getRuntimeLogs' test/lib/next-modes/next-deploy.ts; then
+  runner+=(--require "$SCRIPT_DIR/e2e-jest-runner.cjs")
+fi
 if [ -n "$TEST_PATTERN" ]; then
-  node run-tests.js --test-pattern "$TEST_PATTERN" --retries "$TEST_RETRIES" -c "$CONCURRENCY" --debug
+  "${runner[@]}" run-tests.js --test-pattern "$TEST_PATTERN" --retries "$TEST_RETRIES" -c "$CONCURRENCY" --debug
 else
-  node run-tests.js --timings -g "$TEST_GROUP" --retries "$TEST_RETRIES" -c "$CONCURRENCY" --type e2e
+  "${runner[@]}" run-tests.js --timings -g "$TEST_GROUP" --retries "$TEST_RETRIES" -c "$CONCURRENCY" --type e2e
 fi

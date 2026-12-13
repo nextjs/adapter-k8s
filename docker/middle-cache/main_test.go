@@ -677,3 +677,32 @@ func TestSlowReaderProgressTimeoutReleasesServeSlot(t *testing.T) {
 		t.Fatalf("SSE after asset on same keep-alive conn failed: err=%v body=%q", err, sseBody)
 	}
 }
+
+func TestAssetErrorsDoNotInheritFreshness(t *testing.T) {
+	c, id, _ := fixture(t)
+	for _, tc := range []struct {
+		header, value string
+		status        int
+	}{
+		{"If-Match", `"old"`, 412}, {"Range", "bytes=55-99", 416},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/asset", nil)
+			r.Header.Set(tc.header, tc.value)
+			w := httptest.NewRecorder()
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			w.Header().Set("Cache-Tag", "build-current")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"current"`)
+			w.Header().Set("Vary", "Accept-Encoding")
+			c.serve(w, r, id)
+			h := w.Result().Header
+			if w.Code != tc.status || h.Get("Cache-Control") != "no-store" || h.Get("Cache-Tag") != "" || h.Get("ETag") != "" || h.Get("Content-Encoding") != "" || h.Get("Vary") != "Accept-Encoding" {
+				t.Fatalf("unexpected error policy %d %v", w.Code, h)
+			}
+			if tc.status == 416 && h.Get("Content-Range") != "bytes */11" {
+				t.Fatalf("missing unsatisfied range: %v", h)
+			}
+		})
+	}
+}

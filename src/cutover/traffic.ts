@@ -2,7 +2,12 @@
 // GitOps PR2: Phase E1 — the selector cutover, moved verbatim from src/cli/deploy.ts step 7c
 // and src/cli/rollback.ts step 4 (snapshot-first, full-`/spec/selector` replace where a
 // snapshot exists, by-NAME addressing because Helm rewrites the `managed-by` label).
-import { replaceServiceSelector } from "./service-selector.js";
+import {
+  replaceServiceSelector,
+  unfinishedWarmup,
+  verifyWarmup,
+  type WarmupResume,
+} from "./service-selector.js";
 import { execCapture, EXEC_TIMEOUTS } from "../cli/exec.js";
 import { sanitizeForTerminal } from "../cli/terminal.js";
 import { sanitizeK8sName } from "../emit/templates/utils.js";
@@ -20,6 +25,7 @@ import { CutoverExitError, type CutoverDeps } from "./inputs.js";
 // cache hits survive). This bit us on build ids beginning with a digit.
 // (safeBuildId is computed once in step 7 above and reused here.)
 export async function switchTrafficToNewBuild(opts: {
+  confirmRouting?: (() => Promise<void>) | undefined;
   releaseName: string;
   namespace: string;
   safeBuildId: string;
@@ -87,6 +93,15 @@ export async function switchTrafficToNewBuild(opts: {
       });
       continue;
     }
+    const blocked = unfinishedWarmup(
+      activeServiceName,
+      selector as Record<string, string>,
+      serviceAnnotations.get(activeServiceName),
+    );
+    if (blocked) {
+      patchFailures.push({ pool: servicePool, service: activeServiceName, stderr: blocked });
+      continue;
+    }
     originalServiceSelectors.set(activeServiceName, selector as Record<string, string>);
     if (
       expectedCurrentBuildId &&
@@ -116,6 +131,7 @@ export async function switchTrafficToNewBuild(opts: {
       const patchResult = await replaceServiceSelector({
         namespace,
         service: activeServiceName,
+        confirmRouting: opts.confirmRouting,
         original: originalSelector,
         next: nextSelector,
         annotations: serviceAnnotations.get(activeServiceName),
@@ -127,6 +143,8 @@ export async function switchTrafficToNewBuild(opts: {
           service: activeServiceName,
           stderr: sanitizeForTerminal(patchResult.stderr.trim()),
         });
+        // No further pool should be promoted once recovery is inevitable.
+        break;
       } else {
         patchedServices.push(activeServiceName);
         patchedServiceSelectors.set(activeServiceName, nextSelector);
@@ -190,6 +208,7 @@ export async function switchTrafficToNewBuild(opts: {
 
 /** The service→pool routing plan a revert flips, plus the exact selectors to restore. */
 export interface RevertSelectorPlan {
+  resume?: WarmupResume;
   serviceDestinations: { servicePool: string; targetPool: string }[];
   originalSelectors: Map<string, Record<string, string>>;
   annotations?: Map<string, Record<string, string>>;
@@ -201,6 +220,8 @@ export interface RevertSelectorPlan {
 // portable origin's component is the build's default pool, not the Service suffix "origin",
 // so a guessed partial-failure restore would drain it to zero endpoints.
 export async function snapshotRevertSelectors(opts: {
+  resumeLabel?: string | undefined;
+  expectedUid?: string | undefined;
   releaseName: string;
   namespace: string;
   poolNames: string[];
@@ -247,6 +268,17 @@ export async function snapshotRevertSelectors(opts: {
         ]
       : []),
   ];
+  if (
+    opts.resumeLabel !== undefined &&
+    (serviceDestinations.length !== 1 ||
+      currentPoolNames.length !== 1 ||
+      poolNames.length !== 1 ||
+      currentPoolNames[0] !== poolNames[0] ||
+      state.previousBuildId !== previousBuildId ||
+      sanitizeK8sName(state.buildId) === sanitizeK8sName(previousBuildId))
+  ) {
+    throw new Error("Cannot resume warm-up: requires one unchanged pool and one Service");
+  }
   const originalSelectors = new Map<string, Record<string, string>>();
   const annotations = new Map<string, Record<string, string>>();
   for (const { servicePool } of serviceDestinations) {
@@ -258,10 +290,12 @@ export async function snapshotRevertSelectors(opts: {
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     let selector: unknown;
+    let uid: unknown;
     if (read.exitCode === 0) {
       try {
         const object = JSON.parse(read.stdout);
         selector = object?.spec?.selector;
+        uid = object?.metadata?.uid;
         annotations.set(serviceName, object?.metadata?.annotations ?? {});
       } catch {
         selector = undefined;
@@ -279,6 +313,39 @@ export async function snapshotRevertSelectors(opts: {
           `Traffic was NOT switched; refusing to patch selectors without a reversible snapshot.`,
       );
     }
+    if (opts.resumeLabel !== undefined) {
+      if (
+        typeof uid !== "string" ||
+        !uid ||
+        (opts.expectedUid !== undefined && opts.expectedUid !== uid)
+      )
+        throw new Error("Cannot resume warm-up: Service identity changed or missing");
+      const resume = { label: opts.resumeLabel, uid };
+      const constraints = { ...(selector as Record<string, string>) };
+      delete constraints[resume.label];
+      const original = {
+        ...constraints,
+        "app.kubernetes.io/name": releaseName,
+        "app.kubernetes.io/component": servicePool,
+        "app.kubernetes.io/version": sanitizeK8sName(state.buildId),
+      };
+      const next = { ...original, "app.kubernetes.io/version": sanitizeK8sName(previousBuildId) };
+      verifyWarmup(
+        resume,
+        original,
+        next,
+        annotations.get(serviceName),
+        selector as Record<string, string>,
+      );
+      originalSelectors.set(serviceName, original);
+      return { serviceDestinations, originalSelectors, annotations, resume };
+    }
+    const blocked = unfinishedWarmup(
+      serviceName,
+      selector as Record<string, string>,
+      annotations.get(serviceName),
+    );
+    if (blocked) throw new Error(blocked);
     originalSelectors.set(serviceName, selector as Record<string, string>);
   }
   return { serviceDestinations, originalSelectors, annotations };
@@ -297,6 +364,8 @@ export async function snapshotRevertSelectors(opts: {
 // so a label selector would match nothing, patch ZERO Services, skip the failure guard,
 // and strand the site when the current build is scaled down.)
 export async function flipSelectorsToPreviousBuild(opts: {
+  confirmRouting?: (() => Promise<void>) | undefined;
+  confirmState?: (() => Promise<void>) | undefined;
   releaseName: string;
   namespace: string;
   currentBuildId: string;
@@ -327,13 +396,21 @@ export async function flipSelectorsToPreviousBuild(opts: {
       original: originalSelector,
       next: nextSelector,
       annotations: opts.plan.annotations?.get(svcName),
+      resume: opts.plan.resume,
+      confirmRouting: opts.confirmRouting,
+      confirmState: opts.confirmState,
       projectId: opts.projectId,
     });
     if (patchResult.exitCode !== 0) {
+      if (opts.plan.resume)
+        throw new Error(
+          `Cannot confirm resumed cutover of ${svcName}: ${sanitizeForTerminal(patchResult.stderr.trim())}. Inspect live traffic and the recovery marker before retrying. Both builds were kept running.`,
+        );
       patchFailures.push({
         service: svcName,
         stderr: sanitizeForTerminal(patchResult.stderr.trim()),
       });
+      break;
     } else {
       patchedServices.push({ service: svcName, selector: nextSelector });
     }

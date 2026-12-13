@@ -283,6 +283,8 @@ ${pullSecretsBlock}      nodeSelector:
           env:
             - name: NODE_ENV
               value: production
+            - name: ADAPTER_K8S_INITIAL_BUILD_MISMATCH
+              value: "{{ if eq .Values.cutover.mode "job" }}{{ ne .Values.previousBuildId "${safeBuildId}" }}{{ else }}{{ ne .Values.activeBuildId "${safeBuildId}" }}{{ end }}"
             - name: NEXT_BUILD_ID
               value: "${buildId}"
             - name: PORT
@@ -313,6 +315,9 @@ ${pullSecretsBlock}      nodeSelector:
                   fieldPath: metadata.namespace
 ${retention ? retentionEnv : ""}${internalSecretEnv}${deploymentIdEnv}${providerNameEnv}${userEnv}${userEnvFrom}
           volumeMounts:
+            - name: committed-build
+              mountPath: /committed
+              readOnly: true
 ${retention ? retentionMount : ""}            - name: routing-manifest
               mountPath: /config
               readOnly: true
@@ -357,6 +362,13 @@ ${retention ? retentionMount : ""}            - name: routing-manifest
               memory: "${memLim}"
               ephemeral-storage: "128Mi"
       volumes:
+        - name: committed-build
+          configMap:
+            name: ${releaseName}-adapter-state
+            optional: true
+            items:
+              - key: committed-build
+                path: build-id
 ${retention ? retentionVolume(releaseName) : ""}        - name: routing-manifest
           configMap:
             # PER-BUILD, deliberately (2026-07-30): mounting the stable mutable CM raced

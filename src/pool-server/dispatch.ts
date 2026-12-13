@@ -27,6 +27,8 @@ import {
   trailingSlashVariants,
   type RscConfig,
 } from "../routing-common.js";
+import { nextCacheTags } from "../next-cache-tags.js";
+import { parseCacheControlDirectives } from "../cache-control.js";
 import { cdnCacheTag } from "../cdn-tags.js";
 import {
   ifNoneMatchMatches,
@@ -303,11 +305,38 @@ function sanitizeStoredEntryHeaders(
   return out;
 }
 
-/**
- * Shared direct-serve helper for prerendered/stored/not-found buffers: strips internal cache
- * tags, strips `cache-tag` whenever `cache-control` is `PRERENDER_DEPLOY_CACHE_CONTROL`, sets
- * `content-length`, and omits the body on `HEAD`.
- */
+// Valkey owns regeneration. An origin s-maxage on a completed document would
+// let the CDN answer without checking the current value. Collapse every casing
+// before writeHead, keeping stricter origin directives and dropping deploy tags.
+function applyPrerenderPolicy(headers: Record<string, string | string[]>): void {
+  const directives = new Set<string>();
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "cache-control") continue;
+    for (const field of Array.isArray(value) ? value : [value]) {
+      for (const directive of parseCacheControlDirectives(field)) {
+        directives.add(directive.name);
+      }
+    }
+  }
+  // Never carry a positive browser lifetime along with "private". Repeated
+  // fields must have the same effect as a single comma-separated field.
+  const policy = ["private", "no-cache", "no-store"].filter((name) => directives.has(name));
+  if (!policy.length) policy.push(PRERENDER_DEPLOY_CACHE_CONTROL);
+  else if (!directives.has("no-store")) policy.push("max-age=0", "must-revalidate");
+  if (directives.has("no-transform")) policy.push("no-transform");
+  deleteHeaderCaseInsensitive(headers, "cache-control");
+  deleteHeaderCaseInsensitive(headers, "cache-tag");
+  headers["cache-control"] = policy.join(", ");
+}
+
+function storedDocumentHeaders(
+  headers: Record<string, string> | undefined,
+): Record<string, string> {
+  const out = sanitizeStoredEntryHeaders(headers);
+  applyPrerenderPolicy(out);
+  return out;
+}
+
 function sendDirectBody(
   req: IncomingMessage,
   res: ServerResponse,
@@ -317,12 +346,7 @@ function sendDirectBody(
 ): void {
   const out: Record<string, string | string[]> = { ...headers };
   deleteHeaderCaseInsensitive(out, "x-next-cache-tags");
-  const ccKey = Object.keys(out).find((k) => k.toLowerCase() === "cache-control");
-  if (ccKey && out[ccKey] === PRERENDER_DEPLOY_CACHE_CONTROL) {
-    deleteHeaderCaseInsensitive(out, "cache-tag");
-  }
-  const clKey = Object.keys(out).find((k) => k.toLowerCase() === "content-length");
-  if (clKey && clKey !== "content-length") delete out[clKey];
+  deleteHeaderCaseInsensitive(out, "content-length");
   out["content-length"] = String(body.length);
   res.writeHead(status, out);
   res.end(req.method === "HEAD" ? undefined : body);
@@ -899,9 +923,11 @@ export interface DispatcherOptions {
    * paths back to their dynamic-route template handler (outputs of dynamic
    * routes are keyed by template, e.g. "/blog/[slug]"). */
   outputIds?: string[];
+  /** Dynamic App Page worker templates declared by this build, keyed by action id. */
+  actionWorkers?: ReadonlyMap<string, ReadonlySet<string>>;
   /** Dynamic routes with fallback:false / dynamicParams:false — a matching path
    * not in prerenderedPaths must 404 (mirrors `next start`). */
-  strictDynamicRoutes?: { pageRegex: RegExp }[];
+  strictDynamicRoutes?: { template?: string; pageRegex: RegExp }[];
   /** App route TEMPLATES whose prerender-manifest entry has `fallback: null` — Next may
    * statically GENERATE never-prerendered concrete paths at runtime. Under a shared cache
    * these render non-minimal so Next's own response-cache write materializes them
@@ -971,6 +997,7 @@ export function createDispatcher(options: DispatcherOptions) {
     pprCapableRoutes: pprCapableRouteMap = {},
     rscConfig,
     outputIds = [],
+    actionWorkers,
     strictDynamicRoutes = [],
     runtimeStaticTemplates = new Set<string>(),
     prerenderedPaths = new Set<string>(),
@@ -1057,6 +1084,7 @@ export function createDispatcher(options: DispatcherOptions) {
     }
     platformResponseStore.set(key, entry);
   }
+  const closedTemplates = new Set(strictDynamicRoutes.map((route) => route.template));
   const TEMPLATE_PARAM_RE = /\[\[?\.\.\.([^\]]+)\]\]?|\[([^\]]+)\]/g;
   function templateParamNames(template: string): string[] {
     return [...template.matchAll(TEMPLATE_PARAM_RE)]
@@ -1402,6 +1430,19 @@ export function createDispatcher(options: DispatcherOptions) {
         }
       }
       const hasHandler = resolution.kind === "route" && handlerLoader.has(handlerPathname);
+      const readStoredForRoute = async (
+        pathname: string,
+        ctx: { kind: string; softTags?: string[] },
+      ) => {
+        if (!platformCache?.readStored) return null;
+        const key =
+          hasHandler && handlerLoader.storedKey
+            ? await handlerLoader.storedKey(handlerPathname, pathname)
+            : pathname === "/"
+              ? "/index"
+              : pathname;
+        return platformCache.readStored(key, ctx);
+      };
       const handlerOutputInfo = hasHandler ? handlerLoader.get(handlerPathname) : undefined;
 
       // Pages Router marks speculative middleware data requests explicitly. A
@@ -1497,14 +1538,7 @@ export function createDispatcher(options: DispatcherOptions) {
           (typeof seedRevalidate === "number" &&
             seedRevalidate > 0 &&
             Date.now() - deployedAt < seedRevalidate * 1000);
-        const rawSeedTags = staticAsset?.headers?.["x-next-cache-tags"];
-        const seedTags =
-          typeof rawSeedTags === "string"
-            ? rawSeedTags
-                .split(",")
-                .map((tag) => tag.trim())
-                .filter(Boolean)
-            : [];
+        const seedTags = nextCacheTags(staticAsset?.headers);
         let seedTagsStale = false;
         if (seedWithinRevalidateWindow && checkShellStale && seedTags.length > 0) {
           await prepareUseCacheOnce();
@@ -1563,9 +1597,20 @@ export function createDispatcher(options: DispatcherOptions) {
         const serveRscPrerenderVariant =
           isReadMethod &&
           isRSC &&
+          !isPreviewRequest &&
           !!staticAsset?.prerender &&
           handlerPathname !== mp &&
           resolution.pool === poolName;
+        // Next specializes partial prefetches and unresolved root params on
+        // demand. A generic /[lang]/... segment cannot stand in for /fr/...
+        // Honor a current materialized segment below, but never replay the
+        // original fallback indefinitely or race Next with a second fill.
+        const nextOwnsVariant =
+          serveRscPrerenderVariant &&
+          hasHandler &&
+          (entrypointOwnsPprShell || incrementalCacheShared) &&
+          (partialPrefetching ||
+            rscParentCandidates(mp, rscConfig).some((parent) => pprRootParamRoutes.has(parent)));
         const serveStaticFile = staticAsset && !staticAsset.prerender && isReadMethod;
 
         // Pages Router prerenders cannot own Server Actions. Reject writes from the adapter's
@@ -1595,6 +1640,7 @@ export function createDispatcher(options: DispatcherOptions) {
         // routes with nothing left to specialize).
         const productionOwnsShellFill = incrementalCacheShared && !!platformCache;
         if (
+          !nextOwnsVariant &&
           (entrypointOwnsPprShell ||
             (productionOwnsShellFill && shellFillCooldownAllows(req.url ?? "/"))) &&
           serveRscPrerenderVariant &&
@@ -1661,10 +1707,9 @@ export function createDispatcher(options: DispatcherOptions) {
           const storedConcrete = manifestPathname(
             requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
           );
-          const storedKey = storedConcrete === "/" ? "/index" : storedConcrete;
-          const stored = await platformCache
-            .readStored(storedKey, { kind: "APP_PAGE" })
-            .catch(() => null);
+          const stored = await readStoredForRoute(storedConcrete, { kind: "APP_PAGE" }).catch(
+            () => null,
+          );
           const sv = stored?.value as
             | { kind?: string; html?: unknown; headers?: Record<string, string>; status?: number }
             | undefined;
@@ -1685,11 +1730,7 @@ export function createDispatcher(options: DispatcherOptions) {
               sv.status ?? 200,
               {
                 "content-type": "text/html; charset=utf-8",
-                ...sanitizeStoredEntryHeaders(sv.headers),
-                // Incremental-cache values keep their revalidate window outside `value.headers`.
-                // This direct serve bypasses Next's response pipe, so restate the deploy-facing
-                // policy here just like a generated prerender response would.
-                "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
+                ...storedDocumentHeaders(sv.headers),
               },
               body,
             );
@@ -1715,10 +1756,10 @@ export function createDispatcher(options: DispatcherOptions) {
           const segDirSuffix = rscConfig?.prefetchSegmentDirSuffix ?? ".segments";
           const segIdx = staticAsset.pathname.indexOf(`${segDirSuffix}/`);
           if (segIdx > 0) {
-            const pageKey = staticAsset.pathname.slice(0, segIdx) || "/index";
-            const storedSeg = await platformCache
-              .readStored(pageKey, { kind: "APP_PAGE" })
-              .catch(() => null);
+            const pageKey = staticAsset.pathname.slice(0, segIdx);
+            const storedSeg = await readStoredForRoute(pageKey === "/index" ? "/" : pageKey, {
+              kind: "APP_PAGE",
+            }).catch(() => null);
             const sv = storedSeg?.value as
               | { kind?: string; segmentData?: Map<string, unknown> }
               | undefined;
@@ -1754,6 +1795,7 @@ export function createDispatcher(options: DispatcherOptions) {
 
         if (
           !bypassSeedForStaleRegen &&
+          !nextOwnsVariant &&
           staticAsset &&
           (serveStaticFile ||
             serveHandlerlessPrerender ||
@@ -1782,8 +1824,7 @@ export function createDispatcher(options: DispatcherOptions) {
               const fallbackConcrete = manifestPathname(
                 requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
               );
-              const fallbackKey = fallbackConcrete === "/" ? "/index" : fallbackConcrete;
-              const stored = await platformCache!.readStored!(fallbackKey, {
+              const stored = await readStoredForRoute(fallbackConcrete, {
                 kind: "PAGES",
               }).catch(() => null);
               const sv = stored?.value as
@@ -1806,8 +1847,7 @@ export function createDispatcher(options: DispatcherOptions) {
                   sv.status ?? 200,
                   {
                     "content-type": "text/html; charset=utf-8",
-                    ...sanitizeStoredEntryHeaders(sv.headers),
-                    "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
+                    ...storedDocumentHeaders(sv.headers),
                   },
                   body,
                 );
@@ -1902,8 +1942,7 @@ export function createDispatcher(options: DispatcherOptions) {
               // Valkey regeneration. Apply the same client-facing policy as writeInnerResponse()
               // to build-time seeds and fallback shells, which bypass the entrypoint entirely.
               // This is production behavior, not an E2E-only environment-variable exception.
-              headers["cache-control"] = PRERENDER_DEPLOY_CACHE_CONTROL;
-              deleteHeaderCaseInsensitive(headers, "cache-tag");
+              applyPrerenderPolicy(headers);
             }
             // Manifest headers preserve build-time casing (e.g. `X-Next-Cache-Tags`,
             // `Cache-Tag`) — a literal lowercase delete leaks the internal header to
@@ -1921,7 +1960,11 @@ export function createDispatcher(options: DispatcherOptions) {
                 buildId,
               ),
             );
-            if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
+            if (
+              effectiveStaticStatus === 200 &&
+              etag !== null &&
+              ifNoneMatchMatches(req.headers["if-none-match"], etag)
+            ) {
               res.writeHead(304, headers);
               res.end();
               return;
@@ -1936,7 +1979,7 @@ export function createDispatcher(options: DispatcherOptions) {
             // cache reads the build output). Only for the seed path: plain static files and
             // fallback shells keep their existing header surface.
             if (serveConcretePrerenderSeed) headers["x-vercel-cache"] = "HIT";
-            res.writeHead(staticAsset.status ?? 200, headers);
+            res.writeHead(effectiveStaticStatus, headers);
             if (req.method === "HEAD") {
               res.end();
               return;
@@ -2060,7 +2103,22 @@ export function createDispatcher(options: DispatcherOptions) {
                 pagePath = pagePath.slice(firstSegment.length + 1) || "/";
               }
             }
-            const isBypass = isVerifiedPreviewRequest(req);
+            // Next forwards retained actions to the literal worker template (not
+            // a concrete generated page). Only a local POST to this build's
+            // declared worker is an action invocation. Normal route admission
+            // still applies to every concrete path and to client requests.
+            const workerPath = pagePath.replace(/\/$/, "");
+            const action = req.headers["next-action"];
+            const peer = req.socket?.remoteAddress;
+            const workerPost =
+              req.method === "POST" &&
+              req.headers["x-action-forwarded"] === "1" &&
+              (peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1") &&
+              typeof action === "string" &&
+              pagePath.includes("[") &&
+              workerPath === stripBasePath(handlerPathname, basePath).replace(/\/$/, "") &&
+              actionWorkers?.get(action)?.has(workerPath);
+            const isBypass = isVerifiedPreviewRequest(req) || workerPost;
             if (
               !isBypass &&
               // N11: with `trailingSlash: true` the request path carries a slash while
@@ -2070,7 +2128,21 @@ export function createDispatcher(options: DispatcherOptions) {
               // served, i.e. the harness always AND production once a revalidate window
               // expires, so this was a live 404 for trailingSlash+fallback:false apps.
               !trailingSlashVariants(pagePath).some((variant) => prerenderedPaths.has(variant)) &&
-              strictDynamicRoutes.some((r) => r.pageRegex.test(pagePath))
+              // Next can reject a closed matcher and select a less specific dynamic
+              // route. Only the selected template controls admission in that case.
+              strictDynamicRoutes.some((r) => {
+                if (!r.pageRegex.test(pagePath)) return false;
+                const selected = stripBasePath(
+                  rscParentCandidates(resolution.matchedPathname, rscConfig)[0] ??
+                    resolution.matchedPathname,
+                  basePath,
+                );
+                return (
+                  !r.template ||
+                  selected === r.template ||
+                  !templateOutputCandidates(pagePath, [selected]).length
+                );
+              })
             ) {
               await serveNotFound(
                 handlerLoader,
@@ -2414,6 +2486,7 @@ export function createDispatcher(options: DispatcherOptions) {
           let platformCacheSeen: boolean | undefined;
           let platformKey: string | undefined;
           let platformFullyKeyed = false;
+          let generatedPrefix = false;
           // Byte-replay eligibility is NARROWER than key membership (measured against the
           // canary.97 suite): only SHELL-LESS templates (pprCapableRoutes-
           // sourced keys — the matrix's fully-static empty-shell class) and only DOCUMENT
@@ -2432,15 +2505,35 @@ export function createDispatcher(options: DispatcherOptions) {
           // is unaffected in both postures — it comes from the seen-key registry, which
           // records key strings only and never response bytes.
           let platformStoreEligible = false;
-          const platformDocumentRequest = emulatePlatformCache && isPprDocumentRequest;
+          // A closed prefix can have an open, partially generated suffix. Only
+          // Next knows which tail params belong in its completed shell key and
+          // when revalidatePath invalidates it. Replaying a full response here
+          // hides invalidation, while minimal rendering never persists the shell.
+          const nextOwnsClosedShell =
+            handlerPprCapable &&
+            (entrypointOwnsPprShell || incrementalCacheShared) &&
+            closedTemplates.has(stripBasePath(handlerPathname, basePath));
+          const bypassPlatformCache = isVerifiedPreviewRequest(req);
+          const platformDocumentRequest =
+            emulatePlatformCache &&
+            isPprDocumentRequest &&
+            !bypassPlatformCache &&
+            !nextOwnsClosedShell;
           for (const candidate of pprCapableCandidates) {
             const capableAq = (
               pprCapableRouteMap[candidate] as { allowQuery?: string[] } | undefined
             )?.allowQuery;
             const aq = pprRoutes[candidate]?.allowQuery ?? capableAq;
             if (!aq) continue;
-            platformStoreEligible = capableAq !== undefined && platformDocumentRequest;
-            const params = extractRouteParams(candidate, resolution.routeMatches ?? null) ?? {};
+            // Concrete prerenders can transition from static to partial after
+            // revalidation. Byte replay would hide the new dynamic holes.
+            platformStoreEligible =
+              capableAq !== undefined && platformDocumentRequest && !matchedPrerender;
+            // Exact prerenders and specialized shells can omit captures entirely.
+            // Recover them from the same concrete rewrite target the entrypoint sees.
+            const concreteTarget = requestTargetPathname(resolution.invokePath ?? req.url ?? "/");
+            const params =
+              extractRouteParams(candidate, resolution.routeMatches ?? null, concreteTarget) ?? {};
             // The build emits nxtP-prefixed param names in allowQuery; extracted route
             // params are bare. Try both spellings (measured on the matrix fixture:
             // ["nxtPlang"] vs params.lang — unnormalized, every key per template collapsed).
@@ -2461,7 +2554,17 @@ export function createDispatcher(options: DispatcherOptions) {
             platformFullyKeyed = templateParamNames(candidate).every((name) =>
               bareAq.includes(name),
             );
-            platformCacheSeen = checkAndRecordPlatformKey(platformKey);
+            generatedPrefix =
+              !platformFullyKeyed &&
+              capableAq !== undefined &&
+              templateParamNames(candidate).some((name) => bareAq.includes(name));
+            // Only complete keys replay bytes. Keep partial-region HIT accounting
+            // shared, but disambiguate encoded delimiters and missing parameters.
+            if (platformFullyKeyed && emulatePlatformCache)
+              platformKey = JSON.stringify([platformKey, concreteTarget]);
+            // A draft cannot warm the public key. Recording a HIT here would
+            // suppress the next public render's first-response capture.
+            if (!bypassPlatformCache) platformCacheSeen = checkAndRecordPlatformKey(platformKey);
             break;
           }
           // Platform replay: a seen, fully-keyed, stored entry is served without invoking
@@ -2481,7 +2584,9 @@ export function createDispatcher(options: DispatcherOptions) {
           // that Next intentionally classified as full renders.
           const manifestPprInfo =
             matchedPrerender && !matchedPrerender.ppr ? undefined : handlerPprInfo;
-          const pprInfo = manifestPprInfo;
+          // Even a non-minimal draft render must not inherit a published shell
+          // or its postponed state. Next owns the complete render in preview.
+          const pprInfo = bypassPlatformCache ? undefined : manifestPprInfo;
           let pprResponsePrefix:
             | {
                 filePath?: string;
@@ -2567,22 +2672,21 @@ export function createDispatcher(options: DispatcherOptions) {
               // under concrete request paths — a stored entry under the TEMPLATE key must
               // never serve (cross-sibling poisoning: /es/2 receiving /es/1's layout).
               if (platformCache.readStored) {
-                platformEntry = await platformCache
-                  .readStored(platformKey, {
-                    kind: "APP_PAGE",
-                    ...(pprTags?.length ? { softTags: pprTags } : {}),
-                  })
-                  .catch(() => null);
+                platformEntry = await readStoredForRoute(concreteReadPath, {
+                  kind: "APP_PAGE",
+                  ...(pprTags?.length ? { softTags: pprTags } : {}),
+                }).catch(() => null);
               }
               if (!platformEntry && shellUsable) {
-                // Seed rungs: the concrete prerender first (read() is stored-first, but the
-                // concrete stored rung just missed, so it degrades to the seed), then the
-                // ROUTE TEMPLATE — route-keyed fallback shells live under the template in
-                // the fs-mirror seed. The template rung is SEED-ONLY (readSeed); read()'s
-                // stored-first order would reintroduce template-stored serving.
-                platformEntry = await platformCache
-                  .read(platformKey, { kind: "APP_PAGE" })
-                  .catch(() => null);
+                // Both seeds are pathname-keyed. A stored-first fallback here could
+                // serve another owner's raw entry after a correctly scoped miss.
+                const readConcrete =
+                  typeof handlerLoader.storedKey === "function" && platformCache.readSeed
+                    ? platformCache.readSeed
+                    : platformCache.read;
+                platformEntry = await readConcrete(platformKey, { kind: "APP_PAGE" }).catch(
+                  () => null,
+                );
                 if (!platformEntry && templateKey !== platformKey) {
                   platformEntry = platformCache.readSeed
                     ? await platformCache
@@ -2704,7 +2808,7 @@ export function createDispatcher(options: DispatcherOptions) {
                 entryValue.status ?? 200,
                 {
                   "content-type": "text/html; charset=utf-8",
-                  ...sanitizeStoredEntryHeaders(entryValue.headers),
+                  ...storedDocumentHeaders(entryValue.headers),
                 },
                 entryHtml,
               );
@@ -2819,6 +2923,52 @@ export function createDispatcher(options: DispatcherOptions) {
 
           await runPreparedUseCache(async () => {
             const handler = await handlerLoader.load(handlerPathname);
+            // Next 16.5 generates an empty PPR fallback in the background on a
+            // cold Flight navigation. For a fully keyed, on-demand route, let
+            // Next try its static prefetch first. The real navigation still
+            // goes through Next: only a complete entry gets x-nextjs-prerender,
+            // and a postponed entry must render its request-specific holes.
+            if (
+              pprRequestKind === "dynamic-rsc" &&
+              pprRouteKind === "runtime-capture" &&
+              platformFullyKeyed &&
+              platformCacheSeen === false &&
+              (entrypointOwnsPprShell || incrementalCacheShared) &&
+              !partialPrefetching &&
+              !matchedPrerender &&
+              !resolution.invokePath &&
+              handlerOutputInfo?.type === "APP_PAGE" &&
+              pprCapableCandidates.some((candidate) =>
+                runtimeStaticTemplates.has(stripBasePath(candidate, basePath)),
+              ) &&
+              req.headers["next-router-prefetch"] === undefined &&
+              req.headers["next-action"] === undefined &&
+              req.headers["next-resume"] === undefined &&
+              req.headers["x-next-resume-state-length"] === undefined
+            ) {
+              const budget = Math.min(5000, Math.floor(requestHeadTimeoutMs / 2));
+              if (budget > 0) {
+                await localHandlerInvoker({
+                  handler,
+                  req,
+                  res,
+                  matchedPathname: handlerPathname,
+                  routeMatches: resolution.routeMatches,
+                  bufferedBody: undefined,
+                  invocationHeaders: { "next-router-prefetch": "1" },
+                  discardResponse: true,
+                  minimalMode: false,
+                  handlerTimeoutMs: budget,
+                  executionTimeoutMs: budget,
+                }).catch(() => {
+                  /* A failed fill is a cache miss. */
+                });
+              }
+            }
+            const remaining =
+              executionDeadlineAt === undefined
+                ? undefined
+                : Math.max(1, executionDeadlineAt - Date.now());
             await localHandlerInvoker({
               handler,
               req,
@@ -2861,8 +3011,12 @@ export function createDispatcher(options: DispatcherOptions) {
                     // parsing "/prerendered.rsc" against /[slug] put the transport suffix IN
                     // THE PARAM ("Slug: prerendered.rsc", baseline v12).
                     routeParamPathname: localeAlignedRouteParamPathname(
-                      rscParentCandidates(resolution.matchedPathname, rscConfig).at(-1) ??
-                        resolution.matchedPathname,
+                      // A concrete output is already decoded. Parameter extraction
+                      // consumes wire segments, so preserve literal percent sequences.
+                      (
+                        rscParentCandidates(resolution.matchedPathname, rscConfig).at(-1) ??
+                        resolution.matchedPathname
+                      ).replace(/%(?!2f|23|3f|5c)/gi, "%25"),
                       handlerPathname,
                       i18nLocales,
                     ),
@@ -2887,12 +3041,19 @@ export function createDispatcher(options: DispatcherOptions) {
               // rungs because they are not PPR ownership decisions.
               minimalMode: !(
                 pprDecision.forceNonMinimal ||
+                (nextOwnsClosedShell && !pprShellInjected) ||
+                // Without partial prefetching, Next persists the generated prefix
+                // and resumes the open tail separately for each request.
+                (generatedPrefix &&
+                  !partialPrefetching &&
+                  !pprShellInjected &&
+                  (entrypointOwnsPprShell || incrementalCacheShared)) ||
                 // A verified preview / on-demand-revalidate request always runs non-minimal:
                 // next start serves these through the full server, so getStaticProps sees
                 // revalidateReason 'on-demand' and the fresh entry persists through the
                 // registered cache handler. The minimal rungs exist for platform-cache
                 // emulation, which must never intercept an authenticated revalidation.
-                isVerifiedPreviewRequest(req) ||
+                bypassPlatformCache ||
                 ((emulatePlatformCache || incrementalCacheShared) &&
                   !!dispatchStaticAsset?.prerender &&
                   !dispatchStaticAsset.ppr) ||
@@ -2935,14 +3096,12 @@ export function createDispatcher(options: DispatcherOptions) {
                 !!dispatchStaticAsset?.prerender && handlerOutputInfo?.type === "PAGES",
               render404: render404Prepared,
               renderError: renderErrorPrepared,
-              handlerTimeoutMs: requestHeadTimeoutMs,
-              ...(remainingExecutionMs !== undefined
-                ? { executionTimeoutMs: remainingExecutionMs }
-                : {}),
+              handlerTimeoutMs: Math.min(requestHeadTimeoutMs, remaining ?? requestHeadTimeoutMs),
+              ...(remaining !== undefined ? { executionTimeoutMs: remaining } : {}),
               // A minimal render with no injected shell can still postpone. The invoker captures
               // that state and performs the canonical POST resume only for the request/route shapes
               // selected by decidePprInvocation; actions and existing resumes are never captured.
-              capturePostponedState: pprDecision.capturePostponedState,
+              capturePostponedState: !bypassPlatformCache && pprDecision.capturePostponedState,
               buildFallbackBacked: !!pprInfo,
               ...(platformCacheSeen !== undefined ? { platformCacheSeen } : {}),
               ...(revalidate ? { revalidate } : {}),

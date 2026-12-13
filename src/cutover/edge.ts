@@ -433,7 +433,7 @@ export async function revertRoutingServiceToBuild(opts: {
   targetImageDigest?: string | undefined;
   /** Legacy caller metadata; recovery uses the architecture in trusted workload history. */
   targetPlatform?: TargetPlatform | undefined;
-}): Promise<void> {
+}): Promise<true | void> {
   const { releaseName, targetBuildId, registry } = opts;
   const namespace = resolveK8sNamespace(opts.namespace);
   // State and emit-metadata ConfigMaps are mutable by actors who cannot deploy code.
@@ -453,7 +453,15 @@ export async function revertRoutingServiceToBuild(opts: {
         `silently skip the edge revert and report it as done.`,
     );
   }
-  if (exists.status === "absent") return; // no routing tier on this release
+  if (exists.status === "absent") {
+    // A recorded digest can veto an inconsistent rollback. It still cannot
+    // authorize an image or replace the missing workload history.
+    if (opts.targetImageDigest)
+      throw new Error(
+        `Routing Deployment ${deployName} is missing for pinned build ${targetBuildId}. Traffic was not switched.`,
+      );
+    return; // no evidence of a routing tier on this release
+  }
 
   if (registry !== undefined) assertSafeImageRegistry(registry);
   const target = await readTrustedRoutingRevision({
@@ -672,6 +680,7 @@ export async function revertRoutingServiceToBuild(opts: {
         `\n  Traffic was NOT switched.`,
     );
   }
+  return true;
 }
 
 /**

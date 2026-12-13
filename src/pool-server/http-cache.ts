@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 
 /**
@@ -80,17 +81,27 @@ export function getCachedStaticAssetEtag(
   return cachedEtag(etagCacheKey(filePath, stat));
 }
 
-export function staticAssetEtagForFile(
+// Share only in-flight reads, never retain bodies alongside the digest LRU. Fall
+// back to streaming under fan-out so a wave of distinct files cannot schedule
+// unbounded whole-file allocations. Callers treat the shared bytes as immutable.
+const pendingSmallReads = new Map<string, Promise<Buffer>>();
+export function readSmallAsset(
   filePath: string,
   stat: { size: number; mtimeMs: number },
-  readContent: () => Buffer,
-): string {
+): Promise<Buffer> | undefined {
+  if (stat.size > STATIC_STREAM_THRESHOLD_BYTES) return;
   const key = etagCacheKey(filePath, stat);
-  const cached = cachedEtag(key);
-  if (cached !== undefined) return cached;
-  const etag = staticAssetEtag(readContent());
-  rememberEtag(key, etag);
-  return etag;
+  const pending = pendingSmallReads.get(key);
+  if (pending) return pending;
+  if (pendingSmallReads.size >= MAX_CONCURRENT_ETAG_HASHES) return;
+  const read = readFile(filePath)
+    .then((body) => {
+      if (!etagCache.has(key)) rememberEtag(key, staticAssetEtag(body));
+      return body;
+    })
+    .finally(() => pendingSmallReads.delete(key));
+  pendingSmallReads.set(key, read);
+  return read;
 }
 
 function pumpEtagHashQueue(): void {

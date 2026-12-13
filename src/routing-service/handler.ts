@@ -1,5 +1,6 @@
 import { resolveRoutes, responseToMiddlewareResult } from "@next/routing";
-import { createRetentionReader } from "../retention.js";
+import { BUILD_ID_RE } from "../emit/templates/utils.js";
+import { readBoundedUtf8, createRetentionReader } from "../retention.js";
 import type { RoutingManifest } from "../types.js";
 import { invokeNodeMiddleware } from "../next-runtime/middleware-entrypoint.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
@@ -29,6 +30,8 @@ import {
   prepareMiddlewareOverrideResponse,
   prepareRequest,
   resolveOutputPathname,
+  routingPathnames,
+  routingPhases,
   resolveRscOutput,
   rscCacheBustingUnvalidated,
   sanitizeRouteMatches,
@@ -356,10 +359,44 @@ async function readBoundedResponseBody(
   }
 }
 
+// The kubelet projection lags selector changes and cannot identify the pod
+// selected for this request. It can only suggest *more* local resolution.
+// Never use a match as evidence that an edge verdict is safe to trust.
+function buildMismatchReader(file: string, buildId: string, initialMismatch = false) {
+  // Older state ConfigMaps lack committed-build. Helm knows which build it
+  // initially selects. Stop using that bootstrap hint after a valid projection.
+  let bootstrap = initialMismatch;
+  let refreshAt = 0;
+  let mismatch = false;
+  let pending: Promise<void> | undefined;
+  return async () => {
+    if (!pending && Date.now() >= refreshAt) {
+      pending = readBoundedUtf8(file, 128)
+        .then((id) => {
+          if (id !== null && BUILD_ID_RE.test(id)) {
+            bootstrap = false;
+            mismatch = id !== buildId;
+          } else mismatch = bootstrap;
+        })
+        .catch(() => {
+          mismatch = bootstrap;
+        })
+        .finally(() => {
+          refreshAt = Date.now() + 250;
+          pending = undefined;
+        });
+    }
+    if (pending) await pending;
+    return mismatch;
+  };
+}
+
 export function createRequestHandler(
   manifest: RoutingManifest,
   middlewareModule: LoadedModule | null,
   opts?: {
+    committedBuildFile?: string;
+    initialBuildMismatch?: boolean;
     timeoutMs?: number;
     maxImmediateBodyBytes?: number;
     maxTotalBodyBytes?: number;
@@ -368,6 +405,8 @@ export function createRequestHandler(
     releaseManagedByServer?: boolean;
   },
 ) {
+  const routePaths = routingPathnames(manifest.pathnames);
+  const resolveRequest = routingPhases(manifest.routeGraph, resolveRoutes);
   // Shared secret authenticating the internal dispatch headers to the pool. Present in GKE
   // (injected from a Secret); absent in emulate/tests, where the pool trusts nothing over the
   // wire and re-resolves locally. Read once — the deployment env is fixed for the process.
@@ -391,6 +430,11 @@ export function createRequestHandler(
   );
   const rscConfig = getRscConfig(manifest);
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
+  // The incoming build can remove middleware. Its redirects must still wait
+  // for cutover, even though this process has no middleware module to load.
+  const buildMismatch = opts?.committedBuildFile
+    ? buildMismatchReader(opts.committedBuildFile, manifest.buildId, opts.initialBuildMismatch)
+    : undefined;
   const poolOnlyEdgeMiddleware = manifest.middleware?.runtime === "edge";
   // Per-request budget mirrored from the server's withTimeout shed — when it fires,
   // this signal aborts so middleware awaiting a slow upstream is actually cancelled
@@ -558,7 +602,9 @@ export function createRequestHandler(
     // Edge middleware requires Next's sandbox, which only the pool runtime owns today. Do not
     // import the edge bundle as a Node module and do not stamp `none`: clear the whole internal
     // vocabulary and let the pool perform the complete resolution with its sandbox.
-    if (poolOnlyEdgeMiddleware) {
+    // During observed build skew the receiving build owns the entire decision,
+    // including any redirects. Do not run middleware before delegating.
+    if (poolOnlyEdgeMiddleware || (buildMismatch && (await buildMismatch()))) {
       return buildHeaderMutationResponse(
         [],
         [
@@ -645,7 +691,7 @@ export function createRequestHandler(
     // yet confirmed to have run (so the pool re-evaluates); `none` when there is no middleware.
     let mwEvaluated: MwEvaluated = retry?.mwEvaluated ?? (manifest.middleware ? "error" : "none");
 
-    const resolution = await resolveRoutes({
+    const resolution = await resolveRequest({
       url: resolveUrl,
       buildId: manifest.buildId,
       basePath: manifest.basePath,
@@ -655,9 +701,8 @@ export function createRequestHandler(
         },
       }),
       headers,
-      pathnames: manifest.pathnames,
+      pathnames: routePaths.paths,
       i18n: (manifest.i18n || undefined) as any,
-      routes: manifest.routeGraph,
       // The shared Node runtime seam owns shape discrimination and the measured load-bearing
       // invocation order. The pool's edge sandbox remains separate because this service only
       // executes Node middleware.
@@ -823,8 +868,9 @@ export function createRequestHandler(
 
     if (resolution.middlewareResponded && middlewareResponse != null) {
       const mwRes = middlewareResponse as Response;
-      const respHeaders = copyImmediateResponseHeaders(mwRes.headers);
-      const setCookies = mwRes.headers.getSetCookie();
+      const combined = mergeHeaders(resolution.resolvedHeaders, mwRes.headers)!;
+      const respHeaders = copyImmediateResponseHeaders(combined);
+      const setCookies = combined.getSetCookie();
       // N40: carry the body as BYTES, streamed with per-response + process-wide bounds and true
       // reader.cancel() on shedSignal abort so oversized or stalled middleware bodies cannot OOM
       // the routing-service pod or outlive the request timeout.
@@ -875,7 +921,7 @@ export function createRequestHandler(
       ? fallbackPathname
       : resolveOutputPathname({
           requestPathname: resolveUrl.pathname,
-          resolvedPathname: resolution.resolvedPathname,
+          resolvedPathname: routePaths.output(resolution.resolvedPathname),
           invocationTargetPathname: resolution.invocationTarget?.pathname,
           poolAssignments: manifest.poolAssignments,
         });
@@ -983,7 +1029,7 @@ export function createRequestHandler(
     const pool =
       lookupPool(
         manifest.poolAssignments,
-        resolution.resolvedPathname,
+        routePaths.output(resolution.resolvedPathname),
         resolution.invocationTarget?.pathname ?? fallbackPathname,
         i18nLocales,
       ) ?? "default";

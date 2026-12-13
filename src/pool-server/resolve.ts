@@ -23,6 +23,8 @@ import {
   prepareRequest,
   queryFromUrl,
   resolveOutputPathname,
+  routingPathnames,
+  routingPhases,
   resolveRscOutput,
   sanitizeRouteMatches,
   type MiddlewareMatcher,
@@ -83,6 +85,8 @@ export function createLocalResolver(
   // runs when the request matches. Absent → run always.
   middlewareMatchers?: MiddlewareMatcher[] | undefined,
 ) {
+  const routePaths = routingPathnames(manifest.pathnames);
+  const resolveRequest = routingPhases(manifest.routeGraph, resolveRoutes);
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
   return {
     async resolve(
@@ -140,15 +144,14 @@ export function createLocalResolver(
         return { kind: "error", status: 500 };
       }
 
-      const resolution = await resolveRoutes({
+      const resolution = await resolveRequest({
         url,
         buildId: manifest.buildId,
         basePath: manifest.basePath,
         requestBody,
         headers: routingHeaders,
-        pathnames: manifest.pathnames,
+        pathnames: routePaths.paths,
         i18n: (manifest.i18n as any) ?? undefined,
-        routes: manifest.routeGraph,
         // invokeMiddleware MUST always be a function — resolveRoutes calls it
         // unconditionally (no null guard). When no middleware exists, return empty result.
         invokeMiddleware:
@@ -282,7 +285,18 @@ export function createLocalResolver(
 
       // 2. Middleware short-circuit
       if (resolution.middlewareResponded && middlewareResponse) {
-        return { kind: "middleware-response", response: middlewareResponse };
+        const response = middlewareResponse as Response;
+        const headers = mergeHeaders(resolution.resolvedHeaders, response.headers);
+        return {
+          kind: "middleware-response",
+          response: resolution.resolvedHeaders
+            ? new Response(response.body, {
+                status: response.status,
+                statusText: response.statusText,
+                headers: headers!,
+              })
+            : response,
+        };
       }
 
       // 3. External rewrite
@@ -368,7 +382,7 @@ export function createLocalResolver(
       const i18nLocales = (manifest.i18n as any)?.locales as string[] | undefined;
       const pool = lookupPool(
         manifest.poolAssignments,
-        resolution.resolvedPathname,
+        routePaths.output(resolution.resolvedPathname),
         matchedPathname,
         i18nLocales,
       );
@@ -389,7 +403,7 @@ export function createLocalResolver(
       // each step. The edge used to hand-mirror this and had drifted.
       const baseMatchedPathname = resolveOutputPathname({
         requestPathname: url.pathname,
-        resolvedPathname: resolution.resolvedPathname,
+        resolvedPathname: routePaths.output(resolution.resolvedPathname),
         invocationTargetPathname: resolution.invocationTarget?.pathname,
         poolAssignments: manifest.poolAssignments,
       });
@@ -413,15 +427,8 @@ export function createLocalResolver(
       // non-rewrite behavior). Only set when it differs from the original
       // request so normal requests dispatch exactly as before.
       //
-      // A middleware/config rewrite is handled two ways depending on request
-      // kind. For a plain document request we override the handler URL
-      // (invokePath) so params/query render correctly. For an RSC request the
-      // routing already resolved the right handler+params (the flight renders
-      // correctly), but the client router needs the x-nextjs-rewritten-path /
-      // -query response headers to reconcile its URL state — without them
-      // router.query reflects the ORIGINAL request path. This is the core of
-      // "middleware rewrites work behind a CDN": the client-transition (flight)
-      // path must carry the rewrite signal, not just the direct render.
+      // Documents and dynamic Flight need the concrete rewrite destination in request metadata.
+      // Flight also needs the response signals below to reconcile client URL state.
       // ONE derivation with the ext_proc edge, which transports the same two values over
       // x-invoke-path / x-invoke-query (routing-common.ts computeRewriteInvocation). The pool
       // used to carry a hand-mirrored copy of this block plus private copies of every helper

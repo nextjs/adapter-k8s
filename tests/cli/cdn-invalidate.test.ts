@@ -318,6 +318,27 @@ describe("invalidateCdnBuildTag", () => {
     expect(invalidateCall(calls)).toBeUndefined();
   });
 
+  it.each([true, false])(
+    "uses recorded invalidation=%s over the opposite checkout policy",
+    async (invalidationEnabled) => {
+      writeFileSync(
+        path.join(dir, "cdn-invalidation.json"),
+        JSON.stringify({ invalidateOnDeploy: !invalidationEnabled }),
+      );
+      const { run, calls } = fakeRunner(happyRoutes);
+      await invalidateCdnBuildTag({
+        projectId: "proj-12345",
+        releaseName: "rel",
+        outputDir: dir,
+        buildId: "old42",
+        invalidationEnabled,
+        run,
+        log,
+      });
+      expect(Boolean(invalidateCall(calls))).toBe(invalidationEnabled);
+    },
+  );
+
   it("DEFAULTS ON when the sidecar is missing", async () => {
     const { run, calls } = fakeRunner(happyRoutes); // no sidecar written
     await invalidateCdnBuildTag({

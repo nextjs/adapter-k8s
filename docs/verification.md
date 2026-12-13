@@ -25,6 +25,391 @@ generated manifest uses inline regular-expression modifier groups. CI typechecks
 loads the CLI on 20.16, while the complete runtime unit suite stays on Node 24. Emitted images pin
 Node 24.
 
+## Next.js 16.5.1 compatibility
+
+On 2026-12-12, all five fixtures built locally on Node 24 with Next.js and
+`@next/routing` 16.5.1. The real-routing suite exercises both pool and routing-service
+resolution for the new combined document, RSC and segment route format.
+
+Local HTTP comparisons of staged pools with separate `next start` builds covered localized
+rewrites, Pages data requests, encoded catch-all parameters, Edge rewrites, middleware,
+POST bodies and RSC navigation. Two intentional differences remain.
+
+- An RSC request missing its `_rsc` query parameter gets an uncacheable response from
+  the adapter. Next.js redirected the request. The normal `?_rsc` request matched.
+- App Route handlers receive repeated destination query values from a rewrite. Next.js
+  exposed only the original request's query in the same fixture.
+
+This check used local processes. It did not exercise a Kubernetes cluster, CDN or the full
+upstream e2e suite. The older upstream results below retain their original version pins.
+
+### Reading pool-local results
+
+The Next.js 16.5.1 custom deploy script interface retrieves build logs once at startup.
+Three upstream suites also poll for runtime output. For the default local pool, the
+runner adds a Jest setup file that reads timestamped stdout and stderr from each
+fixture's own `.adapter-server.log`. It preserves the upstream assertions and timeouts.
+Custom deployment scripts and cluster runs use their own log handling.
+
+```sh
+NEXT_TEST_RETRIES=0 npm run test:e2e -- '(otel-span-end|on-request-error-render-scope|otel-middleware-trace)' v16.5.1
+```
+
+An active host span changes the expected trace tree. Next creates a `Next.request`
+root for middleware only when there is no active span context. The local pool can
+already have an HTTP or `adapter-k8s.pool.request` span. Check the captured parent
+IDs before treating a missing synthetic root as a lost request. The upstream deploy
+collector can wait six minutes per middleware variant for that root.
+
+The pool-only topology also omits the [Envoy compression sidecar](configuration.md#response-compression).
+Run compression checks through the proxy to verify the deployed response headers and body.
+
+### GKE live fixture run, 2026-12-13
+
+The Next.js 16.5.1 working tree based on `9262a00` ran on GKE Autopilot
+`1.35.8-gke.1796003`. The flagship fixture used its existing managed Gateway,
+traffic extension, Cloud CDN and legacy Memorystore instance. Kaniko built
+the generated Dockerfiles on K3s. We pushed both images to Artifact Registry
+and ran the CLI with `deploy --skip-build --skip-push --skip-cleanup` to keep
+the outgoing capacity available, then `rollback` twice.
+
+| Checkpoint   | State generation | Serving build           | HTTPS tests |
+| ------------ | ---------------: | ----------------------- | ----------: |
+| Deploy       |               75 | `bmxlyibd314a7a311`     |       30/30 |
+| Rollback     |               76 | `bmu7d6l5sc86c6874828e` |       30/30 |
+| Roll-forward |               77 | `bmxlyibd314a7a311`     |       30/30 |
+
+Each checkpoint verified the Service selector and compared the local state
+with the cluster ConfigMap. The public suite ran with
+`E2E_ASSERT_EDGE_DISPATCH=1`. Across the sequence, 996 sampled HTTPS requests
+to `/from-mw` returned the expected rewrite with no probe errors. Both pool
+replicas and both routing replicas matched the pushed digests after roll-forward.
+
+The four smaller live suites used separate ephemeral GKE pods with local Envoy
+and Valkey, staged build contexts and loopback port-forwards. Pages passed
+5/5, Edge 5/5, i18n rewrite 2/2 and Chromium interception 1/1. These exercise
+the deployed application runtime without the Google load balancer. The run
+reused existing cloud infrastructure, so fresh project provisioning, managed
+cache creation and registration of a new public domain remain separate checks.
+
+### Single-pod K3s checks
+
+Use an explicit kubectl context for a disposable namespace on an existing cluster.
+These commands run one upstream Next.js 16.5.1 fixture each with no retries.
+
+```sh
+npm run test:e2e:k3s -- k3s-lab rewrite
+npm run test:e2e:k3s -- k3s-lab compression
+npm run test:e2e:k3s -- k3s-lab revalidation
+```
+
+Replace `k3s-lab` with the intended context. Set `KUBECTL` to the executable path if
+the default shim cannot select a client. The harness requires Node 24, the local E2E
+prerequisites, tar, curl, and permission to create and remove a namespace, create a
+ConfigMap, NetworkPolicy and pod, wait for the pod, exec and port-forward. Use a node
+architecture compatible with the locally staged native dependencies.
+
+The runner stages the pool and routing service build contexts directly into a pod with
+Valkey and Envoy. A local port-forward reaches Envoy on port 8080. Envoy sends request
+headers to ext_proc over loopback HTTP/2 before forwarding to the pool. The runner
+compares Envoy counters before and after the test to require ext_proc replies and
+zero new failed streams. The compression check also requires gzip activity.
+
+The rewrite fixture exercises browser navigation through a locale-injecting proxy.
+The revalidation fixture is a diagnostic and currently exits nonzero. Its deploy
+assertions expect the previous page after regeneration fails. In the tested
+configuration, both K3s and `next start` returned HTTP 500 after `revalidatePath`
+invalidated the page and the new render encountered an unstable `Date.now()` call.
+
+The wrapper deletes its generated namespace on exit, including test failure. If the
+runner is forcibly killed, check the printed namespace on the named context. The pod
+has a 30-minute deadline. This topology omits image builds, Helm, external ingress,
+cross-pod networking, TLS and multi-replica behavior.
+
+### Multi-pod Helm check on K3s
+
+```sh
+npm run test:e2e:k3s -- k3s-lab helm
+```
+
+This runs the same browser rewrite fixture in a temporary namespace. In addition to
+the single-pod prerequisites, it needs Helm 3, OpenSSL, IPv4 pod networking, the
+Gateway API v1 CRDs, and permission to manage the release's namespaced resources.
+The cluster must allow server-side dry runs of Gateway and HTTPRoute objects.
+No GatewayClass, registry or public listener is required.
+
+The Helm post-renderer keeps the generated Services, selectors, manifests, secrets,
+pool compression sidecars and readiness probes. It fixes the pool at two replicas,
+starts one routing replica, and stages the traced contexts through init containers
+using a Node base image. It substitutes a namespace-local network policy with DNS
+egress and omits autoscaling and load-balancer drain hooks. A fourth pod runs
+Envoy, shared Valkey and the test observer.
+
+Kubernetes validates the Gateway and HTTPRoute with `--dry-run=server`. The test
+proxy reads the origin and routing Service references from the rendered HTTPRoute
+and EnvoyExtensionPolicy. It checks the single-host route bindings, then uses the
+loopback listener for the browser's localhost URL. The proxy verifies the routing
+Service DNS name against a temporary certificate for the HTTP/2 ext_proc connection.
+The browser-to-proxy and proxy-to-pool connections use HTTP.
+
+The check requires both pool replicas to answer `/readyz` from the proxy pod, a TLS
+handshake, and successful ext_proc replies after readiness. This covers the shared
+Service path and both replicas' reachability. It does not assert that browser requests
+were balanced across both replicas. Live Gateway controller reconciliation, external
+TLS, image packaging and rollout behavior remain separate checks. If the wrapper is
+forcibly killed, remove the printed test namespace on the specified context. The
+Deployments can outlive the proxy pod's deadline.
+
+### Live Envoy Gateway on K3s
+
+The optional lab setup uses Envoy Gateway 1.8.3 and the existing Gateway API
+v1.7 CRDs. On a fresh lab with those Gateway API CRDs and no Envoy Gateway
+installation, run the following from the repository root. This adds cluster-wide
+Envoy CRDs, RBAC and a non-default GatewayClass. The namespace selector limits
+watched inputs. It does not scope the controller's RBAC.
+
+```bash
+set -euo pipefail
+lab() { kubectl --context=k3s-lab "$@"; }
+work=$(mktemp -d)
+helm pull oci://docker.io/envoyproxy/gateway-helm --version 1.8.3 --untar --untardir "$work"
+lab create namespace adapter-eg-system
+lab label namespace adapter-eg-system adapter-k8s.dev/gateway=lab
+lab create -f "$work/gateway-helm/charts/crds/crds/generated"
+lab wait --for=condition=Established crd/envoyproxies.gateway.envoyproxy.io --timeout=60s
+helm --kube-context k3s-lab install adapter-eg "$work/gateway-helm" --skip-crds \
+  --namespace adapter-eg-system -f scripts/k3s/controller.yaml --wait --timeout 3m
+lab create -f scripts/k3s/gateway-class.yaml
+lab wait --for=condition=Accepted gatewayclass/adapter-lab --timeout=90s
+```
+
+For subsequent tests, label the disposable app namespace
+`adapter-k8s.dev/gateway=lab` before deploying. Configure `gatewayApiExposure` with
+`className: "adapter-lab"`, one TLS hostname and a matching `tlsSecretName`.
+Allow ingress from pods labeled `app.kubernetes.io/name=envoy` in
+`adapter-eg-system`. Set `envoyNativeRouting({ gatewayClassName: "adapter-lab", controllerName: "adapter-k8s.dev/lab-gateway" })`.
+After deploying the generated chart, check the live HTTPS configuration with
+the app namespace and Helm release name in `ns` and `release`.
+
+```bash
+kubectl --context=k3s-lab wait --for=condition=Accepted gatewayclass/adapter-lab --timeout=90s
+kubectl --context=k3s-lab -n "$ns" get gateway,httproute,envoyextensionpolicy,clienttrafficpolicy -o json |
+  node scripts/k3s/check-gateway.mjs "$release"
+```
+
+The checker requires current-generation status for both listeners, the redirect,
+the HTTPS route and both Envoy policies. Run it again after cutover and rollback.
+Changes to a referenced certificate or Service can leave the Gateway generation
+unchanged. Verify the data path separately through the ClusterIP proxy. Forward its ports from
+`adapter-eg-system` to loopback and preserve the TLS hostname with curl.
+
+```bash
+# In another terminal, set proxy to the generated Envoy Service name.
+kubectl --context=k3s-lab -n adapter-eg-system port-forward --address 127.0.0.1 \
+  "svc/$proxy" 18080:80 18443:443
+# For the lab fixture with proxy rewrite /visit -> /lab
+curl --noproxy '*' -i --connect-to next.lab.test::127.0.0.1:18080 http://next.lab.test/visit
+curl --noproxy '*' -i --connect-to next.lab.test::127.0.0.1:18443 --cacert "$ca" https://next.lab.test/visit
+```
+
+On 2026-12-13, Next.js 16.5.1 returned the expected 301 redirect. All 685
+HTTP/2 samples through the rewrite returned 200 with the expected proxy header,
+build ID and pod identity (329 blue, 45 green, 311 restored blue). Both replicas
+of each build served requests. Envoy reported zero failed ext_proc streams over
+h2c. The test used digest-pinned images from the generated Dockerfiles, a
+node-local registry and a Helm post-renderer to retain blue and pin the app
+workloads to one node. We switched the two Service selectors manually after
+readiness and restored the original Helm revision. CLI deploy state, public
+DNS, public load balancing and multi-node image distribution remain untested
+by this check.
+
+Delete the disposable Gateway before removing the app namespace so the controller
+can clean up its proxy. Keep the controller and class for subsequent tests.
+
+### Multi-node CLI lifecycle on k3s-lab
+
+Use the controller setup above. This command expects a workstation outside the
+cluster with kubectl, Helm, crane, OpenSSL, tar and HTTP/2-capable curl on PATH.
+Set `KUBECTL` to the absolute binary path if a version manager shadows kubectl.
+Run from the repository root with the test dependencies installed.
+
+```bash
+# Optional if crane is missing and Go is available
+go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+export PATH="$(go env GOPATH)/bin:$PATH"
+
+npm run build
+npm run test:e2e:k3s:lifecycle -- k3s-lab
+```
+
+The harness requires the explicit lab context, verifies the kube-system UID and
+uses a temporary kubeconfig overlay. It creates a disposable namespace, an
+internal registry and a loopback host port relay on each eligible Linux/amd64
+node. It requires at least two schedulable nodes, NetworkPolicy support and
+permission to create those resources. Run one copy at a time on this lab.
+Kaniko builds the generated Dockerfiles in the cluster. The default test runs
+`deploy --skip-build --skip-push` twice and `rollback` once. The CLI resolves
+image digests using crane. No local container daemon is required.
+
+The test compares the cluster and local deploy state, checks increasing
+generations, validates both active selectors and matches running container
+image IDs against the builder digests on each rollout. It checks Gateway status
+and samples HTTPS through a local port-forward during promotion and rollback.
+Each request carries a fresh UUID. The fixture's proxy reports each execution
+to a separate pod in the test namespace so draining app pods cannot take the
+observations with them. The harness matches the counter log to the client
+samples and fails on missing events, unknown IDs or repeats within one tier.
+It reports cross-tier execution separately because local resolution is required
+when the pool cannot verify the routing decision.
+Allow several minutes for the final pod termination grace periods. If the
+process is killed without running its exit trap, delete only the printed
+`adapter-cli-…` namespace on `k3s-lab`.
+
+On 2026-12-13 the CLI completed blue deploy, green deploy and rollback on
+K3s v1.37.3 with Next.js 16.5.1 and Envoy Gateway 1.8.3. Local and cluster state
+agreed at generations 1, 2 and 3. Both the routing service and the pool ran
+the expected images on at least two nodes at each checkpoint. The outgoing
+pool's desired replica count reached zero after each switch. All 718 sampled
+HTTP/2 requests passed, with the observed sequence blue → green → blue.
+In a follow-up run with the counter, all 710 requests passed. Of those, 478 ran
+middleware only at the edge and 232 ran it at both the edge and the pool.
+None ran only at the pool or twice within one tier. The counter adds a network
+round trip per execution. These counts describe one K3s rollout and do not
+estimate the frequency on GKE.
+
+To test the same application with routing in the origin, run
+`npm run test:e2e:k3s:lifecycle -- k3s-lab portable`. This mode uses
+`portableRouting()` with the same Gateway, TLS, two-replica pool, proxy
+rewrite and request counter. It checks both routes, rejects native routing
+policies and a routing Deployment, and requires a single pool execution
+for every monitored request. On 2026-12-13 the portable run verified
+blue → green → blue at generations 1, 2 and 3. All 322 HTTP/2 requests
+returned the expected rewrite and reported one pool execution each.
+The native and portable runs sampled different numbers of requests because
+portable mode has no routing Deployment to roll out. This experiment covers
+a single-pool rewrite and does not establish exactly-once delivery for retries
+or multi-pool requests.
+
+The default native run now exercises automatic build mismatch handling.
+The harness requires evidence of pool execution and ten consecutive edge
+responses after each rollout. It reports cross-tier duplicates separately.
+On 2026-12-13, all 1,162 requests passed. The counter recorded 553 edge-only
+and 609 pool-only requests. No request ID appeared twice. The monitoring
+window includes the wait for the projected build ID to refresh, so the totals
+and proportions are specific to this run.
+
+During the same experiment, separate samples of ready pods and EndpointSlices
+showed both builds behind the routing Service while both builds had ready
+pool pods. The active origin and pool Services still exposed only the outgoing
+pool build in 21 such samples during promotion and 21 during rollback. These
+observations show why checking for a healthy same-build peer cannot guarantee
+the destination of a request. The experiment did not cover GKE backend overlap
+or an old routing pod continuing to receive requests after the selector switch.
+
+The fixture's public DNS list is empty. TLS verification uses the test CA and
+Gateway hostname. The CLI's local container build and push path, public DNS
+and a public load balancer are outside this test.
+
+### Cutover failure tests
+
+These optional K3s modes each add a failed green deploy before the normal
+promotion and rollback. Each mode edits a generated template only in the
+temporary app. The CLI must hit the expected Deployment's progress deadline.
+
+```bash
+npm run test:e2e:k3s:lifecycle -- k3s-lab stall-pool
+npm run test:e2e:k3s:lifecycle -- k3s-lab stall-routing
+npm run test:e2e:k3s:lifecycle -- k3s-lab stall-partial
+```
+
+- `stall-pool` adds a readiness gate with no controller. The test checks that
+  the containers are healthy but the pods are waiting on that gate.
+- `stall-routing` sets the incoming routing image to an absent digest in the
+  disposable registry. The test checks for a pull failure for that digest.
+- `stall-partial` allows only the first green routing replica to pass readiness
+  after both green app replicas are ready. The second routing replica remains
+  unready. The monitor compares the middleware build with the responding app
+  build on each request.
+
+Before retrying, the harness compares the local state with its pre-fault copy
+and the cluster ConfigMap, checks both Service selectors, verifies blue's
+running image digests, and rejects any probe that failed or reached green.
+It restores the original template and retries the same build without
+rebuilding the images. The controller's 50-second progress deadline can
+expire well before the CLI's overall rollout wait budget.
+
+On 2026-12-13 the stalled pool left blue serving at generation 1. Retry
+promoted green at generation 2 and rollback restored blue at generation 3.
+All 1,059 rewrite probes succeeded.
+
+Both routing faults followed the same generation sequence with two healthy
+green app replicas. In the missing-image run, Kubernetes reported two ready
+routing replicas while the incoming pod was in `ImagePullBackOff`. Both
+ready replicas belonged to blue. The partial run had only one ready green
+routing replica. Neither fault admitted green app traffic before the retry.
+
+| Routing fault     | Successful rewrites | Edge only | Pool only | Revision mismatches | Duplicate executions |
+| ----------------- | ------------------: | --------: | --------: | ------------------: | -------------------: |
+| Missing image     |               1,525 |     1,020 |       505 |                   0 |                    0 |
+| Partial readiness |               1,710 |     1,016 |       694 |                   0 |                    0 |
+
+Counts span the failed deployment, successful retry and rollback. Each
+monitored response identified the same build in middleware and the handler.
+These observations apply to the single-pool fixture and its sampled requests.
+
+The separate GKE sandbox test evicted one incoming replica through the
+Kubernetes Eviction API during a rollback. We verified the live warmup
+annotation, the pod UID, and two ready replicas in each build before eviction.
+The CLI aborted, restored the routing tier and original selector, removed
+temporary labels and the recovery annotation, and left generation 77 unchanged.
+Both builds retained capacity for retry. The first post-abort suite passed
+29/30. One rewrite returned the expected body but its middleware marker
+identified the pool. The strict rerun passed 30/30 and 100 subsequent targeted
+requests reported the edge. We also observed pool execution during a normal
+rollback while the routing service and pools were switching builds. The per-tier
+marker is needed to distinguish that fallback from an edge rewrite.
+
+The retry with the additional final pod check committed generation 78 on
+rollback and 79 on roll-forward. Both strict suites passed 30/30. Across
+the failed rollback, retry and roll-forward, all 1,169 public HTTPS probes
+to `/from-mw` returned the expected rewrite. A separate sample taken during
+the retry and roll-forward counted 262 edge markers and 81 pool markers,
+ending with 48 consecutive edge markers. These were separate requests at
+different sampling intervals. They cannot establish a fleet-wide fallback
+rate or how many times middleware ran for a particular request.
+
+The live eviction occurred during warmup. Fake-clock tests in
+`tests/cutover/service-selector.test.ts` cover the narrower timing cases
+where a pod disappears during the last health read or a successful health
+response arrives after the deadline.
+
+### Interrupted rollback on GKE
+
+On 2026-12-13 the sandbox rollback CLI received SIGKILL after the live Service
+showed the expected overlap selector and recovery annotation. The next rollback
+refused the unfinished warm-up. Cluster and local state still matched at
+generation 79. Both builds had two ready, labelled replicas. Recovery was
+manual using the [conditional restore procedure](lifecycle.md). The Service
+selector was restored from a pre-test snapshot and all four temporary pod
+labels were removed.
+
+The retry committed generation 80 and the roll-forward committed generation 81.
+Both passed all 30 flagship tests with strict edge dispatch enabled. All 741
+public HTTPS probes to `/from-mw` returned the expected rewrite across the
+experiment. Two ready pool replicas and two ready routing replicas matched
+the original image digests. The separate case where Kubernetes applies a
+final selector patch and its response is lost was simulated in
+`tests/cutover/service-selector.test.ts`.
+
+A second SIGKILL experiment exercised `rollback --resume-warmup` on the
+same single-pool sandbox at generation 81. The CLI resumed using the label
+from the interrupted Service without a manual patch. The rollback committed
+generation 82 and the roll-forward committed generation 83. Both strict
+suites passed 30/30 and all 731 public rewrite probes succeeded. Replaying
+the old label failed and left generation 83 unchanged. The original Service
+UID and selector matched the pre-test snapshot, and no recovery marker or
+temporary pod label remained.
+
 The remaining sections preserve the available historical receipts and explain what each layer cannot observe.
 Kubernetes 1.33 is a technical schema floor, not a security-lifecycle claim: upstream ended support
 for 1.33 on 2026-06-28. The k3s 1.30.6 deployment below is useful historical evidence, but it
@@ -153,7 +538,7 @@ topology).
 
 The layer that finds what the others structurally cannot.
 
-- **GKE**: the current live suite contains 29 tests: 27 run by default and two stronger edge-dispatch assertions require `E2E_ASSERT_EDGE_DISPATCH=1`. The dated 2026-07-29 receipt above covered 26 checks; it is not evidence for tests added afterwards. This layer exercises deploy → rollback → roll-forward across the full request path, CDN behavior, and cutover mechanics. Illustrative of why it exists: a run caught a rollback that named a manifest snapshot after the wrong build—surfaced only because the routing pod refuses to start on a manifest that does not match its own image. No lower layer runs a real rollback against a real routing rollout.
+- **GKE**: the flagship HTTPS suite contains 30 tests. Of these, 28 run by default and two stronger edge-dispatch assertions require `E2E_ASSERT_EDGE_DISPATCH=1`. The dated 2026-07-29 receipt above covered 26 checks; it is not evidence for tests added afterwards. This layer exercises deploy → rollback → roll-forward across the full request path, CDN behavior, and cutover mechanics. Illustrative of why it exists: a run caught a rollback that named a manifest snapshot after the wrong build—surfaced only because the routing pod refuses to start on a manifest that does not match its own image. The K3s lifecycle harness also exercises a routing rollout and rollback. Only the GKE run verifies Google backend health and Cloud CDN invalidation.
 - **Generic provider**: the historical live receipts used the legacy `provider.generic` spelling, which compiled through the same target components but did not directly prove a user-authored `defineTarget(...)` contract. They covered k3s (k3d, k3s v1.30.6) and a Scaleway managed cluster—3× **arm64** nodes, **Cilium**, Kubernetes v1.36.1, Envoy Gateway v1.5.4—using the routing-service image unchanged from the GKE build. On both, the public request path returned `200 / 200 / 200 / 404` for `/`, `/ssr`, `/api/hello`, `/nope` with `x-mw-executed` present, proving middleware ran **at the edge** through `EnvoyExtensionPolicy` rather than in the pool. Two properties can only be checked here:
   - **NetworkPolicy is enforced, not merely accepted.** A pool pod attempting `routing-service:8443`—the unauthenticated routing endpoint that can issue a valid dispatch proof for a caller-chosen request—was refused on both clusters (`ECONNREFUSED` on k3s, timeout on Cilium). Some CNIs accept policy objects and ignore them, which would make the whole in-cluster h2c posture decorative.
   - **Fail-closed is real.** With the routing service scaled to zero, requests returned 500 rather than being delivered with middleware silently skipped.
@@ -186,6 +571,15 @@ The specific behaviors the architecture exists to get right, each confirmed agai
   checks in both cutover directions. The baseline without retention remains red.
   This comparison switches a loopback proxy
   between production builds; it does not verify Kubernetes, Envoy, or CDN behavior.
+- **Native routing during GKE promotion.** On December 13, 2026, an upgrade
+  from state without a projected build ID served 341 successful middleware
+  rewrites during deployment and verification. Final response headers identified
+  182 pool and 159 edge responses. All 86 denial probes returned the expected
+  403 and body. These headers identify the final tier only. The K3s fixture
+  above counts individual middleware executions. Both app replicas and both
+  routing replicas matched the published image digests. The active selector,
+  cluster state and local state agreed at generation 84. All 30 deployed
+  fixture tests passed with edge dispatch required.
 - **Previous-build retention on live GKE.** A three-build run on September 17, 2026
   exercised promotion, rollback, and superseded-build cleanup with middleware, the middle
   cache, Envoy compression, and Cloud CDN enabled. All 61,824 continuous public probes

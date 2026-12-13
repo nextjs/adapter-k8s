@@ -177,6 +177,13 @@ func (w *progressDeadlineWriter) setDeadline() {
 }
 
 func (w *progressDeadlineWriter) WriteHeader(status int) {
+	// ServeContent can turn a successful handoff into a 412 or 416 after
+	// Node has supplied the asset's freshness policy. Preserve Content-Range
+	// for 416, but never advertise the asset's lifetime on the error.
+	if status >= 400 {
+		clearErrorHeaders(w.Header())
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.setDeadline()
 	w.ResponseWriter.WriteHeader(status)
 }
@@ -212,13 +219,11 @@ func (c *fileCache) serve(w http.ResponseWriter, r *http.Request, id string) {
 		http.Error(w, "Asset capacity exhausted", http.StatusServiceUnavailable)
 		return
 	}
-	var target http.ResponseWriter = w
+	rc := http.NewResponseController(w)
+	target := &progressDeadlineWriter{ResponseWriter: w, rc: rc, timeout: c.writeTimeout}
 	if c.writeTimeout > 0 {
-		rc := http.NewResponseController(w)
-		pw := &progressDeadlineWriter{ResponseWriter: w, rc: rc, timeout: c.writeTimeout}
-		target = pw
 		defer func() {
-			pw.setDeadline()
+			target.setDeadline()
 			_ = rc.Flush()
 			// Clear the write deadline before returning so subsequent keep-alive
 			// requests on this connection (SSE, WebSockets) do not inherit it.

@@ -41,6 +41,7 @@ function writeStagedDir(): { dir: string; configDir: string } {
   writeFileSync(path.join(dir, "public", "probe.txt"), "probe body");
   writeFileSync(path.join(dir, "public", "mw-probe.txt"), "mw probe body");
   writeFileSync(path.join(dir, "public", "mw-stale.txt"), "mw stale body");
+  writeFileSync(path.join(dir, "public", "cold.bin"), Buffer.alloc(512 * 1024 + 1, 7));
   writeFileSync(path.join(dir, "public", "stale.txt"), "stale body");
 
   // Middleware-covered handler that claims a cacheable policy of its own — the forced
@@ -343,6 +344,25 @@ describe("pool-server response cache-control precedence", () => {
   // NEITHER Content-Length NOR Transfer-Encoding, so HEAD reported no size at all where
   // `next start` sends the real one (measured: `Content-Length: 13` for a public file, 309404
   // for a build chunk). This is the same bug the image optimizer fixed and never propagated.
+  it("keeps large disk fallback HEAD metadata-only until GET primes its validator", async () => {
+    const url = `http://127.0.0.1:${port}/cold.bin`;
+    const cold = await fetch(url, { method: "HEAD" });
+    expect(cold.status).toBe(200);
+    expect(cold.headers.get("content-length")).toBe(String(512 * 1024 + 1));
+    expect(cold.headers.get("etag")).toBeNull();
+    const get = await fetch(url);
+    expect(Buffer.from(await get.arrayBuffer()).equals(Buffer.alloc(512 * 1024 + 1, 7))).toBe(true);
+    const etag = get.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const warm = await fetch(url, { method: "HEAD" });
+    expect(warm.headers.get("etag")).toBe(etag);
+    const conditional = await fetch(url, {
+      method: "HEAD",
+      headers: { "if-none-match": `W/${etag}` },
+    });
+    expect(conditional.status).toBe(304);
+  });
+
   it("HEAD on the public-file disk last resort reports Content-Length and no body", async () => {
     const res = await fetch(`http://127.0.0.1:${port}/stale.txt`, { method: "HEAD" });
     expect(res.status).toBe(200);
@@ -397,6 +417,29 @@ describe("pool-server response cache-control precedence", () => {
     expect(res.headers.get("x-custom-resolved")).toBe("1");
     // Still cacheable → still deploy-tagged.
     expect(res.headers.get("cache-tag")).toBe(BUILD_TAG);
+  });
+
+  it("uses the resolved mixed-case ETag for GET and conditional HEAD even after priming the disk digest", async () => {
+    const url = `http://127.0.0.1:${port}/stale.txt`;
+    const prime = await fetch(url);
+    await prime.arrayBuffer();
+    const headers = {
+      "x-output-id": "/stale.txt",
+      "x-mw-evaluated": "skip-nomatch",
+      "x-resolved-headers": JSON.stringify({ ETag: '"resolved"' }),
+    };
+    const get = await fetch(url, {
+      headers: { ...headers, "if-none-match": prime.headers.get("etag")! },
+    });
+    expect(get.status).toBe(200);
+    expect(get.headers.get("etag")).toBe('"resolved"');
+    expect(await get.text()).toBe("stale body");
+    const head = await fetch(url, {
+      method: "HEAD",
+      headers: { ...headers, "if-none-match": 'W/"resolved"' },
+    });
+    expect(head.status).toBe(304);
+    expect(head.headers.get("etag")).toBe('"resolved"');
   });
 
   // ---- Fix 2: explicit app cache-control beats the forced middleware no-cache ----
@@ -602,6 +645,23 @@ describe("pool-server response cache-control precedence", () => {
   // served `public, max-age=3600` WITH a deploy cache-tag — a cacheable, tagged entry.
   // Hash inputs and expectations are the recorded `next start` values; the derivation itself is
   // proven in tests/routing-common.rsc-cache-busting.test.ts.
+
+  it("keeps a verified draft response out of shared caches", async () => {
+    const previous = process.env.__NEXT_PREVIEW_MODE_ID;
+    process.env.__NEXT_PREVIEW_MODE_ID = "test-preview";
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/mw-covered`, {
+        headers: { cookie: "__prerender_bypass=test-preview" },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toContain("private");
+      expect(res.headers.get("cache-control")).toContain("no-store");
+      expect(res.headers.get("cache-tag")).toBeNull();
+    } finally {
+      if (previous === undefined) delete process.env.__NEXT_PREVIEW_MODE_ID;
+      else process.env.__NEXT_PREVIEW_MODE_ID = previous;
+    }
+  });
 
   it("an RSC request with NO _rsc gets no-store and loses its cache tag", async () => {
     const res = await fetch(`http://127.0.0.1:${port}/probe.txt`, { headers: { rsc: "1" } });

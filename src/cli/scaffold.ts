@@ -74,6 +74,8 @@ export function generateInfrastructureJson(config: InfrastructureConfig): string
       gatewayName: config.gatewayName,
       routeExtensionName: config.routeExtensionName,
       releaseName: config.releaseName,
+      // GKE init creates this cluster. Cache ownership requires the same identity at deploy and destroy.
+      clusterName: `${config.releaseName}-cluster`,
       namespace: config.namespace ?? K8S_NAMESPACE,
     },
     null,

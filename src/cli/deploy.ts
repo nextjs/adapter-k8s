@@ -70,7 +70,7 @@ import {
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 import { sanitizeForTerminal } from "./terminal.js";
-import { syncRetentionCleanupScaleTargets } from "../cutover/retention-expiry.js";
+import { chartScaling, invalidationRequested } from "./build-policy.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { parsePoolImageLayout } from "../pool-image-layout.js";
 // GitOps PR1: the pipeline-safe steps (A2 fingerprints, A6/A7 image build/push, A8 digest
@@ -1132,6 +1132,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     deployNamespace: namespace,
   });
   assertDeployablePoolTopology(pools, defaultPool);
+  const scaling = chartScaling(outputDir, buildId, pools);
 
   // 0. Ensure kubectl is pointing at the right cluster.
   //
@@ -1965,15 +1966,6 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // more specific "collides with the currently-serving build" diagnosis.
   assertNoSelfNameCollision(releaseName, pools, buildId);
 
-  const retentionScaleTargets =
-    previousBuildId &&
-    previousBuildId !== buildId &&
-    previousPools.length > 0 &&
-    existsSync(path.join(outputDir, "chart", "templates", "retention-cleanup.yaml"))
-      ? previousPools.map(
-          (pool) => poolResourceNames(releaseName, pool, previousBuildId).deployment,
-        )
-      : undefined;
   const overridesFile = path.join(projectDir, ".k8s-adapter", "helm", "values.override.yaml");
   const helmArgsBase = {
     releaseName,
@@ -2538,29 +2530,14 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
           hasEnvoyExtensionPolicy: existsSync(
             path.join(outputDir, "chart", "templates", "envoy-extension-policy.yaml"),
           ),
-          cdnEnabled: chartHasCdn,
+          cdnEnabled: chartHasCdn && invalidationRequested(outputDir),
+          ...(scaling ? { scaling } : {}),
         },
         { restoreEdgeToPreviousBuild, edgeStatusLines },
       );
     } catch (err) {
       if (err instanceof CutoverExitError) process.exit(err.code);
       throw err;
-    }
-    // CWE-266 (M2): now that traffic has cut over and state is committed, arm the
-    // retention-cleanup Role's `deployments/scale` `resourceNames` strictly for the parked
-    // previous build (never live production).
-    if (!skipCleanup && retentionScaleTargets && retentionScaleTargets.length > 0) {
-      const syncStatus = await syncRetentionCleanupScaleTargets({
-        releaseName,
-        namespace,
-        scaleTargets: retentionScaleTargets,
-      });
-      if (syncStatus === "failed") {
-        console.warn(
-          `  ! Warning: could not update retention-cleanup Role scaleTargets for parked build ` +
-            `${previousBuildId}; expired standby scale-down will skip until RBAC is reconciled.`,
-        );
-      }
     }
   }
 

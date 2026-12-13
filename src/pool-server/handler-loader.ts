@@ -163,6 +163,20 @@ export function resolveUpgradeHandlerExport(
   return undefined;
 }
 
+function routeModuleOf(module: LoadedModule) {
+  type RouteModuleish = {
+    getResponseCache?: (req: unknown) => unknown;
+    cacheOwner?: ResponseCacheOwner;
+  };
+  const candidates = module as {
+    routeModule?: RouteModuleish;
+    default?: { routeModule?: RouteModuleish };
+  };
+  // The template exports `routeModule` at top level; some bundlings put the real exports
+  // on `default`. Older artifacts without this route-module contract have nothing to un-latch.
+  return candidates.routeModule ?? candidates.default?.routeModule;
+}
+
 /**
  * Un-latch the route module's ResponseCache mode (the rdc stale-forever root cause):
  * `RouteModule.getResponseCache` lazily constructs `new ResponseCache(minimalMode)` ONCE
@@ -181,17 +195,7 @@ function unlatchResponseCache(
   responseCacheCtor: () => new (minimalMode: boolean, owner?: ResponseCacheOwner) => unknown,
   rscHeader: string,
 ): void {
-  type RouteModuleish = {
-    getResponseCache?: (req: unknown) => unknown;
-    cacheOwner?: ResponseCacheOwner;
-  };
-  const candidates = module as {
-    routeModule?: RouteModuleish;
-    default?: { routeModule?: RouteModuleish };
-  };
-  // The template exports `routeModule` at top level; some bundlings put the real exports
-  // on `default`. Older artifacts without this route-module contract have nothing to un-latch.
-  const rm = candidates.routeModule ?? candidates.default?.routeModule;
+  const rm = routeModuleOf(module);
   if (!rm || typeof rm.getResponseCache !== "function") return;
   const META = Symbol.for("NextInternalRequestMeta");
   const perMode = new Map<boolean, unknown>();
@@ -333,6 +337,9 @@ export function createHandlerLoader(
   // Cache the imported module rather than only its HTTP handler. HTTP and WebSocket dispatch are
   // two entrypoints on the SAME generated route module and must share initialization, module state,
   // route-wide WebSocket peer tracking, and the ResponseCache patch below.
+  let routeKey:
+    | typeof import("next/dist/server/lib/route-cache-key.js").getRouteCacheKey
+    | undefined;
   const moduleCache = new Map<string, Promise<LoadedModule>>();
   const handlerCache = new Map<string, Promise<ArtifactRouteHandler>>();
 
@@ -380,6 +387,22 @@ export function createHandlerLoader(
   }
 
   return {
+    // Read the same identity that Next uses for writes. App groups and slots cannot
+    // be inferred from the public pathname. Never retry an owner miss under a raw key.
+    async storedKey(outputId: string, pathname: string): Promise<string> {
+      const owner = routeModuleOf(await loadModuleForOutput(outputId))?.cacheOwner;
+      if (!owner) return pathname === "/" ? "/index" : pathname;
+      if (!routeKey) {
+        const req = createRequire(path.resolve(process.cwd(), "package.json"));
+        routeKey = (
+          req(
+            "next/dist/server/lib/route-cache-key",
+          ) as typeof import("next/dist/server/lib/route-cache-key.js")
+        ).getRouteCacheKey;
+      }
+      return routeKey(pathname, owner);
+    },
+
     async load(outputId: string): Promise<ArtifactRouteHandler> {
       const cached = handlerCache.get(outputId);
       if (cached) return cached;

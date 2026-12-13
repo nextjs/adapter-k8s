@@ -944,6 +944,28 @@ describe("createLocalResolver", () => {
     }
   });
 
+  it.each([undefined, "/blog/article", "/blog/$nxtPslug", "/blog/%24nxtPslug"])(
+    "does not invent a Flight invocation path for a query-only or unresolved target %s",
+    async (pathname) => {
+      const manifest = makeManifest();
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/blog/[slug]",
+        invocationTarget: { ...(pathname ? { pathname } : {}), query: { view: "compact" } },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      const result = await createLocalResolver(manifest).resolve(
+        new URL("http://localhost/blog/article"),
+        new Headers({ rsc: "1" }),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      expect(result.kind).toBe("route");
+      if (result.kind === "route") {
+        expect(result.invokePath).toBeUndefined();
+        expect(result.invocationQuery).toEqual({ view: "compact" });
+      }
+    },
+  );
+
   it("emits x-nextjs-rewritten-path/-query for an RSC middleware rewrite", async () => {
     const manifest = makeManifest();
     // rsc config so isRscReq is detected from the header.

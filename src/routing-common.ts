@@ -1147,7 +1147,14 @@ function stripInlineFlagGroupsForAnalysis(pattern: string): {
 const NEXT_MW_DATA_PREFIX_RE =
   /^(\^(?:\\\/[^(?*+[\]{}|\\]+)*)\(\?:\\\/\(_next\\\/data\\\/\[\^\/\]\{1,\}\)\)\?/;
 const NEXT_MW_SUFFIX = "(\\.json|\\.rsc|\\.segments\\/.+\\.segment\\.rsc)?[\\/#\\?]?$";
-const NEXT_RSC_SUFFIX = "(?:\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$";
+// Next 16.5 uses positional captures. With collapseAdapterRoutes the
+// empty alternative represents an ordinary document. Keep the captures
+// intact at runtime since the emitted destination refers to their positions.
+const NEXT_RSC_SUFFIXES = [
+  "(?:\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+  "(\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+  "(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+];
 const NEXT_STATIC_ONMATCH_RE =
   /^(\/[A-Za-z0-9._-]+)*\/_next\/static\/\(\?:\[\^\/\]\+\/pages\|pages\|chunks\|immutable\|runtime\|css\|image\|media\|[^()]+\)\/\.\+$/;
 // Next.js built-in `trailingSlash: true` redirects:
@@ -1219,8 +1226,9 @@ function normalizeNextSourceRegexForAnalysis(pattern: string): string {
   s = s.replace(NEXT_OPTIONAL_SLASH_PREFIX_RE, "$1");
   if (s.endsWith(NEXT_MW_SUFFIX)) {
     s = `${s.slice(0, -NEXT_MW_SUFFIX.length)}$`;
-  } else if (s.endsWith(NEXT_RSC_SUFFIX)) {
-    s = `${s.slice(0, -NEXT_RSC_SUFFIX.length)}$`;
+  } else {
+    const suffix = NEXT_RSC_SUFFIXES.find((candidate) => s.endsWith(candidate));
+    if (suffix) s = `${s.slice(0, -suffix.length)}$`;
   }
   // Linear path-to-regexp catch-all segments: each repetition starts with literal `/`, which is
   // disjoint from `[^/#?]` and `[^/]`, so matching is deterministic O(n).
@@ -1445,6 +1453,27 @@ export function middlewareMayCoverPath(
   return false;
 }
 
+// @next/routing compares URL.pathname verbatim, including afterFiles destinations.
+// Keep the URL representation through invocation, but select pools and outputs
+// with the exact manifest identity. Literal %20 and a space must stay distinct.
+export function routingPathnames(pathnames: string[]) {
+  const outputs = new Map<string, string>();
+  const paths = pathnames.map((pathname) => {
+    const wire = encodeURI(pathname)
+      .replace(/%5B/gi, "[")
+      .replace(/%5D/gi, "]")
+      .replace(/%25(2f|23|3f|5c)/gi, "%$1");
+    if (wire !== pathname) outputs.set(wire, pathname);
+    return wire;
+  });
+  return {
+    paths,
+    output(pathname: string | undefined) {
+      return pathname === undefined ? undefined : (outputs.get(pathname) ?? pathname);
+    },
+  };
+}
+
 // Strip basePath only at a segment boundary — "/docsy" must NOT be treated as
 // under basePath "/docs" (upstream requires `p === base || p.startsWith(base + "/")`).
 export function stripBasePath(pathname: string, basePath: string): string {
@@ -1490,18 +1519,23 @@ export function templateOutputCandidates(pathname: string, outputIds: string[]):
     const re = new RegExp(`^${pattern}/?$`);
     if (paths.some((c) => re.test(c))) matches.push(id);
   }
-  // Prefer more specific templates: catch-alls are less specific than single
-  // dynamic segments, which are less specific than literals.
-  const weight = (id: string) => (id.match(/\[/g)?.length ?? 0) + (id.includes("...") ? 10 : 0);
-  // N9: tie-break on literal segments, most-literal first. i18n expands one Pages route
-  // into one output per locale, so `/en-US` matches BOTH `/[[...slug]]` and
-  // `/en-US/[[...slug]]` at identical weight — a stable sort then picked whichever came
-  // first in the manifest, and feeding the locale-prefixed concrete path to the
-  // UNPREFIXED template turned the locale into the first catch-all param (`/` rendered
-  // with slug ["en-US"], and locale-prefixed index rewrites 404'd on fallback:false).
-  const literalSegments = (id: string) =>
-    id.split("/").filter((seg) => seg && !seg.includes("[")).length;
-  return matches.sort((a, b) => weight(a) - weight(b) || literalSegments(b) - literalSegments(a));
+  // Compare at the first differing segment, as Next's route tree does.
+  // N9: a literal locale beats a bare catch-all. Likewise /optional/[[...parts]]
+  // owns /optional even if a global /[slug] also matches that concrete seed.
+  function rank(segment: string) {
+    if (segment.startsWith("[[...")) return 3;
+    if (segment.startsWith("[...")) return 2;
+    return segment.startsWith("[") ? 1 : 0;
+  }
+  return matches.sort((a, b) => {
+    const left = a.split("/");
+    const right = b.split("/");
+    for (let i = 1; i < Math.min(left.length, right.length); i++) {
+      const delta = rank(left[i]!) - rank(right[i]!);
+      if (delta) return delta;
+    }
+    return left.length - right.length;
+  });
 }
 
 export function trailingSlashVariants(pathname: string): string[] {
@@ -1825,6 +1859,92 @@ export function prepareRequest(
     manifest.trailingSlash,
   );
   return { kind: "ok", url, originalUrl, isDataRequest, addedLocale };
+}
+
+// Next 16.5 defers a Location-only redirect until after Proxy. Giving the
+// compiled config redirect a destination makes @next/routing terminate in
+// beforeMiddleware, while retaining its own matching, captures and conditions.
+// Leave Next's priority slash normalization on its existing path.
+export function routingPhases(
+  graph: ResolveRoutesParams["routes"],
+  resolve: typeof NextRouting.resolveRoutes,
+) {
+  const beforeMiddleware = graph.beforeMiddleware.map((rule) => {
+    const location = rule.headers?.Location ?? rule.headers?.location;
+    if (
+      !location ||
+      rule.destination ||
+      ![301, 302, 303, 307, 308].includes(rule.status ?? 0) ||
+      ("priority" in rule && rule.priority)
+    )
+      return rule;
+    return { ...rule, destination: location };
+  });
+  const hasConfigRedirect = beforeMiddleware.some((rule, i) => rule !== graph.beforeMiddleware[i]);
+  const routes = { ...graph, beforeMiddleware };
+  const configuredHeaders = beforeMiddleware.filter(
+    (rule) => rule.headers && !rule.status && !rule.destination,
+  );
+  return async (params: Omit<ResolveRoutesParams, "routes">) => {
+    let reachedProxy = false;
+    const result = await resolve({
+      ...params,
+      routes,
+      invokeMiddleware: (ctx) => {
+        reachedProxy = true;
+        return params.invokeMiddleware(ctx);
+      },
+    });
+    // applyDestination uses URLSearchParams.set and treats a fragment as
+    // query text. The expanded Location retains both the hash and duplicate
+    // keys. Restore those only for local rule redirects that terminated
+    // before Proxy. Middleware owns its Location verbatim.
+    const location = result.resolvedHeaders?.get("location");
+    if (
+      hasConfigRedirect &&
+      !reachedProxy &&
+      result.redirect &&
+      location?.startsWith("/") &&
+      !location.startsWith("//")
+    ) {
+      const target = new URL(location, params.url);
+      if (target.origin === params.url.origin && result.redirect.url.origin === target.origin) {
+        const destinationKeys = new Set(target.searchParams.keys());
+        for (const [key, value] of params.url.searchParams) {
+          if (!destinationKeys.has(key)) target.searchParams.append(key, value);
+        }
+        return { ...result, redirect: { ...result.redirect, url: target } };
+      }
+    }
+    // bodySent drops the accumulated config headers. Replay just those
+    // rules, never user code, later routing phases or the original body.
+    if (result.middlewareResponded && configuredHeaders.length) {
+      const config = await resolve({
+        ...params,
+        pathnames: [],
+        requestBody: new ReadableStream({
+          start(c) {
+            c.close();
+          },
+        }),
+        routes: {
+          ...graph,
+          beforeMiddleware: configuredHeaders,
+          beforeFiles: [],
+          afterFiles: [],
+          dynamicRoutes: [],
+          onMatch: [],
+          fallback: [],
+        },
+        invokeMiddleware: async () => ({}),
+      });
+      return {
+        ...result,
+        resolvedHeaders: mergeHeaders(config.resolvedHeaders, result.resolvedHeaders),
+      };
+    }
+    return result;
+  };
 }
 
 // Post-resolution redirect handling, shared verbatim by both resolvers:
@@ -2388,6 +2508,7 @@ export function restoreRepeatedRewriteQuery(
   requestUrl: URL,
   routes: ResolveRoutesParams["routes"],
   query: Record<string, string | string[]> | undefined,
+  targetPathname?: string,
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
 
@@ -2407,6 +2528,36 @@ export function restoreRepeatedRewriteQuery(
       continue;
     }
     if (!match) continue;
+
+    // Compiled :path* rewrites put the whole capture in one query value.
+    // Pages API handlers expect separate segments. Split before decoding so
+    // an encoded slash inside a segment remains part of that segment.
+    // A page rewrite with an explicit capture (e.g. /?capture=$1) needs
+    // the original scalar even when the source matches multiple segments.
+    // Do not reinterpret a same-named user query for a different destination
+    // or a conditional rule whose header/cookie conditions we cannot verify here.
+    const source =
+      (targetPathname === "/api" || targetPathname?.startsWith("/api/")) &&
+      !route.has?.length &&
+      !route.missing?.length &&
+      route.destination.split("?")[0] === targetPathname &&
+      "source" in route &&
+      typeof route.source === "string"
+        ? route.source
+        : "";
+    const queryTemplate = new URLSearchParams(route.destination.split("?")[1] ?? "");
+    for (const [, name] of source.matchAll(/:([A-Za-z0-9_]+)[*+](?=\/|$)/g)) {
+      if (!name) continue;
+      const ref = /^\$(\d+)$/.exec(queryTemplate.get(name) ?? "");
+      const raw = ref && match[Number(ref[1])];
+      if (!raw) continue;
+      try {
+        if (out[name] === decodeURIComponent(raw))
+          out[name] = raw.split("/").map(decodeURIComponent);
+      } catch {
+        // Keep the router's original value for malformed escapes.
+      }
+    }
 
     let destination = route.destination;
     for (let index = 1; index < match.length; index++) {
@@ -2451,11 +2602,10 @@ export function stripAddedLocale(pathname: string, addedLocale: string | null | 
 /**
  * Derive the internal handler-invocation target for a resolved route. Returns
  * invokePath (path+query string, locale-stripped) only when it differs from the
- * public request URL, and the merged invocation query record. RSC and Pages-data
- * requests intentionally get NO invokePath: their flight/JSON rendering already
- * resolved the right handler+params, and the client reconciles rewrites via the
- * x-nextjs-rewritten-path/-query (App) or x-nextjs-rewrite (Pages) response
- * headers instead. CALLED BY BOTH RESOLVERS (pool-server/resolve.ts Phase 1,
+ * public request URL, and the merged invocation query record. Dynamic Flight needs the
+ * concrete rewrite path for requestMeta.resolvedPathname as well as the client
+ * rewrite signals. Pages data requests keep their JSON transport path.
+ * CALLED BY BOTH RESOLVERS (pool-server/resolve.ts Phase 1,
  * routing-service/handler.ts Phase 2) — there is deliberately no second copy to
  * keep in lockstep; the pool used to carry one and it is what made the rewrite
  * query semantics driftable. Don't reintroduce a private copy in either tier.
@@ -2477,15 +2627,38 @@ export function computeRewriteInvocation(args: {
     args.originalUrl,
     args.routes,
     mergeInvocationQuery(args.resolvedQuery, args.invocationTarget?.query),
+    args.invocationTarget?.pathname ?? args.resolvedPathname,
   );
   let invokePath: string | undefined;
-  const targetPathRaw = args.invocationTarget?.pathname ?? args.resolvedPathname;
+  // For Flight the resolved output can be a template or a transport artifact.
+  // Only an explicit target can replace the public path. A proxy adding /en to
+  // /one/two leaves BOTH paths matching /[locale]/[...pages] with different params.
+  const targetPathRaw =
+    args.invocationTarget?.pathname ?? (args.isRscRequest ? undefined : args.resolvedPathname);
   // An unmatched optional catch-all is represented internally as `/$nxtP<param>`.
   // It is a routing sentinel, never a handler URL.
   const hasUnresolvedDynamicSentinel =
     targetPathRaw?.includes("$nxtP") || /%24nxtP/i.test(targetPathRaw ?? "");
-  if (targetPathRaw && !hasUnresolvedDynamicSentinel && !args.isRscRequest && !args.isDataRequest) {
+  if (targetPathRaw && !hasUnresolvedDynamicSentinel && !args.isDataRequest) {
     const targetPath = stripAddedLocale(targetPathRaw, args.addedLocale);
+    if (args.isRscRequest) {
+      // Interception markers select a parallel branch. Binding its internal
+      // destination as the URL leaks the marker into params (e.g. "(.)x"
+      // for /x/y/z/item). Only the output template identifies the branch,
+      // since a literal parameter may also start with marker text.
+      const intercepted = /\/\(\.{1,3}\)/.test(args.resolvedPathname ?? "");
+      // Static outputs need no param binding. Keep their existing invocation
+      // semantics. Query changes already travel separately through requestMeta.query.
+      return {
+        invokePath:
+          !intercepted &&
+          args.resolvedPathname?.includes("[") &&
+          targetPath !== args.originalUrl.pathname
+            ? targetPath
+            : undefined,
+        invocationQuery,
+      };
+    }
     const qs = buildQueryString(invocationQuery);
     const candidate = targetPath + qs;
     if (candidate !== args.originalUrl.pathname + args.originalUrl.search) invokePath = candidate;

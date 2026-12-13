@@ -60,6 +60,8 @@ describe.skipIf(!BASE)("deployed Pages entrypoint fixture", () => {
     const vary = new Set(
       (response.headers.get("vary") ?? "").split(",").map((value) => value.trim().toLowerCase()),
     );
+    // Envoy compression can add its own transport variant to the pool response.
+    vary.delete("accept-encoding");
     expect(vary).toEqual(
       new Set([
         "rsc",

@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import os from "node:os";
-import { generateAdapterConfig } from "../../src/cli/scaffold.js";
+import { generateAdapterConfig, generateInfrastructureJson } from "../../src/cli/scaffold.js";
 
 const VALID = {
   projectId: "my-project",
@@ -84,5 +84,26 @@ describe("generateAdapterConfig", () => {
       "app.example.com",
       "api.example.com",
     ]);
+  });
+});
+
+it("records the GKE cluster identity required by managed cache deployment", () => {
+  const infra = JSON.parse(
+    generateInfrastructureJson({
+      projectId: VALID.projectId,
+      region: VALID.region,
+      hosts: VALID.hosts,
+      gcsBucket: VALID.bucket,
+      containerRegistry: VALID.registry,
+      releaseName: "team-test",
+      namespace: "fixtures",
+      gatewayName: "team-test-gateway",
+      routeExtensionName: "team-test-route-ext",
+    }),
+  );
+  expect(infra).toMatchObject({
+    clusterName: "team-test-cluster",
+    namespace: "fixtures",
+    releaseName: "team-test",
   });
 });

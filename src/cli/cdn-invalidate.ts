@@ -1,6 +1,5 @@
 // src/cli/cdn-invalidate.ts
-import path from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { invalidationRequested } from "./build-policy.js";
 import { isIP } from "node:net";
 import { sanitizeForTerminal } from "./terminal.js";
 import { EXEC_TIMEOUTS } from "./exec.js";
@@ -196,6 +195,8 @@ async function invalidateUrlMapRest(opts: {
   projectId: string;
   urlMap: string;
   recordedTag?: string | undefined;
+  /** A durable decision takes precedence over a possibly unrelated checkout. */
+  invalidationEnabled?: boolean | undefined;
   token: string;
   pollIntervalMs?: number | undefined;
 }): Promise<{ ok: boolean; error: string }> {
@@ -355,6 +356,8 @@ export async function invalidateCdnBuildTag(opts: {
   buildId: string | undefined;
   /** Cache-Tag recorded in deploy state at the outgoing build's deploy (M13). */
   recordedTag?: string | undefined;
+  /** A durable decision takes precedence over a possibly unrelated checkout. */
+  invalidationEnabled?: boolean | undefined;
   /**
    * Use the Compute Engine REST API + GKE Workload Identity metadata server instead of
    * shelling out to `gcloud` (the in-cluster cutover Job does not install `gcloud`).
@@ -369,14 +372,7 @@ export async function invalidateCdnBuildTag(opts: {
 }): Promise<void> {
   if (!opts.buildId) return; // no outgoing build (e.g. first deploy)
 
-  const cfgPath = path.join(opts.outputDir, "cdn-invalidation.json");
-  if (existsSync(cfgPath)) {
-    try {
-      if (JSON.parse(readFileSync(cfgPath, "utf-8")).invalidateOnDeploy === false) return;
-    } catch {
-      // malformed sidecar → default ON (never silently disable an enabled feature)
-    }
-  }
+  if (!(opts.invalidationEnabled ?? invalidationRequested(opts.outputDir))) return;
 
   const useRestApi = opts.useRestApi === true;
   let restToken: string | undefined;

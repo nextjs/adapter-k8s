@@ -13,6 +13,7 @@
 // `revalidateTag` is honored consistently by both. Like the V2 handler, it owns its own staleness:
 // `get` returns null when the entry's tags have been revalidated since it was stored (Next then
 // regenerates), so the per-process `tags-manifest.external` check Next also runs is irrelevant here.
+import { nextCacheTags } from "../../next-cache-tags.js";
 import { decodeNextPathname } from "../../next-runtime/pathname.js";
 import type { ValkeyClient } from "./client.js";
 import { sampleValkeyClock } from "./valkey-clock.js";
@@ -33,7 +34,6 @@ import {
   type TagState,
 } from "./tag-manifest.js";
 
-const NEXT_CACHE_TAGS_HEADER = "x-next-cache-tags";
 const SERVER_LAST_MODIFIED_MARKER = "__adapter_k8s_valkey_time__";
 
 /**
@@ -221,6 +221,7 @@ export function assertSafeBuildId(buildId: string): void {
 // dependency on Next internals). `value` is an `IncrementalCacheValue`; we serialize its binary
 // members (Buffers, the segmentData Map) to base64 for JSON storage.
 interface CacheHandlerValue {
+  cacheControl?: { revalidate: number | false; expire?: number };
   lastModified?: number;
   value: unknown | null;
   /** getStored()-only: the entry is soft-stale by tag or age —
@@ -472,26 +473,9 @@ function tagsFromFetchValue(value: unknown): string[] {
 }
 
 function extractTags(value: Record<string, unknown> | null, ctx: SetCtx): string[] {
-  let raw: string[];
-  if (ctx.tags && ctx.tags.length) {
-    raw = ctx.tags;
-  } else {
-    const headers = value?.headers as Record<string, string | string[]> | undefined;
-    const header = headers?.[NEXT_CACHE_TAGS_HEADER];
-    if (typeof header === "string") {
-      raw = header
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
-    } else if (Array.isArray(header)) {
-      raw = header
-        .flatMap((t) => t.split(","))
-        .map((t) => t.trim())
-        .filter(Boolean);
-    } else {
-      raw = [];
-    }
-  }
+  const raw = ctx.tags?.length
+    ? ctx.tags
+    : nextCacheTags(value?.headers as Record<string, unknown> | undefined);
   // Bound the stored list (L9/N79): each tag against its own upstream length limit, the whole
   // list against a byte budget, and Next's private `_N_RP_*` markers never dropped.
   return capTags(raw);
@@ -780,6 +764,16 @@ export class ValkeyIncrementalCacheHandler {
       // reader that can schedule it.
       const signalStale = staleByTag || (ctx.kind === "FETCH" && staleByAge);
       const result = {
+        // A peer may remember a different route lifetime. Next uses the returned
+        // policy for both revalidation and hard expiry of this specific entry.
+        ...(ctx.kind !== "FETCH" && entry.revalidateSeconds !== undefined
+          ? {
+              cacheControl: {
+                revalidate: entry.revalidateSeconds,
+                ...(entry.expireSeconds !== undefined ? { expire: entry.expireSeconds } : {}),
+              },
+            }
+          : {}),
         lastModified: signalStale
           ? staleByTagLastModified(entry, clock.localNow, ctx.revalidate, ctx.kind === "FETCH")
           : localLastModified,

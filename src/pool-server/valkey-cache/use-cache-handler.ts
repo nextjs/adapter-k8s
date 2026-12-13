@@ -84,9 +84,19 @@ if not clientNow or not entryTimestamp
   or entryTimestamp == math.huge or entryTimestamp == -math.huge then
   return redis.error_reply('use-cache entry timestamp arguments invalid')
 end
-local storedTimestamp = now + entryTimestamp - clientNow
+local storedTimestamp = math.min(now, now + entryTimestamp - clientNow)
 if storedTimestamp ~= storedTimestamp or storedTimestamp == math.huge or storedTimestamp == -math.huge then
   return redis.error_reply('use-cache entry timestamp arguments invalid')
+end
+-- Cross-replica computations can finish in reverse order. Compare both start
+-- times in Valkey's clock domain, atomically with the body and TTL update.
+local previous = redis.call('HGET', KEYS[1], 'm')
+if previous then
+  local ok, meta = pcall(cjson.decode, previous)
+  if ok and type(meta) == 'table' and type(meta.timestamp) == 'number'
+    and meta.timestamp <= now + ${MAX_CLOCK_SKEW_MS} and meta.timestamp > storedTimestamp then
+    return -1
+  end
 end
 local stamped = '{"timestamp":' .. storedTimestamp .. string.sub(payload, string.len(marker) + 1)
 redis.call('HSET', KEYS[1], 'm', stamped, 'v', ARGV[2])
@@ -564,6 +574,8 @@ export class ValkeyCacheHandler implements CacheHandler {
         String(entry.timestamp),
         String(clientNow),
       );
+      // A newer shared entry won. Never admit the losing body to the local front.
+      if (clamped === -1) return;
       stored = true;
       warnOnClockSkewClamp(clamped);
       const invocation = this.preparedInvocations.getStore();

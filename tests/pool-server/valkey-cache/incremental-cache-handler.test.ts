@@ -324,6 +324,15 @@ describe("N80: a stale-by-tag read signals SWR, not a blocking re-render", () =>
     expect(await h.get("/p", {})).toBeNull();
   });
 
+  it("propagates the writer lifetime to a peer with different local route defaults", async () => {
+    const client = new FakeValkeyClient();
+    const writer = new ValkeyIncrementalCacheHandler({ client, buildId: "peer", now: () => 1000 });
+    const reader = new ValkeyIncrementalCacheHandler({ client, buildId: "peer", now: () => 1500 });
+    const cacheControl = { revalidate: 1, expire: 2 };
+    await writer.set("/p", appPageEntry("P"), { cacheControl });
+    expect(await reader.get("/p", { kind: "APP_PAGE" })).toMatchObject({ cacheControl });
+  });
+
   it("a fresh entry still reports its real lastModified", async () => {
     const client = new FakeValkeyClient();
     const h = new ValkeyIncrementalCacheHandler({ client, buildId: "n80e", now: () => 1000 });
@@ -521,6 +530,32 @@ describe("getStored staleness signal (SWR must not become stale-forever)", () =>
   // compute age staleness from lastModified. getStored therefore surfaces `isStale`
   // itself (tag- or age-stale); dispatch serves the stale
   // entry and schedules one canonical regeneration behind it.
+  it("shares soft and hard invalidations across replicas for repeated mixed-case tag headers", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000000;
+    const options = { client, buildId: "mixed", now: () => client.serverNow };
+    const writer = new ValkeyIncrementalCacheHandler(options);
+    const reader = new ValkeyIncrementalCacheHandler(options);
+    const page = {
+      ...appPageEntry("old"),
+      headers: { "X-Next-Cache-Tags": ["product, price", "stock"], "x-next-cache-tags": "layout" },
+    };
+    await writer.set("/item", page);
+    expect((await reader.getStored("/item"))?.value).toEqual(page);
+    client.serverNow += 10;
+    await writer.revalidateTag("stock", { expire: 60 });
+    expect((await reader.getStored("/item"))?.isStale).toBe(true);
+    client.serverNow += 10;
+    await writer.revalidateTag("price");
+    expect(await reader.getStored("/item")).toBeNull();
+    client.serverNow += 10;
+    await writer.set("/item", { ...page, html: "new" });
+    expect((await reader.getStored("/item"))?.value).toEqual({ ...page, html: "new" });
+    client.serverNow += 10;
+    await writer.revalidateTag("layout");
+    expect(await reader.getStored("/item")).toBeNull();
+  });
+
   it("marks an AGE-stale stored entry isStale", async () => {
     const client = new FakeValkeyClient();
     const clock = { t: 1_000_000 };

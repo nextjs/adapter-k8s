@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 
 export const RETENTION_MAX_BYTES = 800_000;
 
-async function readBoundedUtf8(filePath: string, maxBytes: number): Promise<string | null> {
+export async function readBoundedUtf8(filePath: string, maxBytes: number): Promise<string | null> {
   const handle = await open(filePath, "r");
   try {
     const chunks: Buffer[] = [];

@@ -265,6 +265,19 @@ describe("readState — N20: unreadable cluster state is never 'no deploys yet'"
     await expect(readState(tmpDir)).rejects.toBeInstanceOf(StateUnavailableError);
   });
 
+  it.each([null, { min: 3, max: 1, targetCPU: 60 }, { min: 1, max: 3, targetCPU: "80" }])(
+    "rejects malformed per-build scaling before recovery (%j)",
+    async (ssr) => {
+      writeLocal(tmpDir, {
+        buildId: "buildn",
+        previousBuildId: null,
+        poolTopologies: { buildn: ["ssr"] },
+        poolScaling: { buildn: { ssr } },
+      });
+      await expect(readState(tmpDir)).rejects.toThrow(/poolScaling/);
+    },
+  );
+
   it("rejects a state whose routingImageDigests are not digests — the CM is operator-mutable", async () => {
     // routingImageDigests flows into revertRoutingServiceToBuild's `kubectl patch` image
     // reference. edge.ts validates at consumption; isAdapterState is the belt-and-braces
@@ -446,6 +459,7 @@ describe("writeState — N22/N23: exec.ts only, and last-writer-wins is closed",
     const [, args, stdin] = vi.mocked(execCaptureStdin).mock.calls[0]!;
     expect(args[0]).toBe("replace");
     expect(JSON.parse(stdin as string).metadata.resourceVersion).toBe("4242");
+    expect(JSON.parse(stdin as string).data["committed-build"]).toBe("C");
   });
 
   it("N23: creates (no precondition) when the ConfigMap does not exist yet", async () => {
@@ -692,6 +706,7 @@ describe("state — clusterOnly (the cutover Job's single store)", () => {
     const [, args, stdin] = vi.mocked(execCaptureStdin).mock.calls[0]!;
     expect(args[0]).toBe("replace");
     expect(JSON.parse(stdin as string).metadata.resourceVersion).toBe("4242");
+    expect(JSON.parse(stdin as string).data["committed-build"]).toBe("C");
   });
 
   it("N23: a ConfigMap that moved under the write still fails loudly as concurrent", async () => {

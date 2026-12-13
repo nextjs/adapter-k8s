@@ -1548,6 +1548,43 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     );
   const jobTemplates = ["cutover-job.yaml", "cutover-rbac.yaml", "emit-metadata-configmap.yaml"];
 
+  it("remembers pools removed two builds ago, including after re-emission", async () => {
+    const oldest = "build0old";
+    priorBundleFixture({ buildId: oldest, poolTopology: ["ssr", "retired"], defaultPool: "ssr" });
+    const options = { ...baseOptions(), cutover: "job" as const, cutoverImage: CUTOVER_IMAGE };
+    for (const buildId of [PREV_BUILD, BUILD, BUILD]) {
+      writeFixture({ buildId, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+      await runEmit(options);
+      if (buildId === BUILD) {
+        expect(bundleMetadata().supersededBuild).toEqual({
+          buildId: oldest,
+          pools: ["ssr", "retired"],
+        });
+        expect(chartTemplate("cutover-rbac.yaml")).toContain(`${RELEASE}-retired-${oldest}`);
+      }
+    }
+    await runEmit(jobOptions({ previousBuild: "repinned" }));
+    expect(bundleMetadata().supersededBuild).toBeUndefined();
+    expect(chartTemplate("cutover-rbac.yaml")).not.toContain(oldest);
+  });
+
+  it("re-emits the same cleanup plan after three consecutive Job bundles", async () => {
+    // Use each actual output as the next input. A single predecessor cannot
+    // expose losing the third build when the current bundle replaces itself.
+    const options = { ...baseOptions(), cutover: "job" as const, cutoverImage: CUTOVER_IMAGE };
+    const oldest = "build0old";
+    for (const buildId of [oldest, PREV_BUILD, BUILD]) {
+      writeFixture({ buildId, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+      await runEmit({ ...options, firstDeploy: buildId === oldest });
+      expect(bundleMetadata().buildId).toBe(buildId);
+    }
+    const original = chartTemplate("cutover-rbac.yaml");
+    expect(original).toContain(`${RELEASE}-ssr-${oldest}`);
+    await runEmit(options);
+    expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
+    expect(chartTemplate("cutover-rbac.yaml")).toBe(original);
+  });
+
   it("renders the Job, its RBAC, and the emit-metadata ConfigMap INTO THE BUNDLE CHART", async () => {
     writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
     await runEmit(jobOptions());
@@ -1581,6 +1618,9 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
       hasRouteExtJob: false,
       hasEnvoyExtensionPolicy: false,
       cdnEnabled: false,
+      invalidateOnDeploy: true,
+      hasRetentionCleanup: false,
+      scaling: { ssr: { min: 1, max: 3, targetCPU: 80 } },
       targetPlatforms: { [BUILD]: "linux/amd64" },
     });
   });

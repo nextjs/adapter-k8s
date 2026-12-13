@@ -62,8 +62,15 @@ import { compileTarget, defineTarget, gkeCluster, manualExposure } from "../../s
 const PROJECT = "/proj";
 const RELEASE = "rel";
 // Retained routing-manifest snapshot names (hashed — derive, never hardcode).
+function mockStateCommit(events: string[]) {
+  vi.mocked(writeState).mockImplementation(async (_dir, { basedOnGeneration, ...state }) => {
+    events.push("writeState");
+    vi.mocked(readState).mockResolvedValue({ ...state, generation: (basedOnGeneration ?? 0) + 1 });
+  });
+}
+
 const SNAP_PREV = routingManifestSnapshotName(RELEASE, "buildm");
-const SNAP_STALE = routingManifestSnapshotName(RELEASE, "oldx");
+const SNAP_STALE = routingManifestSnapshotName(RELEASE, "buildm0");
 const REGISTRY = "us-central1-docker.pkg.dev/my-project/nextjs";
 const infraPath = path.join(PROJECT, ".k8s-adapter", "infrastructure.json");
 const metaPath = path.join(PROJECT, ".k8s-adapter", "output", "build-metadata.json");
@@ -352,6 +359,7 @@ function happyCluster(
     // A2-repair: `.spec.replicas` the D2 probe reads off the ROUTING Deployment — its own
     // HPA's number, which is what D2's rollout budget is derived from.
     routingReplicas?: number;
+    routingVersion?: string;
     podReplicas?: number;
     readyPerPool?: Record<string, number>;
     // N67: the chart-rendered HPA the new build's Deployment is bound to. `null` simulates
@@ -386,6 +394,8 @@ function happyCluster(
     if (_cmd === "helm" && args[0] === "upgrade" && args.includes("--help")) {
       return ok(HELM_4_UPGRADE_HELP);
     }
+    if (j.includes("{.status.updatedReplicas}"))
+      return ok((overrides.routingVersion ?? "buildn") + "|4|4|2|2|2|2|2");
     // N87 (before the generic `secret` branch below, which answers the cache-Secret delete).
     if (args[0] === "get" && args[1] === "secret" && args.includes("--ignore-not-found")) {
       if (overrides.legacySecretProbeFails) {
@@ -828,9 +838,7 @@ describe("runDeploy — orchestration", () => {
       previousBuildId: "buildm0",
       poolTopologies: { buildm: ["ssr"], buildm0: ["ssr"] },
     } as never);
-    vi.mocked(writeState).mockImplementation((async () => {
-      events.push("writeState");
-    }) as never);
+    mockStateCommit(events);
     vi.mocked(invalidateCdnBuildTag).mockImplementation((async () => {
       events.push("cdn-invalidate");
     }) as never);
@@ -918,6 +926,7 @@ describe("runDeploy — orchestration", () => {
         previousBuildId: "buildm",
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         cdnTags: { buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         // The build just installed serves /readyz, so the NEXT deploy may flip the load
         // balancer's HealthCheckPolicy to readiness without stranding it.
         readinessPathSupported: true,
@@ -1323,7 +1332,7 @@ describe("runDeploy — guards and teardown", () => {
       previousBuildId: "buildm0",
       poolTopologies: { buildm: ["ssr"], buildm0: ["ssr"] },
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit(events);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(retainLiveRoutingManifest).mockResolvedValue({
       status: "no-routing-tier",
@@ -1447,7 +1456,7 @@ describe("runDeploy — guards and teardown", () => {
     expect(vi.mocked(provisionMemorystore)).toHaveBeenCalled();
   });
 
-  it("prunes routing-manifest snapshots that belong to neither the current nor previous build", async () => {
+  it("prunes the displaced rollback build’s routing-manifest snapshot", async () => {
     vi.mocked(execCapture).mockImplementation(happyCluster(events) as never);
 
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
@@ -1648,6 +1657,7 @@ describe("runDeploy — guards and teardown", () => {
         previousBuildId: "buildm",
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         cdnTags: { buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         // The build just installed serves /readyz, so the NEXT deploy may flip the load
         // balancer's HealthCheckPolicy to readiness without stranding it.
         readinessPathSupported: true,
@@ -1692,6 +1702,7 @@ describe("runDeploy — guards and teardown", () => {
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         // Carried verbatim + the new build's own recording; buildm0 pruned (out of play).
         cdnTags: { buildm: recordedPrev, buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         readinessPathSupported: true,
         // S23: the routing image is now pinned to its digest on every path (the harness's
         // `docker inspect` answers, as a real daemon does after a push), so state records it.
@@ -1722,6 +1733,7 @@ describe("runDeploy — guards and teardown", () => {
     } as never);
     vi.mocked(execCapture).mockImplementation(
       happyCluster(events, {
+        routingVersion: newBuild,
         activeSelectorByPool: {
           [`${longRelease}-ssr`.slice(`${RELEASE}-`.length)]: {
             "app.kubernetes.io/name": longRelease,
@@ -2410,9 +2422,7 @@ function standardBeforeEach(events: string[]): void {
     previousBuildId: "buildm0",
     poolTopologies: { buildm: ["ssr"], buildm0: ["ssr"] },
   } as never);
-  vi.mocked(writeState).mockImplementation((async () => {
-    events.push("writeState");
-  }) as never);
+  mockStateCommit(events);
   vi.mocked(invalidateCdnBuildTag).mockImplementation((async () => {
     events.push("cdn-invalidate");
   }) as never);
@@ -2955,6 +2965,7 @@ describe("runDeploy — N30: routing-manifest retention failure is fatal by defa
         previousBuildId: "buildm",
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         cdnTags: { buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         // The build just installed serves /readyz, so the NEXT deploy may flip the load
         // balancer's HealthCheckPolicy to readiness without stranding it.
         readinessPathSupported: true,

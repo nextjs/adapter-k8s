@@ -109,7 +109,7 @@ export async function syncRetentionCleanupScaleTargets(options: {
   if (!existing.stdout.trim()) {
     return "not-found";
   }
-  let parsed: { rules?: Array<Record<string, unknown>> };
+  let parsed: { metadata?: { resourceVersion?: string }; rules?: Array<Record<string, unknown>> };
   try {
     parsed = JSON.parse(existing.stdout) as { rules?: Array<Record<string, unknown>> };
   } catch {
@@ -141,7 +141,12 @@ export async function syncRetentionCleanupScaleTargets(options: {
       namespace,
       "--type=merge",
       "-p",
-      JSON.stringify({ rules: nextRules }),
+      JSON.stringify({
+        ...(parsed.metadata?.resourceVersion
+          ? { metadata: { resourceVersion: parsed.metadata.resourceVersion } }
+          : {}),
+        rules: nextRules,
+      }),
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );

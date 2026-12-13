@@ -146,7 +146,14 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
     );
     return 1;
   }
-  const selectorsAlreadySwitched = selectorState === "all";
+  // On --first-deploy the chart itself points every Service at the incoming
+  // build. Only a bundle rendered with a different selector can show evidence
+  // of a later switch. An upgrade can have an explicit --previous-build even
+  // without a state ConfigMap, so do not infer bootstrap from state alone.
+  const selectorsAlreadySwitched =
+    selectorState === "all" &&
+    metadata.previousBuildId !== null &&
+    sanitizeK8sName(metadata.previousBuildId) !== sanitizeK8sName(buildId);
 
   // Poison pill (design §8 risk 4): this build already failed its gates on this release.
   // Refuse CHEAPLY — before the replica read, before any HPA warm-up — so a reconciler

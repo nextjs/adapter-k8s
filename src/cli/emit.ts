@@ -41,6 +41,8 @@ import {
 import { compositionPlanConfigMapName } from "../emit/templates/composition-plan-configmap.js";
 import { internalSecretName, legacyInternalSecretName } from "../emit/templates/internal-secret.js";
 import { routeExtJobName } from "../emit/templates/route-ext-update-job.js";
+import { chartScaling, invalidationRequested, type PoolScaling } from "./build-policy.js";
+import { retentionName } from "../emit/templates/retention.js";
 import { renderLifecycleServiceAccountAdmission } from "../emit/templates/service-account-admission.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { sanitizeForTerminal } from "./terminal.js";
@@ -159,6 +161,9 @@ export interface EmitMetadata {
    * Service selector (a pair that matches nothing — zero endpoints at sync time).
    */
   previousDefaultPool?: string | null;
+  /** Job cleanup history survives wholesale bundle replacement, bounded to N-1 and N-2. */
+  previousPoolTopology?: string[];
+  supersededBuild?: { buildId: string; pools: string[] };
   releaseName: string;
   namespace: string;
   registry: string;
@@ -205,6 +210,9 @@ export interface EmitMetadata {
   hasRoutingTier?: boolean;
   /** Chart owns GKE HealthCheckPolicy objects. Job mode only. */
   hasHealthCheckPolicy?: boolean;
+  hasRetentionCleanup?: boolean;
+  scaling?: PoolScaling;
+  invalidateOnDeploy?: boolean;
   /** infra.projectId — E4's gcloud CDN invalidation identity. Job mode only. */
   projectId?: string;
 }
@@ -916,13 +924,56 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           namespace,
         })
       : readPriorBundleMetadata(bundleDir, { releaseName, namespace });
-  const { previousBuildId, previousDefaultPool, previousPools } = resolvePreviousBuildId({
+  const previous = resolvePreviousBuildId({
     buildId,
     previousBuildFlag: previousBuild,
     firstDeploy: firstDeploy === true,
     priorBundle,
     bundleDir,
   });
+  const { previousBuildId } = previous;
+  const replay =
+    priorBundle?.buildId === buildId && priorBundle.previousBuildId === previousBuildId
+      ? priorBundle
+      : null;
+  const previousPools = previous.previousPools ?? replay?.previousPoolTopology;
+  if (previousPools !== undefined) {
+    if (!Array.isArray(previousPools) || !previousPools.length)
+      throw new Error("Invalid previous pool topology");
+    for (const pool of previousPools) assertSafePoolName(pool);
+  }
+  const previousDefaultPool = previous.previousDefaultPool ?? replay?.previousDefaultPool;
+  // A/B/C carries B's record of A. Re-emitting C must reuse that exact record,
+  // including pools removed in B. Never follow history across an explicit repin.
+  const superseded =
+    cutoverMode === "job" && previousBuildId
+      ? replay
+        ? replay.supersededBuild
+        : priorBundle?.buildId === previousBuildId &&
+            priorBundle.previousBuildId &&
+            priorBundle.previousBuildId !== buildId &&
+            priorBundle.previousBuildId !== previousBuildId
+          ? {
+              buildId: priorBundle.previousBuildId,
+              pools: priorBundle.previousPoolTopology ?? [
+                ...new Set([...pools, ...(previousPools ?? [])]),
+              ],
+            }
+          : undefined
+      : undefined;
+  if (superseded && previousBuildId) {
+    assertSafeBuildId(superseded.buildId);
+    if (!Array.isArray(superseded.pools) || !superseded.pools.length)
+      throw new Error("Invalid superseded pool topology");
+    for (const pool of superseded.pools) assertSafePoolName(pool);
+    assertBuildIdChangedSinceServing(superseded.buildId, buildId);
+    assertBuildIdChangedSinceServing(superseded.buildId, previousBuildId);
+    assertNoCrossBuildNameCollision(releaseName, superseded, { buildId, pools });
+    assertNoCrossBuildNameCollision(releaseName, superseded, {
+      buildId: previousBuildId,
+      pools: previousPools ?? pools,
+    });
+  }
   if (previousBuildId) {
     console.log(`  Previous build (selectors stay pinned here): ${previousBuildId}`);
   } else {
@@ -932,7 +983,6 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   // B2 collision guards (pipeline/fingerprints.ts — identical to deploy). N14 first.
   assertBuildIdChangedSinceServing(buildId, previousBuildId);
   if (previousBuildId && previousPools && previousPools.length > 0) {
-    for (const p of previousPools) assertSafePoolName(p);
     assertNoCrossBuildNameCollision(
       releaseName,
       { buildId, pools },
@@ -1235,7 +1285,22 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         if (previousBuildId) pinnedDefaultPool = values.activeDefaultPool as string;
       }
     }
+    const scaling = cutoverMode === "job" ? chartScaling(outputDir, buildId, pools) : undefined;
+    const invalidateOnDeploy = invalidationRequested(outputDir);
     const hasRetentionCleanup = chartFiles.includes("templates/retention-cleanup.yaml");
+    // Share the facts between the mounted file and the root bundle record.
+    const jobFacts = {
+      hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
+      hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
+      cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
+      hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
+      hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
+      hasHealthCheckPolicy,
+      hasRetentionCleanup,
+      ...(scaling ? { scaling } : {}),
+      invalidateOnDeploy,
+      ...(infra.projectId ? { projectId: infra.projectId } : {}),
+    };
     // CWE-266 (M2): never pre-populate `values.retention.scaleTargets` with `previousBuildId`
     // in a pre-cutover bundle, because `previousBuildId` is still the live serving build until
     // cutover completes. Leave `scaleTargets: []` at sync time.
@@ -1277,13 +1342,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         secretsMode,
         ...(imagePullSecrets.length > 0 ? { imagePullSecrets } : {}),
         cutover: "job",
-        hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
-        hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
-        cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
-        hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
-        hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
-        hasHealthCheckPolicy,
-        ...(infra.projectId ? { projectId: infra.projectId } : {}),
+        ...jobFacts,
       };
       const templatesDir = path.join(stageDir, "chart", "templates");
       writeFileSync(
@@ -1304,31 +1363,18 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         ...(jobMetadata.hasPortableOrigin ? [sanitizeK8sName(`${releaseName}-origin`)] : []),
       ];
       const currentPoolNames = pools.map((pool) => poolResourceNames(releaseName, pool, buildId));
-      const prevPoolsForRbac =
-        previousPools && previousPools.length > 0
-          ? previousPools
-          : (priorBundle?.poolTopology ?? pools);
+      const prevPoolsForRbac = previousPools && previousPools.length > 0 ? previousPools : pools;
       const previousPoolNames =
         previousBuildId && previousBuildId !== buildId
           ? prevPoolsForRbac.map((pool) => poolResourceNames(releaseName, pool, previousBuildId))
           : [];
       // B1 / H3: `gcSupersededResources` keeps BOTH `buildId` (N) and `previousBuildId` (N-1,
       // the live serving build pre-cutover and rollback target post-cutover) and deletes N-2+.
-      // Derive N-2 (`supersededBuildId`) from the prior bundle's `previousBuildId` so the Role
+      // Use the retained N-2 record across re-emissions so the Role
       // grants `delete` ONLY on N-2 (never on N-1!).
-      const supersededBuildId =
-        priorBundle &&
-        priorBundle.buildId === previousBuildId &&
-        priorBundle.previousBuildId &&
-        priorBundle.previousBuildId !== buildId &&
-        priorBundle.previousBuildId !== previousBuildId
-          ? priorBundle.previousBuildId
-          : undefined;
-      const supersededPools = [
-        ...new Set([...pools, ...prevPoolsForRbac, ...(priorBundle?.poolTopology ?? [])]),
-      ];
-      const supersededPoolNames = supersededBuildId
-        ? supersededPools.map((pool) => poolResourceNames(releaseName, pool, supersededBuildId))
+      const supersededBuildId = superseded?.buildId;
+      const supersededPoolNames = superseded
+        ? superseded.pools.map((pool) => poolResourceNames(releaseName, pool, superseded.buildId))
         : [];
       const knownScaleDeploymentNames = [
         ...currentPoolNames.map((r) => r.deployment),
@@ -1342,6 +1388,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
         ...supersededPoolNames.map((r) => r.hpa),
       ];
       const knownConfigMapNames = [
+        ...(hasRetentionCleanup ? [retentionName(releaseName)] : []),
         sanitizeK8sName(`${releaseName}-adapter-state`),
         routingManifestSnapshotName(releaseName, buildId),
         compositionPlanConfigMapName(releaseName, buildId),
@@ -1487,6 +1534,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       buildId,
       previousBuildId,
       ...(pinnedDefaultPool !== null ? { previousDefaultPool: pinnedDefaultPool } : {}),
+      ...(previousPools?.length ? { previousPoolTopology: previousPools } : {}),
       releaseName,
       namespace,
       registry,
@@ -1510,13 +1558,8 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       ...(cutoverMode === "job"
         ? {
             cutover: "job" as const,
-            hasRouteExtJob: chartFiles.includes("templates/route-ext-update-job.yaml"),
-            hasEnvoyExtensionPolicy: chartFiles.includes("templates/envoy-extension-policy.yaml"),
-            cdnEnabled: chartFiles.includes("templates/cdn-http-filter.yaml"),
-            hasPortableOrigin: chartFiles.includes("templates/origin-service.yaml"),
-            hasRoutingTier: chartFiles.includes("templates/routing-service-deployment.yaml"),
-            hasHealthCheckPolicy,
-            ...(infra.projectId ? { projectId: infra.projectId } : {}),
+            ...(superseded ? { supersededBuild: superseded } : {}),
+            ...jobFacts,
           }
         : {}),
     };

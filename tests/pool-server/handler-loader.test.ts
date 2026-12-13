@@ -184,6 +184,36 @@ describe("resolveRouteHandlerExport", () => {
 });
 
 describe("createHandlerLoader", () => {
+  it("uses the installed Next key for two owners sharing a URL and keeps legacy root keys", async () => {
+    const { getRouteCacheKey } = await import("next/dist/server/lib/route-cache-key.js");
+    const { RouteKind } = await import("next/dist/server/route-kind.js");
+    const owners = [
+      { kind: RouteKind.APP_PAGE, sourceRoute: "/(one)/page" },
+      { kind: RouteKind.APP_PAGE, sourceRoute: "/(two)/page" },
+      { kind: RouteKind.PAGES, sourceRoute: "/[slug]" },
+    ];
+    const outputs = Object.fromEntries(
+      ["a", "b", "c", "legacy"].map((id) => [
+        id,
+        { id, pathname: "/", filePath: id, runtime: "nodejs", type: "APP_PAGE" },
+      ]),
+    );
+    const loader = createHandlerLoader(
+      {
+        buildId: "test123",
+        poolName: "ssr",
+        outputs,
+      } as unknown as import("../../src/types.js").PoolManifest,
+      async (id) => ({ default: { routeModule: { cacheOwner: owners["abc".indexOf(id)] } } }),
+    );
+    for (const [idx, id] of ["a", "b", "c"].entries()) {
+      for (const pathname of ["/", "/index", "/posts/hello"]) {
+        expect(await loader.storedKey(id, pathname)).toBe(getRouteCacheKey(pathname, owners[idx]!));
+      }
+    }
+    expect(await loader.storedKey("legacy", "/")).toBe("/index");
+  });
+
   it("imports one module for its HTTP and WebSocket entrypoints", async () => {
     const handler = () => {};
     const upgradeHandler = () => {};

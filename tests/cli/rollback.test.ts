@@ -228,6 +228,12 @@ function capture(patchFails: boolean) {
   });
 }
 
+function mockStateCommit() {
+  vi.mocked(writeState).mockImplementation(async (_dir, { basedOnGeneration, ...state }) => {
+    vi.mocked(readState).mockResolvedValue({ ...state, generation: (basedOnGeneration ?? 0) + 1 });
+  });
+}
+
 describe("runRollback — state and CDN invalidation", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -236,7 +242,7 @@ describe("runRollback — state and CDN invalidation", () => {
       previousBuildId: "buildm",
       poolTopologies: POOL_TOPOLOGIES,
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(existsSync).mockImplementation(
@@ -287,6 +293,22 @@ describe("runRollback — state and CDN invalidation", () => {
       .mocked(execOrThrow)
       .mock.calls.find(([cmd, args]) => cmd === "kubectl" && args[0] === "rollout");
     expect(rolloutCall?.[1]).toContain("--timeout=600s");
+  });
+
+  it("does not park the serving build after a concurrent roll-forward during invalidation", async () => {
+    vi.mocked(execCapture).mockImplementation(capture(false) as never);
+    vi.mocked(invalidateCdnBuildTag).mockImplementationOnce(async () => {
+      vi.mocked(readState).mockResolvedValue({
+        buildId: "buildn",
+        previousBuildId: "buildm",
+        generation: 2,
+      });
+    });
+    await runRollback({ projectDir: PROJECT, releaseName: RELEASE });
+    expect(invalidateCdnBuildTag).toHaveBeenCalledOnce();
+    expect(
+      vi.mocked(execOrThrow).mock.calls.some(([, args]) => args.includes("--replicas=0")),
+    ).toBe(false);
   });
 
   it("M13: passes the rolled-away-from build's RECORDED tag and carries cdnTags in the swapped state", async () => {
@@ -341,6 +363,39 @@ describe("runRollback — state and CDN invalidation", () => {
       RELEASE,
       "default",
     );
+  });
+
+  it("refuses an interrupted backend overlap before reverting the routing tier", async () => {
+    vi.mocked(readState).mockResolvedValue({
+      buildId: "buildn",
+      previousBuildId: "buildm",
+      generation: 7,
+      poolTopologies: POOL_TOPOLOGIES,
+    } as never);
+    const success = capture(false);
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("json")) {
+        const selector = {
+          "app.kubernetes.io/name": RELEASE,
+          ["adapter-k8s.io/warm-" + "a".repeat(32)]: "1",
+        };
+        return { exitCode: 0, stdout: JSON.stringify({ spec: { selector } }), stderr: "" };
+      }
+      return success(cmd, [...args]);
+    });
+    await expect(runRollback({ projectDir: PROJECT, releaseName: RELEASE })).rejects.toThrow(
+      /unfinished backend warm-up/,
+    );
+    expect(
+      vi
+        .mocked(execCapture)
+        .mock.calls.some(
+          ([, args]) =>
+            args[0] === "patch" &&
+            (args[1] === "service" || args[2] === `${RELEASE}-routing-service`),
+        ),
+    ).toBe(false);
+    expect(writeState).not.toHaveBeenCalled();
   });
 
   it("revalidates state after warm-up and refuses edge or selector mutation when it changed", async () => {
@@ -423,6 +478,8 @@ describe("runRollback — state and CDN invalidation", () => {
 
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       const joined = args.join(" ");
+      if (args.join(" ").includes("{.status.updatedReplicas}"))
+        return { exitCode: 0, stdout: state.previousBuildId + "|4|4|2|2|2|2|2", stderr: "" };
       if (args.includes("deployments")) {
         return {
           exitCode: 0,
@@ -681,7 +738,7 @@ describe("runRollback — HPA names past the 59-char truncation boundary", () =>
       previousBuildId: PREV,
       poolTopologies: { [CURR]: ["ssr"], [PREV]: ["ssr"] },
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(existsSync).mockImplementation((p) => p === infraPath || p === metaPath);
@@ -778,7 +835,7 @@ describe("runRollback — N70: build-scoped pool topology", () => {
       previousBuildId: "buildm",
       poolTopologies: { buildn: ["api"], buildm: ["legacy"] },
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(existsSync).mockImplementation((p) => p === infraPath);
@@ -967,7 +1024,7 @@ describe("runRollback — state read ordering", () => {
       previousBuildId: "buildm",
       poolTopologies: POOL_TOPOLOGIES,
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(execCapture).mockImplementation(capture(false) as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
@@ -1006,6 +1063,8 @@ describe("runRollback — routing service revert", () => {
   }) {
     return vi.fn(async (_cmd: string, args: string[]) => {
       const j = args.join(" ");
+      if (args.join(" ").includes("{.status.updatedReplicas}"))
+        return { exitCode: 0, stdout: "buildm" + "|4|4|2|2|2|2|2", stderr: "" };
       if (args.includes("deployments"))
         return { exitCode: 0, stdout: "rel-ssr-buildm|2\nrel-ssr-buildn|2", stderr: "" };
       if (j.includes("get deployment rel-routing-service") && args.includes("json")) {
@@ -1066,7 +1125,7 @@ describe("runRollback — routing service revert", () => {
       poolTopologies: POOL_TOPOLOGIES,
       targetPlatforms: { buildn: "linux/arm64", buildm: "linux/amd64" },
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
@@ -1222,6 +1281,25 @@ describe("runRollback — routing service revert", () => {
     );
   });
 
+  it("keeps the current selectors when a pinned routing revision has no Deployment", async () => {
+    vi.mocked(readState).mockResolvedValue({
+      buildId: "buildn",
+      previousBuildId: "buildm",
+      poolTopologies: POOL_TOPOLOGIES,
+      routingImageDigests: { buildm: `sha256:${"b".repeat(64)}` },
+    } as never);
+    vi.mocked(execCapture).mockImplementation(capture(false) as never);
+    await expect(runRollback({ projectDir: PROJECT, releaseName: RELEASE })).rejects.toThrow(
+      /routing Deployment.*missing/i,
+    );
+    expect(
+      vi
+        .mocked(execCapture)
+        .mock.calls.some(([, args]) => args[0] === "patch" && args[1] === "service"),
+    ).toBe(false);
+    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+  });
+
   it("skips the routing revert entirely when the release has no routing tier", async () => {
     vi.mocked(execCapture).mockImplementation(capture(false) as never);
 
@@ -1250,6 +1328,8 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
   function partialFailCapture(opts: { edgeForwardFails?: boolean; portableOrigin?: boolean } = {}) {
     return vi.fn(async (_cmd: string, args: string[]) => {
       const j = args.join(" ");
+      if (args.join(" ").includes("{.status.updatedReplicas}"))
+        return { exitCode: 0, stdout: "buildm" + "|4|4|2|2|2|2|2", stderr: "" };
       const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
       if (args.includes("deployments"))
         return ok("rel-ssr-buildm|2\nrel-ssr-buildn|2\nrel-api-buildm|2\nrel-api-buildn|2");
@@ -1351,7 +1431,7 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
       poolTopologies: { buildn: ["ssr", "api"], buildm: ["ssr", "api"] },
       targetPlatforms: { buildn: "linux/arm64", buildm: "linux/amd64" },
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
@@ -1491,7 +1571,7 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();
   });
 
-  it("restores the portable origin's exact selector after a partial rollback", async () => {
+  it("leaves the portable origin untouched if a preceding pool cannot roll back", async () => {
     vi.mocked(readState).mockResolvedValue({
       buildId: "buildn",
       previousBuildId: "buildm",
@@ -1507,53 +1587,14 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
       /process\.exit:1/,
     );
 
-    const originPatches = vi
+    // Origin is last. Once the API pool fails, changing origin even briefly
+    // would expose another mixed revision before recovery.
+    const services = vi
       .mocked(execCapture)
-      .mock.calls.filter(
-        ([, args]) => args[0] === "patch" && args[1] === "service" && args[2] === "rel-origin",
-      )
-      .map(([, args]) => JSON.parse(args.at(-1)!) as Array<Record<string, unknown>>);
-    expect(originPatches).toHaveLength(2);
-    expect(originPatches[0]).toEqual([
-      {
-        op: "test",
-        path: "/spec/selector",
-        value: expect.objectContaining({
-          "app.kubernetes.io/component": "api",
-          "app.kubernetes.io/version": "buildn",
-        }),
-      },
-      {
-        op: "replace",
-        path: "/spec/selector",
-        value: expect.objectContaining({
-          "app.kubernetes.io/component": "ssr",
-          "app.kubernetes.io/version": "buildm",
-        }),
-      },
-    ]);
-    expect(originPatches[1]).toEqual([
-      {
-        op: "test",
-        path: "/spec/selector",
-        value: {
-          "app.kubernetes.io/name": "rel",
-          "app.kubernetes.io/component": "ssr",
-          "app.kubernetes.io/version": "buildm",
-          "example.com/operator-selector": "preserve-me",
-        },
-      },
-      {
-        op: "replace",
-        path: "/spec/selector",
-        value: {
-          "app.kubernetes.io/name": "rel",
-          "app.kubernetes.io/component": "api",
-          "app.kubernetes.io/version": "buildn",
-          "example.com/operator-selector": "preserve-me",
-        },
-      },
-    ]);
+      .mock.calls.filter(([, args]) => args[0] === "patch" && args[1] === "service")
+      .map(([, args]) => args[2]);
+    expect(services).toEqual(["rel-ssr", "rel-api", "rel-ssr"]);
+    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
   });
 });
 
@@ -1849,7 +1890,7 @@ describe("runRollback — serving gate", () => {
       previousBuildId: "buildm",
       poolTopologies: POOL_TOPOLOGIES,
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(existsSync).mockImplementation((p) => p === infraPath || p === metaPath);
@@ -2010,7 +2051,7 @@ describe("runRollback — N26: scales the target to the current build's live cap
       previousBuildId: "buildm",
       poolTopologies: POOL_TOPOLOGIES,
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(existsSync).mockImplementation((p) => p === infraPath || p === metaPath);
@@ -2025,6 +2066,34 @@ describe("runRollback — N26: scales the target to the current build's live cap
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it("ignores an undeployed third build's chart when restoring a legacy rollback target", async () => {
+    // A failed build in this checkout left a valid chart with the same pool
+    // name. Neither retained build owns that chart. With no recorded policy,
+    // use the same live-capacity fallback as a checkout with no chart at all.
+    const values = path.join(PROJECT, ".k8s-adapter", "output", "chart", "values.yaml");
+    vi.mocked(existsSync).mockImplementation(
+      (p) => p === infraPath || p === metaPath || p === values,
+    );
+    vi.mocked(readFileSync).mockImplementation((p) => {
+      if (p === infraPath)
+        return JSON.stringify({ projectId: "proj-12345", region: "us-central1" });
+      if (p === metaPath) return JSON.stringify({ buildId: "unreleased", pools: ["ssr"] });
+      if (p === values)
+        return JSON.stringify({
+          global: { image: { tag: "unreleased" } },
+          pools: { ssr: { replicas: { min: 30, max: 60, targetCPU: 45 } } },
+        });
+      return "";
+    });
+    vi.mocked(execCapture).mockImplementation(loadedCluster());
+    await runRollback({ projectDir: PROJECT, releaseName: RELEASE });
+    const commands = vi.mocked(execOrThrow).mock.calls.map(([, args]) => args);
+    expect.soft(commands.find((args) => args[0] === "scale")).toContain("--replicas=9");
+    expect(commands.find((args) => args[0] === "autoscale")).toEqual(
+      expect.arrayContaining(["--min=9", "--max=12", "--cpu=80%"]),
+    );
+  });
 
   it("scales up to 9 (not 2) and creates the HPA with min 9 / max 12, BEFORE any selector flip", async () => {
     vi.mocked(execCapture).mockImplementation(loadedCluster() as never);

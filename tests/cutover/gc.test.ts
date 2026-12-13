@@ -109,6 +109,7 @@ describe("gcSupersededResources", () => {
     });
 
     await gcSupersededResources({
+      displacedBuildId: "build-old",
       releaseName: "rel",
       namespace: "default",
       buildId: "build-new",
@@ -181,6 +182,7 @@ describe("gcSupersededResources", () => {
     });
 
     await gcSupersededResources({
+      displacedBuildId: "build-old",
       releaseName: "rel",
       namespace: "default",
       buildId: "build-new",
@@ -228,6 +230,7 @@ describe("gcSupersededResources", () => {
     });
 
     await gcSupersededResources({
+      displacedBuildId: "build-stale",
       releaseName: "rel",
       namespace: "default",
       buildId: "build-new",

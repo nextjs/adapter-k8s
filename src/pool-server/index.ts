@@ -4,7 +4,6 @@ import { collectWriteHeadHeaderValues } from "./http-headers.js";
 import { createRetentionReader } from "../retention.js";
 import { proxyRetainedBuild } from "./retention.js";
 import { createReadStream, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { pipeline } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
@@ -78,8 +77,7 @@ import { createStaticAssetIndex } from "./static-asset-index.js";
 import {
   getCachedStaticAssetEtag,
   ifNoneMatchMatches,
-  STATIC_STREAM_THRESHOLD_BYTES,
-  staticAssetEtagForFile,
+  readSmallAsset,
   staticAssetEtagForFileAsync,
 } from "./http-cache.js";
 import { decodePublicPathname } from "./public-files.js";
@@ -330,6 +328,46 @@ function methodNotAllowed(res: ServerResponse): void {
   res.end();
 }
 
+// S14/S41: the public fallback, build chunks and SSG data share one disk path.
+// A cold plain HEAD needs only stat. A conditional request can use the memoized
+// validator without opening the body. Cold small GETs reuse the bytes they hash.
+async function serveDiskAsset(
+  req: IncomingMessage,
+  res: ServerResponse,
+  filePath: string,
+  stat: { size: number; mtimeMs: number },
+  headers: Record<string, string | string[]>,
+): Promise<void> {
+  const condition = req.headers["if-none-match"];
+  let etag = headers.etag ?? getCachedStaticAssetEtag(filePath, stat);
+  let body: Buffer | undefined;
+  const cold = etag === undefined;
+  if (cold && (req.method !== "HEAD" || condition)) {
+    body = await readSmallAsset(filePath, stat);
+    etag =
+      getCachedStaticAssetEtag(filePath, stat) ??
+      (await staticAssetEtagForFileAsync(filePath, stat)) ??
+      undefined;
+  }
+  if (res.destroyed) return;
+  if (etag !== undefined) headers.etag = etag;
+  if (
+    condition?.trim() === "*" ||
+    (etag !== undefined && ifNoneMatchMatches(condition, String(etag)))
+  ) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  if (!cold && req.method !== "HEAD") body = await readSmallAsset(filePath, stat);
+  if (res.destroyed) return;
+  // N31: Node omits Content-Length on a bodyless HEAD unless we set it explicitly.
+  res.writeHead(200, { ...headers, "content-length": String(stat.size) });
+  if (req.method === "HEAD") res.end();
+  else if (body) res.end(body);
+  else pipeline(createReadStream(filePath), res, () => undefined);
+}
+
 // LAST-RESORT public/ file serving from disk. The canonical path for public files is the
 // static-assets manifest via dispatcher.dispatch (which merges the resolved routing
 // verdict — next.config headers() / middleware headers — over the adapter's mutable
@@ -339,18 +377,20 @@ function methodNotAllowed(res: ServerResponse): void {
 // of a 404. It applies the SAME resolved-header merge dispatch would have, then stamps
 // the CDN cache tag from the EFFECTIVE cache-control (mutable cacheable ⇒ tagged,
 // uncacheable ⇒ never — the final-Cache-Control rule).
-function servePublicFileFromDisk(
+async function servePublicFileFromDisk(
   req: IncomingMessage,
   res: ServerResponse,
   requestPathname: string,
   resolvedHeaders: Headers | undefined,
   buildId: string,
-): boolean {
+): Promise<boolean> {
   const decodedPathname = decodePublicPathname(requestPathname);
   const publicFile = decodedPathname
     ? resolveWithinRoot(path.join(process.cwd(), "public"), decodedPathname)
     : null;
-  if (!publicFile || !existsSync(publicFile) || statSync(publicFile).isDirectory()) {
+  if (!publicFile) return false;
+  const publicStat = statSync(publicFile, { throwIfNoEntry: false });
+  if (!publicStat?.isFile()) {
     return false;
   }
   // N31: GET/HEAD only, and the existence check comes FIRST so a write to a path with no public
@@ -362,12 +402,6 @@ function servePublicFileFromDisk(
     methodNotAllowed(res);
     return true;
   }
-  // S14: hash once per file per process, and only read the bytes when the digest is not
-  // already known — a conditional request (which these `max-age=0, must-revalidate` responses
-  // invite on essentially every client request) then costs a stat, not a full read plus a full
-  // SHA-1 of the body.
-  const publicStat = statSync(publicFile);
-  const etag = staticAssetEtagForFile(publicFile, publicStat, () => readFileSync(publicFile));
   let responseHeaders: Record<string, string | string[]> = {
     "content-type": getContentType(decodedPathname!),
     // N31: `next start` serves a public/ file `public, max-age=0` (measured), NOT a positive
@@ -378,7 +412,6 @@ function servePublicFileFromDisk(
     // with the manifest default in emit/static-assets.ts — the manifest is the canonical path
     // for public files and this disk serve is only the last resort for one it missed.
     "cache-control": "public, max-age=0, must-revalidate",
-    etag,
   };
   if (resolvedHeaders) {
     responseHeaders = mergeResolvedHeadersIntoHeadersArg(
@@ -390,28 +423,7 @@ function servePublicFileFromDisk(
     responseHeaders,
     cdnCacheTag(String(responseHeaders["cache-control"] ?? ""), buildId),
   );
-  const effectiveEtag = String(responseHeaders["etag"] ?? etag);
-  if (ifNoneMatchMatches(req.headers["if-none-match"], effectiveEtag)) {
-    res.writeHead(304, responseHeaders);
-    res.end();
-    return true;
-  }
-  // N31: Content-Length is REQUIRED for HEAD — see the same fix at the `_next/static` serve
-  // site and in sendImageResponse. Stamped last so it always describes the bytes we send.
-  responseHeaders["content-length"] = String(publicStat.size);
-  res.writeHead(200, responseHeaders);
-  // S14: HEAD needs no body at all, and a body large enough to matter is STREAMED rather than
-  // buffered — `readFileSync` held the whole file resident per concurrent request and blocked
-  // the event loop for the length of the read.
-  if (req.method === "HEAD") {
-    res.end();
-    return true;
-  }
-  if (publicStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-    pipeline(createReadStream(publicFile), res, () => undefined);
-    return true;
-  }
-  res.end(readFileSync(publicFile));
+  await serveDiskAsset(req, res, publicFile, publicStat, responseHeaders);
   return true;
 }
 
@@ -723,7 +735,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // 404, mirroring `next start` — our loopback handler invocation doesn't
   // reproduce that check on its own.
   const prerenderManifestPath = path.join(distDir, "prerender-manifest.json");
-  const strictDynamicRoutes: { pageRegex: RegExp }[] = [];
+  const strictDynamicRoutes: { template: string; pageRegex: RegExp }[] = [];
   const runtimeStaticTemplates = new Set<string>();
   const prerenderedPaths = new Set<string>();
   if (existsSync(prerenderManifestPath)) {
@@ -753,6 +765,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       )) {
         if (route.fallback === false && typeof route.routeRegex === "string") {
           strictDynamicRoutes.push({
+            template,
             pageRegex: new RegExp(route.routeRegex),
           });
         }
@@ -1139,7 +1152,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
 
   const internalSecret = process.env.INTERNAL_HEADER_SECRET || undefined;
   routingManifest.pathnames = [
-    ...new Set([...routingManifest.pathnames, ...collectPublicPathnames(process.cwd())]),
+    ...new Set([
+      ...routingManifest.pathnames,
+      ...collectPublicPathnames(process.cwd()).map(
+        (name) => (routingManifest.basePath ?? "") + name,
+      ),
+    ]),
   ].sort();
   const resolver = createLocalResolver(
     routingManifest,
@@ -1273,6 +1291,22 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     i18nLocales: (routingManifest.i18n as { locales?: string[] } | null)?.locales ?? [],
     rscConfig: poolRscConfig,
   });
+  const actionWorkers = new Map<string, Set<string>>();
+  const referencesPath = path.join(distDir, "server/server-reference-manifest.json");
+  if (strictDynamicRoutes.length && existsSync(referencesPath)) {
+    const references = JSON.parse(readFileSync(referencesPath, "utf8")) as {
+      node?: Record<string, { workers?: Record<string, unknown> }>;
+    };
+    const { normalizeAppPath } = appRequire("next/dist/shared/lib/router/utils/app-paths") as {
+      normalizeAppPath: (p: string) => string;
+    };
+    for (const [id, entry] of Object.entries(references.node ?? {})) {
+      const templates = Object.keys(entry.workers ?? {})
+        .map((worker) => normalizeAppPath(worker.replace(/^app\//, "/")))
+        .filter((t) => t.includes("["));
+      if (templates.length) actionWorkers.set(id, new Set(templates));
+    }
+  }
   const dispatcher = createDispatcher({
     handlerLoader,
     poolName,
@@ -1293,6 +1327,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     },
     outputIds: Object.keys(poolManifest.outputs),
     strictDynamicRoutes,
+    actionWorkers,
     runtimeStaticTemplates,
     prerenderedPaths,
     // Next's OWN build id (manifest) — clients build /_next/data URLs from the id Next
@@ -1503,8 +1538,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // writeHead time — every response write happens after the owning phase populated it.
     let appCacheControl: string | null = extResolvedHeaders?.get("cache-control") ?? null;
 
-    // Force the CDN caching verdict for three kinds of request (anything else keeps its origin
+    // Force the CDN caching verdict for four kinds of request (anything else keeps its origin
     // Cache-Control):
+    //   • Verified preview and revalidation renders must not populate shared caches.
     //   • PPR routes stream a per-request dynamic resume onto the shell, so the response must
     //     never be edge-cached — `no-store`. Chunked encoding alone does NOT stop Cloud CDN
     //     from caching (proven), so this override is required. N30: the verdict is computed
@@ -1548,15 +1584,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       req.headers["x-nextjs-ppr"] === "1" ||
       (typeof extPprOutputId === "string" && isLocallyKnownPprRoute(extPprOutputId)) ||
       (!servedAsPlainAsset && isLocallyKnownPprRoute(url.pathname));
-    let forcedCacheControl = forcedCdnCacheControl({
-      isPprRoute,
-      // S2: path-only. A conditionally-covered route must be treated as covered here —
-      // the cache entry this decides is shared across requests whose has/missing verdicts
-      // differ, and the cache key cannot partition on a cookie.
-      middlewareCovers: middlewareMayCover,
-      emulateNextServer,
-      rscHeadersUnvalidated,
-    });
+    const previewRequest = isVerifiedPreviewRequest(req);
+    let forcedCacheControl: ReturnType<typeof forcedCdnCacheControl> = previewRequest
+      ? "no-store"
+      : forcedCdnCacheControl({
+          isPprRoute,
+          // S2: path-only. A conditionally-covered route must be treated as covered here —
+          // the cache entry this decides is shared across requests whose has/missing verdicts
+          // differ, and the cache key cannot partition on a cookie.
+          middlewareCovers: middlewareMayCover,
+          emulateNextServer,
+          rscHeadersUnvalidated,
+        });
     if (forcedCacheControl || middlewareModule || edgeMiddlewareRunner) {
       const originalWriteHead = res.writeHead.bind(res);
       // Cache-control values seen BEFORE a later wrapper rewrote the headers argument.
@@ -1631,7 +1670,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         }
         res.removeHeader("cache-tag");
         for (const alt of SHARED_CACHE_ALTERNATE_HEADERS) res.removeHeader(alt);
-        res.setHeader("cache-control", forcedCacheControl);
+        res.setHeader("cache-control", previewRequest ? "private, no-store" : forcedCacheControl);
         return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
       } as typeof res.writeHead;
       // Accessor instead of a plain assignment: later wrappers install themselves with
@@ -1698,54 +1737,11 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           })
         )
           return;
-        // S14/S41: memoized per file. Plain HEAD without If-None-Match never reads a cold
-        // artifact; small GETs (<= 512 KiB) read once and compute/cache the ETag in memory
-        // (avoiding a double open + stream setup on every tiny chunk); large artifacts (> 512 KiB)
-        // stream both ETag hashing and response body with O(1) memory.
-        let smallBody: Buffer | undefined;
-        let etag: string | null;
-        if (req.method === "HEAD" && !req.headers["if-none-match"]) {
-          etag = getCachedStaticAssetEtag(filePath, staticStat) ?? null;
-        } else {
-          const cachedEtag = getCachedStaticAssetEtag(filePath, staticStat);
-          if (cachedEtag !== undefined) {
-            etag = cachedEtag;
-          } else if (staticStat.size <= STATIC_STREAM_THRESHOLD_BYTES) {
-            smallBody = await readFile(filePath);
-            etag = staticAssetEtagForFile(filePath, staticStat, () => smallBody!);
-          } else {
-            etag = await staticAssetEtagForFileAsync(filePath, staticStat);
-          }
-        }
-        const responseHeaders: Record<string, string | string[]> = {
+        await serveDiskAsset(req, res, filePath, staticStat, {
           "content-type": getContentType(staticPathname),
           "cache-control": cacheControl,
-          ...(etag !== null ? { etag } : {}),
           ...headers,
-        };
-        if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
-          res.writeHead(304, responseHeaders);
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          ...responseHeaders,
-          // N31: REQUIRED for HEAD — Node marks a HEAD response as body-less and then emits
-          // NEITHER Content-Length NOR Transfer-Encoding, so a HEAD reported no size at all
-          // where `next start` answers with the real Content-Length (measured: 309404 for a
-          // fixture chunk). Same bug the image optimizer already fixed; see sendImageResponse.
-          "content-length": String(staticStat.size),
         });
-        // S14: HEAD sends no body; a large asset is streamed rather than held resident.
-        if (req.method === "HEAD") {
-          res.end();
-          return;
-        }
-        if (staticStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-          pipeline(createReadStream(filePath), res, () => undefined);
-          return;
-        }
-        res.end(smallBody ?? (await readFile(filePath)));
         return;
       }
       // A missing `/_next/static/*` asset is a plain 404 — these paths are never app routes, so
@@ -1827,47 +1823,10 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             methodNotAllowed(res);
             return;
           }
-          // Mirror S14/S41 static-asset controls: HEAD without If-None-Match answers from stat
-          // metadata without reading the file, small GETs read once and reuse the memoized ETag,
-          // conditional requests return 304, and large GET artifacts (> 512 KiB) stream.
-          let smallBody: Buffer | undefined;
-          let etag: string | null;
-          if (req.method === "HEAD" && !req.headers["if-none-match"]) {
-            etag = getCachedStaticAssetEtag(filePath, dataStat) ?? null;
-          } else {
-            const cachedEtag = getCachedStaticAssetEtag(filePath, dataStat);
-            if (cachedEtag !== undefined) {
-              etag = cachedEtag;
-            } else if (dataStat.size <= STATIC_STREAM_THRESHOLD_BYTES) {
-              smallBody = await readFile(filePath);
-              etag = staticAssetEtagForFile(filePath, dataStat, () => smallBody!);
-            } else {
-              etag = await staticAssetEtagForFileAsync(filePath, dataStat);
-            }
-          }
-          const responseHeaders: Record<string, string> = {
+          await serveDiskAsset(req, res, filePath, dataStat, {
             "content-type": "application/json; charset=utf-8",
             "cache-control": "public, max-age=0, must-revalidate",
-            ...(etag !== null ? { etag } : {}),
-          };
-          if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
-            res.writeHead(304, responseHeaders);
-            res.end();
-            return;
-          }
-          res.writeHead(200, {
-            ...responseHeaders,
-            "content-length": String(dataStat.size),
           });
-          if (req.method === "HEAD") {
-            res.end();
-            return;
-          }
-          if (dataStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-            pipeline(createReadStream(filePath), res, () => undefined);
-            return;
-          }
-          res.end(smallBody ?? (await readFile(filePath)));
           return;
         }
         // Anything else falls through to normal resolution exactly as before — deliberately,
@@ -2109,7 +2068,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         extOutputId &&
         !handlerLoader.has(extOutputId) &&
         !staticManifestCovers(extOutputId) &&
-        servePublicFileFromDisk(req, res, extOutputId, extResolvedHeaders, buildId)
+        (await servePublicFileFromDisk(req, res, extOutputId, extResolvedHeaders, buildId))
       ) {
         return;
       }
@@ -2215,7 +2174,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // manifest can't key) — it applies the same resolved-header merge itself.
       if (
         !staticManifestCovers(resolution.matchedPathname) &&
-        servePublicFileFromDisk(req, res, resolvedPathname, resolution.resolvedHeaders, buildId)
+        (await servePublicFileFromDisk(
+          req,
+          res,
+          resolvedPathname,
+          resolution.resolvedHeaders,
+          buildId,
+        ))
       ) {
         return;
       }

@@ -16,6 +16,7 @@
 import { createHash } from "node:crypto";
 import type { RoutingReadiness } from "../../composition-plan/index.js";
 import { legacyInternalSecretName } from "./internal-secret.js";
+import { retentionCleanupServiceAccountName } from "./retention-cleanup.js";
 import {
   assertSafeBuildId,
   assertSafeKubernetesObjectName,
@@ -689,7 +690,16 @@ ${podExecRule}  - apiGroups: [""]
     verbs: ["get"]
 ${jobRule}
 ${configMapRule}
-  # Edge revert and retention probe ONLY this release's known dispatch Secret(s) by exact name.
+${
+  hasRetention
+    ? `  # After state commit, reconcile only this release's standby cleanup targets.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles"]
+    resourceNames: ["${retentionCleanupServiceAccountName(releaseName)}"]
+    verbs: ["get", "patch"]
+`
+    : ""
+}  # Edge revert and retention probe ONLY this release's known dispatch Secret(s) by exact name.
 ${secretRule}
   # E6's retained stable-resource sweep lists PodDisruptionBudgets by label, reads each
   # to confirm it selects the pool it claims to, and deletes the obsolete ones. Without

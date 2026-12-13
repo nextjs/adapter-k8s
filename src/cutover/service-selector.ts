@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { isIP } from "node:net";
 import { execCapture, EXEC_TIMEOUTS, type ExecCaptureResult } from "../cli/exec.js";
 import {
@@ -12,7 +13,7 @@ import { GkeBackends } from "./gke-backends.js";
 
 type Selector = Record<string, string>;
 interface Pod {
-  metadata: { name: string; uid: string; deletionTimestamp?: string };
+  metadata: { name: string; uid: string; labels?: Selector; deletionTimestamp?: string };
   status: { podIP: string; conditions?: { type: string; status: string }[] };
 }
 const VERSION = "app.kubernetes.io/version";
@@ -20,6 +21,71 @@ const COMPONENT = "app.kubernetes.io/component";
 const WARMUP_MS = 300_000;
 const STABLE_MS = 30_000;
 const RECOVERY_PATH = "/metadata/annotations/adapter-k8s.io~1backend-warmup";
+
+export interface WarmupResume {
+  label: string;
+  uid: string;
+}
+export const warmupLabelPattern = /^adapter-k8s\.io\/warm-[0-9a-f]{32}$/;
+const MARKER = "adapter-k8s.io/backend-warmup";
+
+function overlapSelector(original: Selector, key: string) {
+  const overlap = { ...original, [key]: "1" };
+  delete overlap[VERSION];
+  delete overlap[COMPONENT];
+  return overlap;
+}
+
+// The caller derives both selectors independently from committed state. Never use
+// the annotation as a source of labels, commands or destinations.
+export function verifyWarmup(
+  resume: WarmupResume,
+  original: Selector,
+  next: Selector,
+  annotations: Selector | undefined,
+  live: Selector,
+) {
+  const raw = annotations?.[MARKER];
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(raw ?? "null");
+  } catch {
+    /* Treat malformed recovery data as a mismatch. */
+  }
+  labelSelector(original);
+  labelSelector(next);
+  if (
+    !resume.uid ||
+    unfinishedWarmup("rollback", original) ||
+    unfinishedWarmup("rollback", next) ||
+    !warmupLabelPattern.test(resume.label) ||
+    !annotations?.["cloud.google.com/neg-status"] ||
+    !raw ||
+    !isDeepStrictEqual(live, overlapSelector(original, resume.label)) ||
+    !isDeepStrictEqual(recorded, { original, next, label: resume.label })
+  ) {
+    throw new Error(
+      "Cannot resume warm-up: expected the exact interrupted GKE rollback selector, label and build pair",
+    );
+  }
+  return raw;
+}
+
+// An interrupted overlap selects a fixed set of pods. Carrying that label into a
+// permanent selector would silently lose endpoints as those pods are replaced.
+export function unfinishedWarmup(
+  service: string,
+  selector: Selector,
+  annotations?: Selector,
+): string | undefined {
+  if (
+    Object.hasOwn(annotations ?? {}, MARKER) ||
+    Object.keys(selector).some((key) => key.startsWith("adapter-k8s.io/warm-"))
+  ) {
+    return `Service ${service} has an unfinished backend warm-up. Check for an active cutover. If interrupted, see docs/lifecycle.md for rollback --resume-warmup or manual recovery.`;
+  }
+  return undefined;
+}
 
 function labelSelector(selector: Selector): string {
   if (!Object.keys(selector).length) throw new Error("Refusing an empty pod selector");
@@ -76,14 +142,36 @@ export async function replaceServiceSelector(opts: {
   next: Selector;
   annotations?: Record<string, string> | undefined;
   projectId?: string | undefined;
+  resume?: WarmupResume | undefined;
+  confirmRouting?: (() => Promise<void>) | undefined;
+  confirmState?: (() => Promise<void>) | undefined;
 }): Promise<ExecCaptureResult> {
   const { namespace, service, original, next, annotations, projectId } = opts;
   assertSafeNamespace(namespace);
   assertSafeServiceName(service);
+  const { resume } = opts;
+  const blocked =
+    unfinishedWarmup(service, original, resume ? undefined : annotations) ??
+    unfinishedWarmup(service, next);
+  if (blocked) return { exitCode: 1, stdout: "", stderr: blocked };
   labelSelector(original);
   labelSelector(next);
-  if (!annotations?.["cloud.google.com/neg"] && !annotations?.["cloud.google.com/neg-status"])
+  const switchDirectly = async () => {
+    try {
+      await opts.confirmRouting?.();
+    } catch (error) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : "Routing readiness check failed",
+      };
+    }
     return replace(namespace, service, original, next);
+  };
+  if (resume && !annotations?.["cloud.google.com/neg-status"])
+    throw new Error("Cannot resume warm-up without a GKE NEG");
+  if (!annotations?.["cloud.google.com/neg"] && !annotations?.["cloud.google.com/neg-status"])
+    return switchDirectly();
 
   // GKE's admission webhook adds {ingress:true} to internal ClusterIP Services
   // too. That marker alone creates no NEG. Standalone exposed ports or an
@@ -99,29 +187,31 @@ export async function replaceServiceSelector(opts: {
         "ingress" in requested &&
         requested.ingress === true
       ) {
-        return replace(namespace, service, original, next);
+        return switchDirectly();
       }
     } catch {
       // Malformed annotations take the existing fail-closed verification path.
     }
   }
 
-  const key = `adapter-k8s.io/warm-${randomUUID().replaceAll("-", "")}`;
+  const key = resume?.label ?? `adapter-k8s.io/warm-${randomUUID().replaceAll("-", "")}`;
   const labelPath = `/metadata/labels/${key.replaceAll("/", "~1")}`;
-  const overlap = { ...original, [key]: "1" };
-  delete overlap[VERSION];
-  delete overlap[COMPONENT];
+  const overlap = overlapSelector(original, key);
   const labelled: Pod[] = [];
   // Keep an exact recovery snapshot on the Service if the process/Job is killed during
   // overlap. Both builds remain selected; operators can restore without guessing a
   // topology-changing rollback's original component or custom selector constraints.
-  const recovery = JSON.stringify({ original, next, label: key });
+  const recovery = resume
+    ? verifyWarmup(resume, original, next, annotations, overlap)
+    : JSON.stringify({ original, next, label: key });
   const clearRecovery = [
+    ...(resume ? [{ op: "test", path: "/metadata/uid", value: resume.uid }] : []),
     { op: "test", path: RECOVERY_PATH, value: recovery },
     { op: "remove", path: RECOVERY_PATH },
   ];
   let overlapAttempted = false;
-  let mayCleanLabels = true;
+  let finalAttempted = false;
+  let mayCleanLabels = !resume;
   const list = async (selector: Selector): Promise<Pod[]> => {
     const result = await execCapture(
       "kubectl",
@@ -176,9 +266,19 @@ export async function replaceServiceSelector(opts: {
     // Discovery/authentication must succeed before admitting any new endpoints.
     const refs = await backends.discover(neg);
     if (!refs.length) throw new Error(`No load-balancer backend is attached to ${service}'s NEG`);
-    const incoming = (await list(next)).filter(ready);
+    const candidates = await list(next);
+    const incoming = candidates.filter(ready);
     if (!incoming.length) throw new Error(`No ready incoming pods for ${service}`);
-    const outgoing = (await list(original)).filter(ready);
+    const previous = await list(original);
+    const outgoing = previous.filter(ready);
+    if (
+      resume &&
+      (!outgoing.length ||
+        incoming.length !== candidates.length ||
+        previous.length !== outgoing.length ||
+        [...outgoing, ...incoming].some((p) => p.metadata.labels?.[key] !== "1"))
+    )
+      throw new Error("Ready overlap pod set changed; preserve both builds for manual recovery");
     for (const pod of new Map(
       [...outgoing, ...incoming].map((p) => [p.metadata.uid, p]),
     ).values()) {
@@ -187,6 +287,7 @@ export async function replaceServiceSelector(opts: {
         throw new Error("Invalid cutover pod identity");
       // Record before patching: a lost API response may still have applied the label.
       labelled.push(pod);
+      if (resume) continue;
       const result = await execCapture(
         "kubectl",
         [
@@ -208,22 +309,37 @@ export async function replaceServiceSelector(opts: {
         throw new Error(`Could not label cutover pod ${pod.metadata.name}`);
     }
     console.log(`  → Warming GKE backends for ${service} with outgoing endpoints retained...`);
-    overlapAttempted = true;
-    const staged = await replace(namespace, service, original, overlap, [
-      { op: "add", path: RECOVERY_PATH, value: recovery },
-    ]);
-    if (staged.exitCode !== 0)
-      throw new Error(`Could not stage GKE backend overlap for ${service}`);
+    // Reuse the exact labelled pods. A failed resume must leave the existing
+    // overlap intact, including when discovery or health checks fail.
+    if (!resume) {
+      // Discovery and pod labelling can be slow. Recheck immediately before
+      // the first mutation that can send traffic to the incoming revision.
+      await opts.confirmRouting?.();
+      overlapAttempted = true;
+      const staged = await replace(namespace, service, original, overlap, [
+        { op: "add", path: RECOVERY_PATH, value: recovery },
+      ]);
+      if (staged.exitCode !== 0)
+        throw new Error(`Could not stage GKE backend overlap for ${service}`);
+    }
     const deadline = Date.now() + WARMUP_MS;
     let healthySince: number | undefined;
-    while (Date.now() < deadline) {
-      const live = (await list(next)).filter(ready);
+    const checkIncoming = async () => {
+      const all = await list(next);
+      const live = all.filter(ready);
       if (
+        (resume &&
+          (all.length !== live.length ||
+            live.length !== incoming.length ||
+            live.some((p) => p.metadata.labels?.[key] !== "1"))) ||
         !incoming.every((p) =>
           live.some((l) => l.metadata.uid === p.metadata.uid && l.status.podIP === p.status.podIP),
         )
       )
         throw new Error(`Incoming pod set changed while warming ${service}; retry cutover`);
+    };
+    while (Date.now() < deadline) {
+      await checkIncoming();
       let healthy = true;
       for (const ref of refs) {
         const ips = await backends.healthy(ref, neg);
@@ -234,6 +350,28 @@ export async function replaceServiceSelector(opts: {
       // Health observed by the control plane precedes propagation to individual GFEs.
       // Keep old endpoints available throughout this consecutive healthy interval.
       if (healthySince !== undefined && Date.now() - healthySince >= STABLE_MS) {
+        // GKE health reports IPs, not pod identities. A healthy result can arrive
+        // after Kubernetes has already begun evicting a verified backend.
+        if (resume) {
+          await opts.confirmState?.();
+          const current = await list(original);
+          if (
+            current.length !== outgoing.length ||
+            !current.every(
+              (p) =>
+                ready(p) &&
+                p.metadata.labels?.[key] === "1" &&
+                outgoing.some(
+                  (o) => o.metadata.uid === p.metadata.uid && o.status.podIP === p.status.podIP,
+                ),
+            )
+          )
+            throw new Error("Outgoing overlap pods changed during recovery");
+        }
+        await opts.confirmRouting?.();
+        await checkIncoming();
+        if (Date.now() >= deadline) break;
+        finalAttempted = true;
         const result = await replace(namespace, service, overlap, next, clearRecovery);
         if (result.exitCode !== 0)
           throw new Error(`Could not finish GKE selector cutover for ${service}`);
@@ -247,7 +385,7 @@ export async function replaceServiceSelector(opts: {
     );
   } catch (error) {
     let detail = error instanceof Error ? error.message : String(error);
-    if (overlapAttempted) {
+    if (overlapAttempted || finalAttempted) {
       // A timed-out PATCH can have succeeded. Read back before restoring, and never
       // overwrite a third party's selector. Retain labels if recovery is uncertain.
       mayCleanLabels = false;
@@ -258,22 +396,29 @@ export async function replaceServiceSelector(opts: {
       );
       if (read.exitCode === 0) {
         try {
-          const current = JSON.parse(read.stdout).spec.selector as Selector;
+          const live = JSON.parse(read.stdout);
+          const current = live.spec.selector as Selector;
           const equal = (a: Selector, b: Selector) =>
             Object.keys(a).length === Object.keys(b).length &&
             Object.entries(a).every(([k, v]) => b[k] === v);
-          if (equal(current, original)) mayCleanLabels = true;
-          else if (equal(current, overlap) || equal(current, next))
+          // The final patch switches traffic and clears the marker atomically.
+          // Once confirmed, switching straight back could select drained endpoints.
+          // Never undo a matching destination reached by a different writer.
+          if (
+            finalAttempted &&
+            equal(current, next) &&
+            live.metadata &&
+            (!resume || live.metadata.uid === resume.uid) &&
+            !unfinishedWarmup(service, current, live.metadata.annotations)
+          ) {
+            await cleanup();
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (resume) mayCleanLabels = false;
+          else if (equal(current, original)) mayCleanLabels = true;
+          else if (equal(current, overlap))
             mayCleanLabels =
-              (
-                await replace(
-                  namespace,
-                  service,
-                  current,
-                  original,
-                  equal(current, overlap) ? clearRecovery : [],
-                )
-              ).exitCode === 0;
+              (await replace(namespace, service, current, original, clearRecovery)).exitCode === 0;
         } catch {
           /* Preserve the overlap if the live selector cannot be established. */
         }

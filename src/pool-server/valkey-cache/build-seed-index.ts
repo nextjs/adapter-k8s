@@ -20,6 +20,7 @@
 // This module is bundled into cache-handler.cjs, which must evaluate cleanly in EVERY runtime
 // including edge — so node builtins are required lazily inside functions, never at module eval
 // (same rule as the Valkey client; see cache-handler-entry.ts).
+import { nextCacheTags } from "../../next-cache-tags.js";
 import type { SeedEntry } from "./incremental-cache-handler.js";
 
 interface StaticAssetRecord {
@@ -37,18 +38,6 @@ interface SeedSource {
   status: number;
   headers: Record<string, string>;
   tags: string[];
-}
-
-/** Parse the x-next-cache-tags header the build stamps on prerender records. */
-function seedTags(headers: Record<string, string> | undefined): string[] {
-  const raw = Object.entries(headers ?? {}).find(
-    ([name]) => name.toLowerCase() === "x-next-cache-tags",
-  )?.[1];
-  if (!raw) return [];
-  return raw
-    .split(",")
-    .map((tag) => tag.trim())
-    .filter(Boolean);
 }
 
 /** Response headers for the seed value: everything except the internal tag transport. */
@@ -82,7 +71,7 @@ export function buildSeedSources(assets: StaticAssetRecord[]): Map<string, SeedS
       htmlPath: asset.filePath,
       status: asset.status ?? 200,
       headers: seedHeaders(asset.headers),
-      tags: seedTags(asset.headers),
+      tags: nextCacheTags(asset.headers),
     };
     const rsc = rscByPathname.get(asset.pathname);
     if (rsc !== undefined) source.rscPath = rsc;
@@ -285,7 +274,7 @@ async function fsMirrorSeed(
   }
   return {
     lastModified: Math.round(stat.mtimeMs),
-    tags: seedTags(meta?.headers),
+    tags: nextCacheTags(meta?.headers),
     value: {
       kind: "APP_PAGE",
       html,

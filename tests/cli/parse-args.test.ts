@@ -198,3 +198,16 @@ describe("resolveCliReleaseName", () => {
     ).toBe("selected-release");
   });
 });
+
+it("requires a specific interrupted rollback for --resume-warmup", () => {
+  const key = "adapter-k8s.io/warm-" + "a".repeat(32);
+  expect(parseArgs(argv("rollback", "--resume-warmup", key)).flags["resume-warmup"]).toBe(key);
+  for (const args of [
+    ["rollback", "--resume-warmup"],
+    ["deploy", "--resume-warmup", key],
+    ["rollback", "--resume-warmup", "true"],
+    ["rollback", "--resume-warmup", key, "--dry-run"],
+  ]) {
+    expect(() => parseArgs(argv(...args))).toThrow(/resume-warmup/);
+  }
+});

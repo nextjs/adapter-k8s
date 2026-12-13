@@ -160,6 +160,7 @@ async function deleteOwnedVersionedCompanion(options: {
 // if deletion fails, leave the Deployment alone rather than asking a still-live HPA to
 // fight the scale command.
 export async function scaleDownPreviousBuild(opts: {
+  stillCurrent: () => Promise<boolean>;
   releaseName: string;
   namespace: string;
   buildId: string;
@@ -182,6 +183,7 @@ export async function scaleDownPreviousBuild(opts: {
         poolName,
         previousBuildId,
       );
+      if (!(await opts.stillCurrent())) return;
       const hpaDelete = await execCapture(
         "kubectl",
         ["delete", "hpa", poolPrevHpa, "-n", namespace, "--ignore-not-found"],
@@ -196,6 +198,8 @@ export async function scaleDownPreviousBuild(opts: {
         );
         continue;
       }
+      // Another promotion may have committed while kubectl removed the HPA.
+      if (!(await opts.stillCurrent())) return;
       const scaleDown = await execCapture(
         "kubectl",
         ["scale", `deployment/${poolPrevName}`, "-n", namespace, `--replicas=${replicas}`],
@@ -222,10 +226,11 @@ export async function scaleDownPreviousBuild(opts: {
 
 // 7g (E6). Clean up old deployments and the retained/versioned objects nothing needs.
 // Step 7f parks the previous build, with one replica per pool when retention is enabled.
-// Delete anything that isn't the current or previous build. Classify by EXACT deployment name
+// Only retire the displaced build. Classify by EXACT deployment name
 // (reconstructed with the same sanitizer the template uses) rather than a 12-char normalized
 // substring — a shared prefix between two build ids could otherwise delete the wrong build.
 export async function gcSupersededResources(opts: {
+  displacedBuildId: string | null;
   releaseName: string;
   namespace: string;
   buildId: string;
@@ -236,6 +241,14 @@ export async function gcSupersededResources(opts: {
   hasHealthCheckPolicy: boolean;
 }): Promise<void> {
   const { releaseName, namespace, buildId, previousBuildId, pools, previousPools } = opts;
+  // The old rollback target is the only build known to have fallen out of the
+  // committed pair. Another CLI can already be warming an as-yet uncommitted build.
+  const displaced =
+    previousBuildId &&
+    opts.displacedBuildId !== buildId &&
+    opts.displacedBuildId !== previousBuildId
+      ? opts.displacedBuildId
+      : null;
   const routingDeploy = routingServiceDeploymentName(releaseName);
   const currentRouteExtJob = routeExtJobName(releaseName, buildId);
   const currentDeployNames = new Set(
@@ -350,6 +363,8 @@ export async function gcSupersededResources(opts: {
         continue;
       }
 
+      if (rawBuildId !== displaced) continue;
+
       // Delete only an object whose release ownership and template identity both agree.
       console.log(`  → Deleting old build: ${name}`);
       const delDeploy = await execCapture(
@@ -444,7 +459,14 @@ export async function gcSupersededResources(opts: {
   );
   if (oldJobs.exitCode === 0) {
     for (const jobName of oldJobs.stdout.trim().split("\n")) {
-      if (!jobName || jobName === currentRouteExtJob) continue;
+      if (
+        !jobName ||
+        jobName === currentRouteExtJob ||
+        !displaced ||
+        displaced === previousBuildId ||
+        jobName !== routeExtJobName(releaseName, displaced)
+      )
+        continue;
       await execCapture("kubectl", ["delete", "job", jobName, "-n", namespace], {
         timeoutMs: EXEC_TIMEOUTS.kubectl,
       });
@@ -494,6 +516,7 @@ export async function gcSupersededResources(opts: {
           } | null;
           if (
             !inventory?.buildId ||
+            inventory.buildId !== displaced ||
             inventory.buildId === buildId ||
             inventory.buildId === previousBuildId
           )
@@ -537,7 +560,13 @@ export async function gcSupersededResources(opts: {
     );
     if (snapshots.exitCode === 0) {
       for (const cmName of snapshots.stdout.trim().split("\n")) {
-        if (!cmName || keepSnapshots.has(cmName)) continue;
+        if (
+          !cmName ||
+          keepSnapshots.has(cmName) ||
+          !displaced ||
+          cmName !== routingManifestSnapshotName(releaseName, displaced)
+        )
+          continue;
         console.log(`  → Deleting old routing-manifest snapshot: ${cmName}`);
         await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
           timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -566,7 +595,13 @@ export async function gcSupersededResources(opts: {
       );
       if (plans.exitCode === 0) {
         for (const cmName of plans.stdout.trim().split("\n")) {
-          if (!cmName || keepPlans.has(cmName)) continue;
+          if (
+            !cmName ||
+            keepPlans.has(cmName) ||
+            !displaced ||
+            cmName !== compositionPlanConfigMapName(releaseName, displaced)
+          )
+            continue;
           console.log(`  → Deleting old composition plan: ${cmName}`);
           await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
             timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -600,7 +635,13 @@ export async function gcSupersededResources(opts: {
     );
     if (emitMetas.exitCode === 0) {
       for (const cmName of emitMetas.stdout.trim().split("\n")) {
-        if (!cmName || keepEmitMeta.has(cmName)) continue;
+        if (
+          !cmName ||
+          keepEmitMeta.has(cmName) ||
+          !displaced ||
+          cmName !== emitMetadataConfigMapName(releaseName, displaced)
+        )
+          continue;
         console.log(`  → Deleting old emit-metadata ConfigMap: ${cmName}`);
         await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
           timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -892,6 +933,7 @@ export async function readLiveCapacity(
 // discovery-loop note in rollback.ts) or the autoscaler immediately rescales the parked
 // build back to minReplicas.
 export async function scaleDownCurrentBuild(opts: {
+  stillCurrent: () => Promise<boolean>;
   namespace: string;
   currentDeploys: PoolDeploy[];
   replicas?: number;
@@ -899,11 +941,13 @@ export async function scaleDownCurrentBuild(opts: {
   const { namespace, currentDeploys } = opts;
   for (const currentDeploy of currentDeploys) {
     console.log(`  → Scaling down current build: ${currentDeploy.name}`);
+    if (!(await opts.stillCurrent())) return;
     await execOrThrow(
       "kubectl",
       ["delete", "hpa", currentDeploy.hpa, "-n", namespace, "--ignore-not-found"],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
+    if (!(await opts.stillCurrent())) return;
     await execOrThrow(
       "kubectl",
       [

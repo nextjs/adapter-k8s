@@ -161,8 +161,8 @@ Attaches to a Gateway someone else owns: emits **HTTPRoutes only** — no Gatewa
 
 ### `envoyNativeRouting(options?)`
 
-`{ gatewayClassName? /* default 'eg' */, messageTimeoutMs? /* default 4000 */, escapedSlashes? /* 'policy' | 'external' */ }`.
-Requires the exposure to provide a Gateway API capability with the SAME class, and that class must be controlled by `gateway.envoyproxy.io/gatewayclass-controller` — emits `EnvoyExtensionPolicy` (+ `ClientTrafficPolicy` unless `escapedSlashes: 'external'`).
+`{ gatewayClassName? /* default 'eg' */, controllerName?, messageTimeoutMs? /* default 4000 */, escapedSlashes? /* 'policy' | 'external' */ }`.
+The exposure must use the same Envoy Gateway class. Set `controllerName` to the GatewayClass's `spec.controllerName` when it differs from the default `gateway.envoyproxy.io/gatewayclass-controller`. Deploy checks that controller's status on `EnvoyExtensionPolicy` and on `ClientTrafficPolicy` when emitted.
 
 Merged-gateway caveat (EnvoyProxy `mergeGateways: true`): Envoy Gateway rejects a ClientTrafficPolicy whose listener shares a port with another Gateway's HTTP listener — deploying a SECOND adapter release onto the same merged port flips BOTH releases' policies to `Accepted=False` and the new deploy stalls at composition-plan readiness. On merged-gateway classes set `escapedSlashes: 'external'` (skips the CTP; handle escaped-slash pass-through at the class level, e.g. an EnvoyPatchPolicy) or give each release its own listener port.
 

@@ -1360,6 +1360,8 @@ export function portableRouting(): RoutingComponent {
 export function envoyNativeRouting(
   options: {
     gatewayClassName?: string;
+    /** GatewayClass.spec.controllerName used to identify Envoy's policy status. */
+    controllerName?: string;
     messageTimeoutMs?: number;
     escapedSlashes?: "policy" | "external";
   } = {},
@@ -1369,6 +1371,21 @@ export function envoyNativeRouting(
   }
   const className = options.gatewayClassName ?? "eg";
   assertSafeKubernetesObjectName(className, "GatewayClass name");
+  // GatewayClass names and controller identities are independent. In particular,
+  // multiple Envoy installations can publish status under distinct controller names.
+  const { controllerName = "gateway.envoyproxy.io/gatewayclass-controller" } = options;
+  // Gateway API GatewayController is a domain-prefixed path, not a DNS label.
+  if (
+    typeof controllerName !== "string" ||
+    controllerName.length > 253 ||
+    !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\/[A-Za-z0-9/._~%!$&'()*+,;=:-]+$/.test(
+      controllerName,
+    )
+  ) {
+    throw new Error(
+      "Invalid envoyNativeRouting controllerName: expected a domain-prefixed path of at most 253 characters",
+    );
+  }
   const configuredMessageTimeoutMs = options.messageTimeoutMs;
   if (
     configuredMessageTimeoutMs !== undefined &&
@@ -1433,7 +1450,7 @@ export function envoyNativeRouting(
           },
           conditionsAt: {
             kind: "ancestors",
-            controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+            controllerName,
           },
           condition: {
             type: "Accepted",
@@ -1521,7 +1538,7 @@ export function envoyNativeRouting(
         },
         conditionsAt: {
           kind: "ancestors",
-          controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+          controllerName,
         },
         condition: {
           type: "Accepted",

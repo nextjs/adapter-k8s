@@ -1,4 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
 import { Redis } from "ioredis";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +17,7 @@ import {
 } from "../../../src/pool-server/valkey-cache/tag-manifest.js";
 import type { ValkeyClient } from "../../../src/pool-server/valkey-cache/client.js";
 import type { CacheEntry } from "../../../src/pool-server/valkey-cache/types.js";
+import { ValkeyIncrementalCacheHandler } from "../../../src/pool-server/valkey-cache/incremental-cache-handler.js";
 import { ValkeyCacheHandler } from "../../../src/pool-server/valkey-cache/use-cache-handler.js";
 
 // Integration test against a real ephemeral Valkey (Docker). Skipped when Docker is
@@ -80,7 +85,12 @@ async function preparedGet(
   return run(() => handler.get(cacheKey, softTags));
 }
 
-describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
+// An explicit binary also works on hosts without Docker. Always launch a
+// private, disposable server rather than accepting a shared cache URL.
+const serverBinary = process.env.ADAPTER_K8S_TEST_VALKEY_SERVER;
+describe.skipIf(!dockerAvailable && !serverBinary)("ValkeyCacheHandler (integration)", () => {
+  let server: ChildProcess | undefined;
+  let serverDir: string | undefined;
   const containerName = `adapter-k8s-valkey-test-${process.pid}`;
   let url = "";
   const clients: Redis[] = [];
@@ -92,6 +102,35 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
   };
 
   beforeAll(async () => {
+    if (serverBinary) {
+      serverDir = mkdtempSync(join(tmpdir(), "adapter-vk-"));
+      url = join(serverDir, "vk.sock");
+      server = spawn(
+        serverBinary,
+        [
+          "--port",
+          "0",
+          "--unixsocket",
+          url,
+          "--unixsocketperm",
+          "700",
+          "--dir",
+          serverDir,
+          "--save",
+          "",
+          "--appendonly",
+          "no",
+        ],
+        { stdio: "ignore" },
+      );
+      await once(server, "spawn");
+      for (let i = 0; i < 100; i++) {
+        if (existsSync(url)) return;
+        if (server.exitCode !== null) break;
+        await sleep(50);
+      }
+      throw new Error("Local Valkey did not open its private socket");
+    }
     docker([
       "run",
       "-d",
@@ -118,6 +157,15 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
 
   afterAll(async () => {
     await Promise.all(clients.map((c) => c.quit().catch(() => undefined)));
+    if (serverBinary) {
+      if (server?.pid && server.exitCode === null && server.signalCode === null) {
+        const closed = once(server, "close");
+        server.kill();
+        await closed;
+      }
+      if (serverDir) rmSync(serverDir, { recursive: true, force: true });
+      return;
+    }
     try {
       docker(["rm", "-f", containerName]);
     } catch {
@@ -207,6 +255,39 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
     expect(await h.getExpiration(["never"])).toBe(0);
   });
 
+  it("keeps the newer computation when a slower replica finishes last despite clock skew", async () => {
+    const replica = (offset: number) =>
+      new ValkeyCacheHandler({
+        client: newClient(),
+        buildId: "b-overlap",
+        now: () => Date.now() + offset,
+      });
+    // The slow replica's raw timestamp is later, but its computation started
+    // ten seconds earlier. Only the server-clock timestamps are comparable.
+    const slow = replica(20_000);
+    const fast = replica(-20_000);
+    const start = Date.now();
+    const key = `overlap-${start}`;
+    const reader = replica(0);
+    // A blanket first-write-wins rule must also fail. Verify the seed is
+    // visible before the two overlapping computations replace it.
+    await reader.set(key, Promise.resolve(makeEntry("seed", { timestamp: start - 25_000 })));
+    expect(await readStream((await reader.get(key, []))!.value)).toBe("seed");
+    let finish!: (entry: CacheEntry) => void;
+    const pending = new Promise<CacheEntry>((resolve) => {
+      finish = resolve;
+    });
+    const olderWrite = slow.set(key, pending);
+    await fast.set(key, Promise.resolve(makeEntry("new", { timestamp: start - 20_000 })));
+    finish(makeEntry("old", { timestamp: start + 20_000 - 10_000 }));
+    await olderWrite;
+
+    // Read through a fresh replica, independent of all three writers.
+    const hit = await replica(0).get(key, []);
+    expect(hit).toBeDefined();
+    expect(await readStream(hit!.value)).toBe("new");
+  });
+
   it("a concurrent get waits for an in-flight set (single-flight)", async () => {
     const h = new ValkeyCacheHandler({ client: newClient(), buildId: "b-sf", now: () => 1000 });
     let resolveEntry!: (e: CacheEntry) => void;
@@ -221,6 +302,29 @@ describe.skipIf(!dockerAvailable)("ValkeyCacheHandler (integration)", () => {
     const got = await getP;
     expect(got).toBeDefined();
     expect(await readStream(got!.value)).toBe("late");
+  });
+
+  it("invalidates a materialized ISR page from use-cache on another replica and admits regeneration", async () => {
+    const buildId = "shared-isr";
+    const pages = new ValkeyIncrementalCacheHandler({ client: newClient(), buildId });
+    const peer = new ValkeyCacheHandler({ client: newClient(), buildId });
+    const page = {
+      kind: "APP_PAGE",
+      html: "build",
+      headers: { "X-Next-Cache-Tags": ["layout", "price, stock"] },
+    };
+    await pages.set("/item", page);
+    expect((await pages.getStored("/item"))?.value).toEqual(page);
+    // The shared watermark is measured in whole Valkey milliseconds.
+    await sleep(5);
+    await peer.updateTags(["stock"], { expire: 60 });
+    expect((await pages.getStored("/item"))?.isStale).toBe(true);
+    await peer.updateTags(["price"]);
+    expect(await pages.getStored("/item")).toBeNull();
+    await pages.set("/item", { ...page, html: "new" });
+    const fresh = await pages.getStored("/item");
+    expect(fresh?.value).toEqual({ ...page, html: "new" });
+    expect(fresh?.isStale).toBeFalsy();
   });
 
   it("CROSS-REPLICA: updateTags on handler A invalidates get on handler B", async () => {

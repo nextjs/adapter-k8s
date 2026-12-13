@@ -29,6 +29,7 @@ import {
 } from "../emit/templates/utils.js";
 import { DIGEST_RE } from "../pipeline/digests.js";
 import { parseTargetPlatform, type TargetPlatform } from "../target-platform.js";
+import { validateScaling, type PoolScaling } from "../cli/build-policy.js";
 import type { EmitMetadata } from "../cli/emit.js";
 import type { CutoverInputs } from "./inputs.js";
 import type { LoadedCompositionPlan } from "../cli/composition-plan.js";
@@ -50,6 +51,8 @@ export interface JobEmitMetadata {
   hasPortableOrigin: boolean;
   hasRoutingTier: boolean;
   hasHealthCheckPolicy: boolean;
+  hasRetentionCleanup?: boolean;
+  scaling?: PoolScaling;
   projectId: string | undefined;
 }
 
@@ -154,10 +157,16 @@ export function readJobEmitMetadata(metadataPath: string): JobEmitMetadata {
     builtTargetPlatform: parseTargetPlatform(platformRaw, "emit-metadata targetPlatforms"),
     hasRouteExtJob: meta.hasRouteExtJob === true,
     hasEnvoyExtensionPolicy: meta.hasEnvoyExtensionPolicy === true,
-    cdnEnabled: meta.cdnEnabled === true,
+    cdnEnabled: meta.cdnEnabled === true && meta.invalidateOnDeploy !== false,
+    ...(meta.scaling !== undefined
+      ? { scaling: validateScaling(meta.scaling, meta.poolTopology) }
+      : {}),
     hasPortableOrigin: meta.hasPortableOrigin === true,
     hasRoutingTier: meta.hasRoutingTier,
     hasHealthCheckPolicy: meta.hasHealthCheckPolicy,
+    ...(typeof meta.hasRetentionCleanup === "boolean"
+      ? { hasRetentionCleanup: meta.hasRetentionCleanup }
+      : {}),
     projectId: typeof meta.projectId === "string" && meta.projectId ? meta.projectId : undefined,
   };
 }
@@ -338,6 +347,9 @@ export function buildCutoverInputsFromCluster(opts: {
     hasPortableOrigin: metadata.hasPortableOrigin,
     hasRoutingTier: metadata.hasRoutingTier,
     hasHealthCheckPolicy: metadata.hasHealthCheckPolicy,
+    ...(metadata.hasRetentionCleanup !== undefined
+      ? { hasRetentionCleanup: metadata.hasRetentionCleanup }
+      : {}),
     previousReplicasByPool,
     state,
     compositionSnapshot,
@@ -349,5 +361,6 @@ export function buildCutoverInputsFromCluster(opts: {
     hasRouteExtJob: metadata.hasRouteExtJob,
     hasEnvoyExtensionPolicy: metadata.hasEnvoyExtensionPolicy,
     cdnEnabled: metadata.cdnEnabled,
+    ...(metadata.scaling ? { scaling: metadata.scaling } : {}),
   };
 }

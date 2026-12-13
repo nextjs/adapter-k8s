@@ -9,6 +9,7 @@ import { runEmit } from "./emit.js";
 import { runDestroy } from "./destroy.js";
 import { runDoctor } from "./doctor.js";
 import { runDescribe } from "./describe.js";
+import { warmupLabelPattern } from "../cutover/service-selector.js";
 import { runRollback } from "./rollback.js";
 import { runTail } from "./tail.js";
 import { runEmulate } from "./emulate.js";
@@ -42,6 +43,7 @@ const BOOLEAN_FLAGS = new Set([
 // Value flags REQUIRE a value — a missing value is a hard error, never a silent `true`
 // (a `--project-id` that parsed as boolean would later crash deep inside init).
 const VALUE_FLAGS = new Set([
+  "resume-warmup",
   "project-id",
   "region",
   "host",
@@ -126,6 +128,18 @@ export function parseArgs(argv: string[]): {
     return { command: "help", flags };
   }
 
+  const resume = flags["resume-warmup"];
+  if (
+    resume !== undefined &&
+    (command !== "rollback" ||
+      flags["dry-run"] ||
+      typeof resume !== "string" ||
+      !warmupLabelPattern.test(resume))
+  ) {
+    throw new Error(
+      "--resume-warmup requires rollback and the exact adapter-k8s.io/warm-… label from the interrupted Service",
+    );
+  }
   // Validate --port at the boundary: parseInt("abc", 10) is NaN, which would otherwise
   // flow into emulate's Envoy listener config and readiness probe silently.
   if (flags["port"] !== undefined) {
@@ -181,6 +195,7 @@ Options:
   --release-name <name>    Helm release name (default: verified build/infra metadata, then directory)
   --namespace <name>       Kubernetes namespace (init; default: persisted value or default)
   --standard               Provision a GKE Standard cluster instead of Autopilot (init)
+  --resume-warmup <label>  Resume an interrupted single-pool GKE rollback after stopping the prior CLI
   --skip-build             Skip next build (deploy, emulate)
   --skip-push              Skip docker build + push (deploy)
   --skip-cleanup           Keep outgoing capacity and superseded resources after cutover
@@ -440,6 +455,7 @@ async function main(): Promise<void> {
 
     case "rollback": {
       await runRollback({
+        resumeLabel: flags["resume-warmup"] as string | undefined,
         projectDir,
         releaseName,
         skipCleanup: flags["skip-cleanup"] === true,

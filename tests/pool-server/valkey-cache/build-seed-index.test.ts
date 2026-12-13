@@ -40,7 +40,7 @@ describe("buildSeedSources", () => {
       asset({
         pathname: "/blog/tim",
         filePath: ".next/server/app/blog/tim.html",
-        headers: { "x-next-cache-tags": "_N_T_/blog/tim,_N_T_/blog", vary: "rsc" },
+        headers: { "X-Next-Cache-Tags": ["_N_T_/blog/tim", "_N_T_/blog"], vary: "rsc" },
       }),
       asset({ pathname: "/blog/tim.rsc", filePath: ".next/server/app/blog/tim.rsc" }),
     ] as never);

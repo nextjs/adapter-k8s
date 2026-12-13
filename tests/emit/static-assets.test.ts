@@ -22,6 +22,29 @@ function outputs(over: Partial<AdapterOutputs> = {}): AdapterOutputs {
 const PROJ = "/proj";
 
 describe("buildStaticManifest", () => {
+  it.each(["", "/docs"])("preserves Pages error statuses under basePath %s", (base) => {
+    const files = [
+      ["/404", ".next/server/pages/404.html"],
+      ["/500", "custom-dist/server/pages/500.html"],
+      ["/blog/404", ".next/server/pages/blog/404.html"],
+      ["/other", ".next/server/pages/500.html"],
+      ["/500.txt", "public/500.txt"],
+    ] as const;
+    const assets = buildStaticManifest(
+      outputs({
+        staticFiles: files.map(([route, file]) => ({
+          pathname: base + route,
+          filePath: PROJ + "/" + file,
+        })) as AdapterOutputs["staticFiles"],
+      }),
+      PROJ,
+      base,
+    );
+    expect(files.map(([route]) => assets.find((a) => a.pathname === base + route)?.status)).toEqual(
+      [404, 500, undefined, undefined, undefined],
+    );
+  });
+
   it("emits public/build static files with the right cache-control", () => {
     const m = buildStaticManifest(
       outputs({
@@ -170,6 +193,15 @@ describe("buildStaticManifest", () => {
 
     afterEach(() => {
       rmSync(projDir, { recursive: true, force: true });
+    });
+
+    it("prefixes public URLs without changing on-disk filenames", () => {
+      expect(buildStaticManifest(outputs(), projDir, "/base")).toContainEqual(
+        expect.objectContaining({
+          pathname: "/base/image%20probe.svg",
+          filePath: "public/image probe.svg",
+        }),
+      );
     });
 
     it("emits every public/ file with the mutable public-file default cache policy", () => {

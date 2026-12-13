@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Service
+metadata: { name: registry }
+spec:
+  selector: { app: registry }
+  ports: [{ port: 5000 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: registry }
+spec:
+  podSelector: { matchLabels: { app: registry } }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: builder } }
+        - podSelector: { matchLabels: { app: relay } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: registry
+  labels: { app: registry }
+spec:
+  automountServiceAccountToken: false
+  activeDeadlineSeconds: 2400
+  containers:
+    - name: registry
+      image: registry:2.8.3
+      readinessProbe:
+        httpGet: { path: /v2/, port: 5000 }
+        periodSeconds: 2
+      ports: [{ containerPort: 5000 }]
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: "1", memory: 512Mi, ephemeral-storage: 4Gi }

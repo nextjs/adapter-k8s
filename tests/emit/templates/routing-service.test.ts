@@ -348,3 +348,13 @@ describe("renderRoutingServiceService — provider annotations", () => {
     ).toThrow(/annotation value/i);
   });
 });
+
+it("projects only the optional committed build id by default", () => {
+  const opts = { releaseName: "app", buildId: "green", imageRegistry: "reg" };
+  const yaml = renderRoutingServiceDeployment(opts);
+  expect(yaml).toContain("app-adapter-state");
+  expect(yaml).toContain("optional: true");
+  expect(yaml).toContain("key: committed-build");
+  expect(yaml).not.toContain("state.json");
+  expect(yaml).not.toContain("subPath:");
+});

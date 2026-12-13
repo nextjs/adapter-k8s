@@ -458,11 +458,9 @@ export function buildInitGcloudCommands(options: {
     ],
   });
 
-  // Create LbRouteExtension with placeholder CEL
-  // gcloud uses `import` (not `create`) for lb-route-extensions — it takes a YAML spec file.
-  // We'll skip this in init and handle it via the Helm hook Job on first deploy instead.
-  // The Helm hook uses `gcloud service-extensions lb-route-extensions import` with the
-  // extension-chains.json generated at build time.
+  // The deploy hook imports the traffic extension with the build's CEL expression.
+  // On the global external load balancer this callout runs after Cloud CDN lookup.
+  // See plans/edge-routing-investigation.md for the separate pre-cache Wasm hook.
 
   // --- Certificate Manager (for TLS on GKE Gateway API) ---
   // GKE Gateway API does NOT support ManagedCertificate CRD or certificateRefs.

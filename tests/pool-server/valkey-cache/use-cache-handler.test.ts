@@ -81,7 +81,13 @@ class FakeValkeyClient implements ValkeyClient {
       const entryTimestamp = Number(args[6]);
       const clientNow = Number(args[7]);
       const sharedNow = serverNow();
-      meta.timestamp = sharedNow + entryTimestamp - clientNow;
+      meta.timestamp = Math.min(sharedNow, sharedNow + entryTimestamp - clientNow);
+      const current = this.hashes.get(key)?.m;
+      if (current) {
+        const previous = JSON.parse(current.toString()).timestamp;
+        if (previous <= sharedNow + MAX_CLOCK_SKEW_MS && previous > Number(meta.timestamp))
+          return -1;
+      }
       await this.hset(key, "m", JSON.stringify(meta), "v", args[4]!);
       this.multiExpireArgs.push(Number(args[5]));
       if (this.execFailure) throw this.execFailure;
@@ -268,6 +274,22 @@ describe("set/get round-trip (fake client)", () => {
     const got = await h.get("k", []);
     expect(got).toBeDefined();
     expect(await readStream(got!.value)).toBe("hello");
+  });
+
+  it("does not admit a losing write locally or reset the winning TTL", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 100_000;
+    const options = { client, buildId: "race", now: () => client.serverNow };
+    const winner = new ValkeyCacheHandler(options);
+    const loser = new ValkeyCacheHandler(options);
+    await winner.set("k", Promise.resolve(makeEntry("new", { timestamp: 99_000 })));
+    const run = await loser.prepareForInvocation();
+    await run(() =>
+      loser.set("k", Promise.resolve(makeEntry("old", { timestamp: 90_000, expire: 120 }))),
+    );
+    expect(client.multiExpireArgs).toHaveLength(1);
+    expect(await run(() => loser.get("k", []))).toBeUndefined();
+    expect(await readStream((await winner.get("k", []))!.value)).toBe("new");
   });
 
   it("evaluates request soft tags inside the shared clock domain", async () => {

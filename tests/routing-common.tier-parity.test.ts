@@ -1020,7 +1020,63 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
     expect(r.phase2.invokePath).toBeUndefined();
   });
 
-  it("derives NO invocation target for an RSC request (client reconciles via headers)", async () => {
+  it.each(["(.)", "(..)", "(..)(..)", "(...)"])(
+    "keeps the %s interception marker out of Flight params on both tiers",
+    async (marker) => {
+      const manifest = makeManifest();
+      const route = `/${marker}[a]/[b]/[c]/item.rsc`;
+      manifest.poolAssignments[route] = "ssr";
+      const r = await bothTiers({
+        manifest,
+        target: "/x/y/z/item",
+        headers: { [manifest.routeGraph.rsc?.header ?? "rsc"]: "1" },
+        resolution: {
+          resolvedPathname: route,
+          invocationTarget: { pathname: `/${marker}x/y/z/item`, query: { view: "modal" } },
+        },
+      });
+      expectTiersAgree(r);
+      expect(r.phase1.invokePath).toBeUndefined();
+      expect(r.phase1.invocationQuery).toEqual({ view: "modal" });
+    },
+  );
+
+  it.each([
+    ["/feed/[id]/(.)item.rsc", "/feed/123/(.)item", undefined],
+    ["/feed/[id]/item.rsc", "/feed/(.)123/item", "/feed/(.)123/item"],
+  ] as const)(
+    "uses the output template to identify interception for %s",
+    async (route, path, expected) => {
+      const manifest = makeManifest();
+      manifest.poolAssignments[route] = "ssr";
+      const r = await bothTiers({
+        manifest,
+        target: "/feed/123/item/",
+        headers: { [manifest.routeGraph.rsc?.header ?? "rsc"]: "1" },
+        resolution: { resolvedPathname: route, invocationTarget: { pathname: path } },
+      });
+      expectTiersAgree(r);
+      expect(r.phase1.invokePath).toBe(expected);
+    },
+  );
+
+  it("keeps a query-only Flight rewrite separate from dynamic path binding", async () => {
+    const manifest = makeManifest();
+    const r = await bothTiers({
+      manifest,
+      target: "/blog/article",
+      headers: { [manifest.routeGraph.rsc?.header ?? "rsc"]: "1" },
+      resolution: {
+        resolvedPathname: "/blog/[slug]",
+        invocationTarget: { pathname: "/blog/article", query: { view: "compact" } },
+      },
+    });
+    expectTiersAgree(r);
+    expect(r.phase1.invokePath).toBeUndefined();
+    expect(r.phase1.invocationQuery).toEqual({ view: "compact" });
+  });
+
+  it("derives NO invocation path for a static RSC target (client reconciles via headers)", async () => {
     const manifest = withRewrite(makeManifest(), "/api/hello?item=one&item=two");
     const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
     const r = await bothTiers({
