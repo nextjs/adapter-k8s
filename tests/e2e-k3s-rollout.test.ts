@@ -38,16 +38,16 @@ it("requires the expected digest on ready replicas across nodes", () => {
 });
 it.each([
   (f: ReturnType<typeof fixture>) => (f.lastGeneration = 2),
-  (f: ReturnType<typeof fixture>) => (f.pods[0].status.containerStatuses[0].imageID = "stale"),
+  (f: ReturnType<typeof fixture>) => (f.pods[0]!.status.containerStatuses[0]!.imageID = "stale"),
   (f: ReturnType<typeof fixture>) => f.cluster.generation--,
   (f: ReturnType<typeof fixture>) => (f.state.previousBuildId = "green"),
   (f: ReturnType<typeof fixture>) => (f.selectors[1] = "blue"),
-  (f: ReturnType<typeof fixture>) => (f.pods[2].spec.nodeName = "one"),
+  (f: ReturnType<typeof fixture>) => (f.pods[2]!.spec.nodeName = "one"),
   (f: ReturnType<typeof fixture>) =>
-    (f.pods[1].spec.containers[0].image = "registry/routing:green"),
-  (f: ReturnType<typeof fixture>) => (f.pods[2].status.conditions[0].status = "False"),
+    (f.pods[1]!.spec.containers[0]!.image = "registry/routing:green"),
+  (f: ReturnType<typeof fixture>) => (f.pods[2]!.status.conditions[0]!.status = "False"),
   (f: ReturnType<typeof fixture>) =>
-    Object.assign(f.pods[0].metadata, { deletionTimestamp: "now" }),
+    Object.assign(f.pods[0]!.metadata, { deletionTimestamp: "now" }),
 ])("rejects a partial cutover or stale replica %#", (mutate) => {
   const f = fixture();
   mutate(f);
@@ -82,13 +82,14 @@ it("distinguishes the deliberate rollout stall from a broken build", () => {
 it.each([
   (f: ReturnType<typeof stalledPool>) => f.deployment.status.observedGeneration--,
   (f: ReturnType<typeof stalledPool>) =>
-    (f.deployment.status.conditions[0].reason = "ReplicaSetUpdated"),
+    (f.deployment.status.conditions[0]!.reason = "ReplicaSetUpdated"),
   (f: ReturnType<typeof stalledPool>) => f.pods.pop(),
-  (f: ReturnType<typeof stalledPool>) => (f.pods[0].status.conditions[0].status = "False"),
+  (f: ReturnType<typeof stalledPool>) => (f.pods[0]!.status.conditions[0]!.status = "False"),
   (f: ReturnType<typeof stalledPool>) =>
-    (f.pods[1].metadata.labels["app.kubernetes.io/version"] = "blue"),
-  (f: ReturnType<typeof stalledPool>) => (f.pods[0].spec.readinessGates[0].conditionType = "other"),
-  (f: ReturnType<typeof stalledPool>) => (f.pods[1].status.conditions[1].status = "True"),
+    (f.pods[1]!.metadata.labels["app.kubernetes.io/version"] = "blue"),
+  (f: ReturnType<typeof stalledPool>) =>
+    (f.pods[0]!.spec.readinessGates[0]!.conditionType = "other"),
+  (f: ReturnType<typeof stalledPool>) => (f.pods[1]!.status.conditions[1]!.status = "True"),
 ])("rejects unrelated deployment failures %#", (mutate) => {
   const f = stalledPool();
   mutate(f);
@@ -128,7 +129,7 @@ it.each([
 it("checks both portable selectors and rejects an unexpected routing tier", () => {
   const f = { ...fixture(), portable: true };
   expect(() => checkRollout(f)).toThrow();
-  f.pods = f.pods.filter((p) => p.spec.containers[0].name === "pool-server");
+  f.pods = f.pods.filter((p) => p.spec.containers[0]!.name === "pool-server");
   expect(() => checkRollout(f)).not.toThrow();
   f.selectors[1] = "blue";
   expect(() => checkRollout(f)).toThrow();

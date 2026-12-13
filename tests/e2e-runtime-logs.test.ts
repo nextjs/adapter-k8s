@@ -17,7 +17,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const window = { since: new Date(20), deadline: Number.MAX_SAFE_INTEGER };
+const window = { since: new Date(20), query: undefined, deadline: Number.MAX_SAFE_INTEGER };
 
 it("limits reads to this deployment and includes the exact millisecond boundary", async () => {
   const first = fixture("19 old\n20 span 1\n21   detail\n21 span 2\n");

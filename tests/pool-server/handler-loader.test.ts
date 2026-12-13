@@ -1,3 +1,4 @@
+import type { RouteKind } from "next/dist/server/route-kind.js";
 // tests/pool-server/handler-loader.test.ts
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
@@ -186,11 +187,11 @@ describe("resolveRouteHandlerExport", () => {
 describe("createHandlerLoader", () => {
   it("uses the installed Next key for two owners sharing a URL and keeps legacy root keys", async () => {
     const { getRouteCacheKey } = await import("next/dist/server/lib/route-cache-key.js");
-    const { RouteKind } = await import("next/dist/server/route-kind.js");
+    // RouteKind is an ambient const enum in Next’s declarations.
     const owners = [
-      { kind: RouteKind.APP_PAGE, sourceRoute: "/(one)/page" },
-      { kind: RouteKind.APP_PAGE, sourceRoute: "/(two)/page" },
-      { kind: RouteKind.PAGES, sourceRoute: "/[slug]" },
+      { kind: "APP_PAGE" as RouteKind.APP_PAGE, sourceRoute: "/(one)/page" },
+      { kind: "APP_PAGE" as RouteKind.APP_PAGE, sourceRoute: "/(two)/page" },
+      { kind: "PAGES" as RouteKind.PAGES, sourceRoute: "/[slug]" },
     ];
     const outputs = Object.fromEntries(
       ["a", "b", "c", "legacy"].map((id) => [

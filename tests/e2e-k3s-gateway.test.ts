@@ -36,7 +36,7 @@ function fixture() {
       parents: [
         {
           controllerName,
-          parentRef: { ...parent, sectionName: listeners[i].name },
+          parentRef: { ...parent, sectionName: listeners[i]!.name },
           conditions: conditions("Accepted", "ResolvedRefs"),
         },
       ],
@@ -65,14 +65,16 @@ it("checks both listeners and all controller attachments for the lab release", (
 it.each([
   (f: ReturnType<typeof fixture>) => f.items.pop(),
   (f: ReturnType<typeof fixture>) => f.gateway.status.addresses.pop(),
-  (f: ReturnType<typeof fixture>) => f.routes[0].status.parents.push(f.routes[0].status.parents[0]),
-  (f: ReturnType<typeof fixture>) => (f.gateway.status.listeners[1].attachedRoutes = 0),
   (f: ReturnType<typeof fixture>) =>
-    (f.routes[0].status.parents[0].conditions[1].observedGeneration = 1),
-  (f: ReturnType<typeof fixture>) => (f.routes[1].status.parents[0].parentRef.sectionName = "http"),
-  (f: ReturnType<typeof fixture>) => (f.policies[0].status.ancestors[0].controllerName = "other"),
+    f.routes[0]!.status.parents.push(f.routes[0]!.status.parents[0]!),
+  (f: ReturnType<typeof fixture>) => (f.gateway.status.listeners[1]!.attachedRoutes = 0),
   (f: ReturnType<typeof fixture>) =>
-    (f.policies[1].status.ancestors[0].ancestorRef.namespace = "other"),
+    (f.routes[0]!.status.parents[0]!.conditions[1]!.observedGeneration = 1),
+  (f: ReturnType<typeof fixture>) =>
+    (f.routes[1]!.status.parents[0]!.parentRef.sectionName = "http"),
+  (f: ReturnType<typeof fixture>) => (f.policies[0]!.status.ancestors[0]!.controllerName = "other"),
+  (f: ReturnType<typeof fixture>) =>
+    (f.policies[1]!.status.ancestors[0]!.ancestorRef.namespace = "other"),
 ])("rejects missing, stale or unrelated status %#", (mutate) => {
   const f = fixture();
   mutate(f);

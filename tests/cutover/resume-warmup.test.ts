@@ -70,7 +70,7 @@ it.each([
     f.live.spec.selector.zone = "south";
   },
   (f: Source) => {
-    f.live.spec.selector[key] = "0";
+    Object.assign(f.live.spec.selector, { [key]: "0" });
   },
   (f: Source) => {
     f.args.resumeLabel = "adapter-k8s.io/warm-" + "1".repeat(32);

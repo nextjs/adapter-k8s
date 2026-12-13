@@ -127,6 +127,7 @@ describe("createDispatcher", () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const handlerLoader = {
       load: vi.fn().mockResolvedValue(handler),
+      storedKey: async (_id: string, pathname: string) => (pathname === "/" ? "/index" : pathname),
       loadUpgrade: vi.fn().mockResolvedValue(undefined),
       has: vi.fn().mockReturnValue(true),
       get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
@@ -900,6 +901,7 @@ describe("createDispatcher", () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const handlerLoader = {
       load: vi.fn().mockResolvedValue(handler),
+      storedKey: async (_id: string, pathname: string) => (pathname === "/" ? "/index" : pathname),
       loadUpgrade: vi.fn().mockResolvedValue(undefined),
       has: vi.fn().mockReturnValue(true),
       get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
@@ -1686,6 +1688,7 @@ describe("createDispatcher", () => {
           kind: "route",
           pool: "ssr",
           matchedPathname: output,
+          resolvedHeaders: undefined,
           routeMatches: { lang: "fr", id: "1" },
         });
         expect(invoker).toHaveBeenCalledTimes(1);
@@ -3717,6 +3720,8 @@ describe("createDispatcher", () => {
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
       const handlerLoader = {
         load: vi.fn().mockResolvedValue(handler),
+        storedKey: async (_id: string, pathname: string) =>
+          pathname === "/" ? "/index" : pathname,
         loadUpgrade: vi.fn().mockResolvedValue(undefined),
         has: vi.fn().mockReturnValue(true),
         get: vi.fn().mockReturnValue({ runtime: "nodejs" }),

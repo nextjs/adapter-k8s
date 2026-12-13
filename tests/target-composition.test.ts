@@ -311,7 +311,10 @@ describe("Kubernetes target composition", () => {
         defineTarget({
           cluster: kubernetesCluster(),
           exposure: gatewayApiExposure({ className: "lab", hosts }),
-          routing: envoyNativeRouting({ gatewayClassName: "lab", controllerName }),
+          routing: envoyNativeRouting({
+            gatewayClassName: "lab",
+            ...(controllerName === undefined ? {} : { controllerName }),
+          }),
         }),
         context(),
       );
