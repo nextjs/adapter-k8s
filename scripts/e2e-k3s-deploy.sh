@@ -12,6 +12,9 @@ export default createK8sAdapter({
     scaling: {min: 1, max: 1, targetCPU: 70},
   }},
   cache: {enabled: true, url: process.env.K3S_TEST_FIXTURE === "helm" ? "redis://fixture-cache:6379" : "redis://127.0.0.1:6379"},
+  // The suite gateway deliberately requires closed ext_proc even for fixtures
+  // without middleware. Their production "auto" policy would otherwise be open.
+  ...(process.env.K3S_SUITE_RUN ? { routingService: { failureMode: "closed" } } : {}),
   containerStrategy: "traced-assets",
   // Compile the portable Envoy target. The test stages the contexts only,
   // without installing Gateway API resources on the shared cluster.
@@ -48,11 +51,17 @@ else
     in_pod_namespace exec -i pool -c runtime -- sh -c 'cat > /tmp/ids && mv /tmp/ids /tmp/ready'
 
 fi
-# Save the actual kubectl PID for the standard harness cleanup hook.
-"${KUBECTL:-kubectl}" --context="$K3S_TEST_CONTEXT" --namespace="$K3S_TEST_NAMESPACE" \
-  port-forward --address 127.0.0.1 pod/pool :8080 > .adapter-forward.log 2>&1 </dev/null &
-forward=$!
-echo "$forward" > .adapter-server.pid
+if [[ -n "${K3S_SUITE_RUN:-}" ]]; then
+  # The supervisor owns kubectl even if the upstream cleanup hook never runs.
+  bash "$assets/suite-fixture.sh" forward > .adapter-forward.log 2>&1 </dev/null &
+  forward=$!
+else
+  # Save the actual kubectl PID for the standard harness cleanup hook.
+  "${KUBECTL:-kubectl}" --context="$K3S_TEST_CONTEXT" --namespace="$K3S_TEST_NAMESPACE" \
+    port-forward --address 127.0.0.1 pod/pool :8080 > .adapter-forward.log 2>&1 </dev/null &
+  forward=$!
+  echo "$forward" > .adapter-server.pid
+fi
 for _ in {1..90}; do
   kill -0 "$forward" 2>/dev/null || break
   port="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' .adapter-forward.log | head -1)"

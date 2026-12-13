@@ -17,11 +17,14 @@ export function checkRollout({
   assert.equal(state.buildId, expected);
   assert.equal(state.previousBuildId, previous);
   assert.ok(Number.isSafeInteger(state.generation) && state.generation > lastGeneration);
-  assert.deepEqual(selectors, [expected, expected], "active selectors");
-  for (const [role, name] of [
-    ["pool", "pool-server"],
-    ["routing", "routing-service"],
-  ]) {
+  const secondary = Object.hasOwn(images, "secondary");
+  assert.deepEqual(selectors, Array(secondary ? 3 : 2).fill(expected), "active selectors");
+  const workloads = [
+    ["pool", "pool-server", "default"],
+    ["routing", "routing-service", "routing-service"],
+  ];
+  if (secondary) workloads.push(["secondary", "pool-server", "secondary"]);
+  for (const [role, name, component] of workloads) {
     if (portable && role === "routing") {
       assert.ok(
         !pods.some((p) => p.spec.containers.some((c) => c.name === name)),
@@ -34,6 +37,7 @@ export function checkRollout({
     for (const pod of pods) {
       const container = pod.spec.containers.find((c) => c.name === name);
       if (!container || pod.metadata.deletionTimestamp) continue;
+      if (secondary && pod.metadata.labels["app.kubernetes.io/component"] !== component) continue;
       assert.equal(container.image, images[role], pod.metadata.name);
       const running = pod.status.containerStatuses?.find((c) => c.name === name);
       assert.equal(running?.imageID, images[role], pod.metadata.name + " running image");
@@ -61,6 +65,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   );
   const key = "app.kubernetes.io/version";
   const portable = process.env.LAB_ROUTING === "portable";
+  const secondary = process.env.LAB_SECONDARY === "1";
+  const services = ["default", "origin"];
+  if (secondary) services.push("secondary");
   checkRollout({
     portable,
     state,
@@ -70,12 +77,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     previous: last ? read(last + ".id") : null,
     images: {
       pool: registry + "/nextjs-app-default@" + read(version + ".pool"),
+      ...(secondary
+        ? { secondary: registry + "/nextjs-app-secondary@" + read(version + ".secondary") }
+        : {}),
       routing: portable ? undefined : registry + "/routing-service@" + read(version + ".routing"),
     },
-    selectors: ["probe-default", "probe-origin"].map(
-      (name) =>
-        items.find((o) => o.kind === "Service" && o.metadata.name === name).spec.selector[key],
-    ),
+    selectors: services.map((name) => {
+      const { selector } = items.find(
+        (o) => o.kind === "Service" && o.metadata.name === "probe-" + name,
+      ).spec;
+      assert.equal(selector["app.kubernetes.io/component"], name === "origin" ? "default" : name);
+      return selector[key];
+    }),
     pods: items.filter(
       (o) =>
         o.kind === "Pod" &&
@@ -89,8 +102,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 }
 
 // A nonzero CLI exit alone could mean an unrelated failure before Helm even ran.
-export function checkStalledPool(deployment, pods, build) {
-  assert.equal(deployment.metadata.name, "probe-default-" + build);
+export function checkStalledPool(deployment, pods, build, pool = "default") {
+  assert.equal(deployment.metadata.name, "probe-" + pool + "-" + build);
   assert.equal(deployment.status.observedGeneration, deployment.metadata.generation);
   assert.ok(
     deployment.status.conditions.some(
@@ -103,6 +116,7 @@ export function checkStalledPool(deployment, pods, build) {
   for (const pod of pods) {
     assert.ok(!pod.metadata.deletionTimestamp);
     assert.equal(pod.metadata.labels["app.kubernetes.io/version"], build);
+    assert.equal(pod.metadata.labels["app.kubernetes.io/component"], pool);
     assert.deepEqual(pod.spec.readinessGates, [{ conditionType: "adapter-k8s.dev/hold" }]);
     assert.ok(
       pod.status.conditions.some((c) => c.type === "ContainersReady" && c.status === "True"),
@@ -127,7 +141,7 @@ export function injectRolloutFault(template, mode, green) {
     template = template.replace(pattern, replacement);
   }
   edit(/^  minReadySeconds: 30$/gm, "$&\n  progressDeadlineSeconds: 50");
-  if (mode === "stall-pool") {
+  if (mode === "stall-pool" || mode === "stall-secondary") {
     edit(
       /^      automountServiceAccountToken: false$/gm,
       "$&\n      readinessGates: [{conditionType: adapter-k8s.dev/hold}]",

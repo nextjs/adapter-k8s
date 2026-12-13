@@ -8,7 +8,10 @@ const [port, ca, stop] = process.argv.slice(2);
 const ids = new Map(
   ["blue", "green"].map((color) => [color, readFileSync(color + ".id", "utf8").trim()]),
 );
+// Alternate the routes in one stream so each ten-sample checkpoint includes both.
+let secondary = false;
 while (!existsSync(stop)) {
+  const pool = secondary ? "secondary" : "default";
   try {
     const id = randomUUID();
     const response = execFileSync(
@@ -26,7 +29,7 @@ while (!existsSync(stop)) {
         "-H",
         "x-lab-id: " + id,
         "-i",
-        "https://next.lab.test/visit",
+        secondary ? "https://next.lab.test/visit-secondary" : "https://next.lab.test/visit",
       ],
       { encoding: "utf8" },
     );
@@ -37,7 +40,7 @@ while (!existsSync(stop)) {
     assert.ok(
       ids.has(version) &&
         ids.get(version) === build &&
-        pod.startsWith("probe-default-" + build + "-"),
+        pod.startsWith("probe-" + pool + "-" + build + "-"),
     );
     assert.equal(
       headers.match(/^x-lab-revision: (\S+)\r?$/im)?.[1],
@@ -50,5 +53,6 @@ while (!existsSync(stop)) {
   } catch {
     console.log("ERROR");
   }
+  if (process.env.LAB_SECONDARY === "1") secondary = !secondary;
   await sleep(250);
 }

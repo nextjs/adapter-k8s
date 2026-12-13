@@ -64,7 +64,10 @@ function stalledPool() {
     },
   };
   const pods = ["one", "two"].map((name) => ({
-    metadata: { name, labels: { "app.kubernetes.io/version": "green" } },
+    metadata: {
+      name,
+      labels: { "app.kubernetes.io/version": "green", "app.kubernetes.io/component": "default" },
+    },
     spec: { readinessGates: [{ conditionType: "adapter-k8s.dev/hold" }] },
     status: {
       conditions: [
@@ -108,6 +111,7 @@ const template = `spec:
 
 it("limits the fault to one generated chart template and preserves Helm interpolation elsewhere", () => {
   const pool = injectRolloutFault(template, "stall-pool");
+  expect(injectRolloutFault(template, "stall-secondary")).toEqual(pool);
   expect(pool).toContain("progressDeadlineSeconds: 50");
   expect(pool).toContain("adapter-k8s.dev/hold");
   expect(pool).toContain("{{ .Values.tag }}");
@@ -151,4 +155,52 @@ it("holds only the selected routing revision, leaving startup probes and rollbac
   expect(result).toContain("green");
   expect(() => injectRolloutFault(template + health, "stall-partial", "bad/name")).toThrow();
   expect(() => injectRolloutFault(template + health + health, "stall-partial", "green")).toThrow();
+});
+
+function twoPools() {
+  const f = fixture();
+  const images = { ...f.images, secondary: "registry/secondary@sha256:" + "c".repeat(64) };
+  const pods = f.pods.flatMap((pod) => {
+    const component =
+      pod.spec.containers[0]!.name === "pool-server" ? "default" : "routing-service";
+    const withComponent = (name: string) => ({
+      ...structuredClone(pod),
+      metadata: { ...pod.metadata, labels: { "app.kubernetes.io/component": name } },
+    });
+    if (component === "routing-service") return [withComponent(component)];
+    const secondary = withComponent("secondary");
+    secondary.spec.containers[0]!.image = images.secondary;
+    secondary.status.containerStatuses[0]!.imageID = images.secondary;
+    return [withComponent("default"), secondary];
+  });
+  return { ...f, images, pods, selectors: ["green", "green", "green"] };
+}
+
+it("checks an independent image and replica spread for each of the two pools", () => {
+  expect(() => checkRollout(twoPools())).not.toThrow();
+});
+
+it.each([
+  (f: ReturnType<typeof twoPools>) => (f.selectors[2] = "blue"),
+  (f: ReturnType<typeof twoPools>) => (f.pods[1]!.spec.containers[0]!.image = f.images.pool),
+  (f: ReturnType<typeof twoPools>) =>
+    (f.pods[1]!.status.containerStatuses[0]!.imageID = f.images.pool),
+  (f: ReturnType<typeof twoPools>) =>
+    (f.pods[1]!.metadata.labels["app.kubernetes.io/component"] = "default"),
+  (f: ReturnType<typeof twoPools>) => (f.pods[4]!.spec.nodeName = "one"),
+  (f: ReturnType<typeof twoPools>) => f.pods.splice(4, 1),
+])("rejects a stale or incomplete secondary pool %#", (mutate) => {
+  const f = twoPools();
+  mutate(f);
+  expect(() => checkRollout(f)).toThrow();
+});
+
+it("requires the stalled pods to belong to the intended secondary pool", () => {
+  const { deployment, pods } = stalledPool();
+  deployment.metadata.name = "probe-secondary-green";
+  for (const pod of pods)
+    Object.assign(pod.metadata.labels, { "app.kubernetes.io/component": "secondary" });
+  expect(() => checkStalledPool(deployment, pods, "green", "secondary")).not.toThrow();
+  Object.assign(pods[0]!.metadata.labels, { "app.kubernetes.io/component": "default" });
+  expect(() => checkStalledPool(deployment, pods, "green", "secondary")).toThrow();
 });

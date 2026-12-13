@@ -55,6 +55,7 @@
     "test:watch": "vitest",
     "test:e2e": "bash scripts/e2e-local.sh",
     "test:e2e:k3s": "bash scripts/e2e-k3s.sh",
+    "test:e2e:k3s:suite": "bash scripts/e2e-k3s-suite.sh",
     "test:e2e:k3s:lifecycle": "bash scripts/k3s/lifecycle.sh",
     "test:e2e:live": "vitest run --config vitest.e2e-live.config.ts",
     "test:e2e:edge:live": "vitest run --config vitest.e2e-live.config.ts tests/e2e/live/edge.test.ts",
@@ -92,7 +93,7 @@
     "@next/routing": "16.5.1",
     "@opentelemetry/api": "^1.9.0",
     "boxen": "^8.0.1",
-    "minimatch": "^11.0.13",
+    "minimatch": "^11.0.12",
     "redos-detector": "^6.1.4"
   },
   "devDependencies": {

@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-[[ $# -ge 1 && $# -le 2 && "$1" == k3s-lab && "${2:-}" =~ ^(portable|stall-pool|stall-routing|stall-partial)?$ ]] || { echo "Expected k3s-lab [portable|stall-pool|stall-routing|stall-partial]" >&2; exit 2; }
-export LAB_ROUTING=native
+[[ $# -ge 1 && $# -le 2 && "$1" == k3s-lab && "${2:-}" =~ ^(portable|stall-pool|stall-routing|stall-partial|stall-secondary)?$ ]] || { echo "Expected k3s-lab [portable|stall-pool|stall-routing|stall-partial|stall-secondary]" >&2; exit 2; }
+export LAB_ROUTING=native LAB_SECONDARY=0
 roles=(pool routing)
+pools=(default)
+if [[ ${2:-} == stall-secondary ]]; then
+  export LAB_SECONDARY=1
+  roles+=(secondary)
+  pools+=(secondary)
+fi
 if [[ ${2:-} == portable ]]; then
   export LAB_ROUTING=portable
   roles=(pool)
@@ -86,6 +92,10 @@ echo "{\"namespace\":\"$ns\",\"releaseName\":\"probe\",\"containerRegistry\":\"$
 build() (
   local v=$1
   echo "export const dynamic='force-dynamic'; export function GET(){return Response.json({version:'$v',build:process.env.NEXT_BUILD_ID,pod:process.env.HOSTNAME},{headers:{'Cache-Control':'no-store'}})}" >app/lab/route.js
+  if [[ $LAB_SECONDARY == 1 ]]; then
+    mkdir -p app/secondary
+    cp app/lab/route.js app/secondary/route.js
+  fi
   node "$root/node_modules/next/dist/bin/next" build
   cp .next/BUILD_ID "$v.id"
   source "$assets/build.sh" "$v"
@@ -99,12 +109,16 @@ verify(){
   else
     k rollout status deployment/probe-routing-service --timeout=240s
   fi
-  k rollout status "deployment/probe-default-$(cat "$1.id")" --timeout=240s
-  # Old pods may still be draining. Check the intended replica count instead.
-  if [[ -n "$2" ]]; then
-    k wait "deployment/probe-default-$(cat "$2.id")" --for=jsonpath='{.spec.replicas}'=0 --timeout=30s
-  fi
-  k get cm/probe-adapter-state svc/probe-default svc/probe-origin -o json >"$temp/state"
+  local pool services=(svc/probe-origin)
+  for pool in "${pools[@]}"; do
+    services+=("svc/probe-$pool")
+    k rollout status "deployment/probe-$pool-$(cat "$1.id")" --timeout=240s
+    # Old pods may still be draining. Check the intended replica count instead.
+    if [[ -n "$2" ]]; then
+      k wait "deployment/probe-$pool-$(cat "$2.id")" --for=jsonpath='{.spec.replicas}'=0 --timeout=30s
+    fi
+  done
+  k get cm/probe-adapter-state "${services[@]}" -o json >"$temp/state"
   k get pods -l app.kubernetes.io/name=probe -o json >"$temp/pods"
   node -e 'const r=p=>JSON.parse(require("node:fs").readFileSync(p)).items;console.log(JSON.stringify({items:[...r(process.argv[1]),...r(process.argv[2])]}))' "$temp/state" "$temp/pods" |
     node "$assets/../rollout.mjs" "$1" "$2" "$registry"
@@ -141,10 +155,11 @@ sample(){
 # Reject an unrelated failure (e.g. Helm or a CLI preflight) even if blue
 # stayed available. Retry the unmodified chart with exactly the same images.
 stall_rollout(){
-  local mode=$1 green chart target
+  local mode=$1 green chart target pool=default
   green=$(cat green.id)
-  chart=.k8s-adapter/output/chart/templates/default-deployment.yaml
-  target=probe-default-$green
+  if [[ $mode == stall-secondary ]]; then pool=secondary; fi
+  chart=.k8s-adapter/output/chart/templates/$pool-deployment.yaml
+  target=probe-$pool-$green
   if [[ $mode == stall-routing || $mode == stall-partial ]]; then
     chart=.k8s-adapter/output/chart/templates/routing-service-deployment.yaml
     target=probe-routing-service
@@ -192,16 +207,16 @@ JS
   cp "$temp/healthy" "$chart"
   grep -F "deployment \"$target\" exceeded its progress deadline" "$temp/failed" ||
     { echo "CLI failed without the expected rollout deadline" >&2; return 1; }
-  if [[ $mode == stall-pool ]]; then
+  if [[ $mode == stall-pool || $mode == stall-secondary ]]; then
     k get "deployment/$target" -o json > "$temp/stalled"
-    k get pods -l "app.kubernetes.io/component=default,app.kubernetes.io/version=$green" -o json > "$temp/blocked"
-    node --input-type=module - "$assets/../rollout.mjs" "$temp/stalled" "$temp/blocked" "$green" <<'JS'
+    k get pods -l "app.kubernetes.io/component=$pool,app.kubernetes.io/version=$green" -o json > "$temp/blocked"
+    node --input-type=module - "$assets/../rollout.mjs" "$temp/stalled" "$temp/blocked" "$green" "$pool" <<'JS'
 import {readFileSync} from "node:fs";
 import {pathToFileURL} from "node:url";
-const [modulePath,deploy,pods,id]=process.argv.slice(2);
+const [modulePath,deploy,pods,id,pool]=process.argv.slice(2);
 const {checkStalledPool}=await import(pathToFileURL(modulePath));
 const read=p=>JSON.parse(readFileSync(p,"utf8"));
-checkStalledPool(read(deploy),read(pods).items,id);
+checkStalledPool(read(deploy),read(pods).items,id,pool);
 JS
   elif [[ $mode == stall-routing ]]; then
     # Recovery removes the broken ReplicaSet's pods. The pull failure events
@@ -209,7 +224,7 @@ JS
     k get events --field-selector reason=Failed -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' |
       grep -F "Failed to pull image \"$registry/routing-service@sha256:$(printf '%064d' 0)\"" >/dev/null
   fi
-  if [[ $mode == stall-routing || $mode == stall-partial ]]; then
+  if [[ $mode == stall-routing || $mode == stall-partial || $mode == stall-secondary ]]; then
     k rollout status "deployment/probe-default-$green" --timeout=30s
   fi
   cmp "$temp/blue-state" .k8s-adapter/state.json
@@ -229,13 +244,14 @@ sample blue
 touch "$temp/stop"
 wait "$monitor"
 unset 'pids[-1]'
-awk '{count[$1]++; if($1!=last){phase=phase" "$1;last=$1}}END{print phase,NR,"samples",count["ERROR"]+0,"errors";exit phase!=" blue green blue"}' "$temp/samples"
 k logs counter >"$temp/events"
 node --input-type=module - "$assets/executions.mjs" "$temp/samples" "$temp/events" <<'JS'
 import {readFileSync} from "node:fs";
 const [modulePath,samples,events]=process.argv.slice(2);
-const {summarize}=await import(modulePath);
-const counts=summarize(readFileSync(samples,"utf8"),readFileSync(events,"utf8").trim().split("\n"));
+const {summarize,checkPhases}=await import(modulePath);
+const responses=readFileSync(samples,"utf8");
+console.log("Blue -> green -> blue samples by pool",checkPhases(responses,process.env.LAB_SECONDARY==="1"));
+const counts=summarize(responses,readFileSync(events,"utf8").trim().split("\n"));
 console.log("Middleware executions by request",counts);
 if(process.env.LAB_ROUTING==="native" && (!counts.pool || !counts.edge)) throw new Error("Expected both local deferral and native dispatch");
 if(counts.repeated) throw new Error("Repeated middleware execution within one tier");

@@ -10,10 +10,11 @@ export async function proxy(request) {
     });
     if (!event.ok) throw new Error("middleware counter failed");
   }
-  const result = NextResponse.rewrite(new URL("/lab", request.url));
+  const path = request.nextUrl.pathname === "/visit-secondary" ? "/secondary" : "/lab";
+  const result = NextResponse.rewrite(new URL(path, request.url));
   result.headers.set("x-lab-revision", process.env.NEXT_BUILD_ID);
   result.headers.set("x-lab-proxy", "rewrite");
   result.headers.set("x-lab-tier", process.env.POOL_NAME ? "pool" : "edge");
   return result;
 }
-export const config = { matcher: ["/visit"] };
+export const config = { matcher: ["/visit", "/visit-secondary"] };

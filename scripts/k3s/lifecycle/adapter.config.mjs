@@ -6,12 +6,15 @@ import {
   envoyNativeRouting,
   portableRouting,
 } from "../../dist/index.js";
+const secondary = process.env.LAB_SECONDARY === "1";
+const scaling = { min: 2, max: 2, targetCPU: 70 };
 export default createK8sAdapter({
   pools: {
     default: {
-      routes: ["appPages", "appRoutes", "pages", "pagesApi"],
-      scaling: { min: 2, max: 2, targetCPU: 70 },
+      routes: ["appPages", secondary ? "/lab*" : "appRoutes", "pages", "pagesApi"],
+      scaling,
     },
+    ...(secondary ? { secondary: { routes: ["appRoutes"], scaling } } : {}),
   },
   cache: { enabled: false },
   containerStrategy: "traced-assets",

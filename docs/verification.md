@@ -17,7 +17,7 @@ Kubernetes product inherits the result.
 | Transport-tested        | Experimental WebSocket `upgradeHandler`         | Real-socket unit and Docker-gated rollout coverage                                                                 | No stable public Next API or upstream framework fixture yet                                                                   |
 | Deferred                | AWS/EKS components                              | Provider-neutral cluster, registry, exposure, routing, and resource seams exist                                    | No AWS provisioning, IAM, load-balancer, registry, or live-cluster support is shipped or claimed                              |
 | Deferred                | Vercel/BYOC proxy origin                        | `RoutingOrigin` is discriminated for a future non-Service origin                                                   | 0.1 accepts Kubernetes Service origins only; no incremental-migration proxy is implemented                                    |
-| Unverified              | Performance and broad cluster compatibility     | None                                                                                                               | No published load tests, benchmarks, or “all Kubernetes” claim                                                                |
+| Partial                 | Performance and broad cluster compatibility     | [Warm serial timing smoke](#warm-loopback-latency)                                                                 | No sustained load, capacity or broad Kubernetes compatibility claim                                                           |
 
 Node support has two distinct gates: Node 20.16 is the minimum build/CLI host because the cache
 bundle uses `process.getBuiltinModule`; Node 24 is the pool/routing runtime floor because the
@@ -26,6 +26,42 @@ loads the CLI on 20.16, while the complete runtime unit suite stays on Node 24. 
 Node 24.
 
 ## Next.js 16.5.1 compatibility
+
+### Full upstream results on December 13, 2026
+
+**Both runs failed.** The same 1,279 files ran against upstream
+`22ab07987c4de8e903097dd651c3a8ee99816a2a` with four workers. Both used the
+adapter runtime from `63cee82` with the minimatch range widened to `^11.0.12`
+to accommodate pnpm's minimum release age. The test archive SHA-256 was
+`c3cdbe67d2461373b4df322a51f59f0d97e5e95a42c49129c169ba70d5e7ee24`.
+Subsequent changes to the harness diagnostics and documentation are outside
+this receipt.
+
+| Topology                              | Passed | Failed | Pending | Failed files | Retries allowed |
+| ------------------------------------- | -----: | -----: | ------: | -----------: | --------------: |
+| Pool-local                            |  4,779 |     71 |   6,169 |           28 |               2 |
+| [Helm on K3s](#upstream-suite-on-k3s) |  4,460 |    390 |   6,169 |           85 |               0 |
+
+All 61 assertions that failed in both runs are counted in both rows. Ten failed
+only locally and 329 failed only on K3s. Different retry, logging, networking
+and cache behavior prevent attributing the difference to any one component.
+The older k3d results below used a different Next.js ref and controller path.
+
+The previous 16.5.1 local run had 94 failures. Both the initial draft and the
+updated package produced the same 71 failing assertion names. The updated
+package needed two retries on the locale hash-change suite. Local signals
+include 23 middleware tracing failures, 10 assertions blocked by deployment
+failures, six unexpected passes of expected-failure tests and five compression
+checks. All five compression checks passed behind Envoy on K3s.
+
+K3s recorded 147 failed assertions in fixtures that could not deploy, including
+91 tied to Envoy listener startup and 33 to pod readiness timeouts. Another
+38 needed the runtime log API. These counts describe observed failures, not
+individual defects. The 22 cached-navigation checks passed. The harness
+recorded 986 successful traffic checks across deployments and also marked a
+hook failure. That run did not capture the specific hook. The wrapper now
+records failed stages and namespaces. The final cluster check found no
+remaining namespaces with the run label.
 
 On 2026-12-12, all five fixtures built locally on Node 24 with Next.js and
 `@next/routing` 16.5.1. The real-routing suite exercises both pool and routing-service
@@ -159,6 +195,35 @@ were balanced across both replicas. Live Gateway controller reconciliation, exte
 TLS, image packaging and rollout behavior remain separate checks. If the wrapper is
 forcibly killed, remove the printed test namespace on the specified context. The
 Deployments can outlive the proxy pod's deadline.
+
+### Upstream suite on K3s
+
+Use a separate, prepared copy of the Next.js v16.5.1 checkout
+(`22ab07987c4de8e903097dd651c3a8ee99816a2a`). Prepare that ref once with
+the local runner in this workspace so the preparation stamp exists. The K3s
+runner checks that stamp, the checkout HEAD and a per-checkout lock. Keep
+the pool-local runner on its own checkout. Both write Jest result files.
+The lab must have Helm, Gateway API and Envoy Gateway CRDs as described
+above. Use a dedicated lab with space for a namespace per deployment.
+
+```bash
+export NEXTJS_DIR=/absolute/path/to/private/next.js
+export ADAPTER_K8S_PREBUILT_TARBALL=/absolute/path/to/adapter.tgz
+npm run test:e2e:k3s:suite -- k3s-lab 'test/e2e/compression/compression.test.ts' 1
+npm run test:e2e:k3s:suite -- k3s-lab --full 4
+```
+
+Each deployment has its own Helm release, two app replicas, Valkey and Envoy.
+The runner forces closed routing and checks ext_proc counters at cleanup, including
+a final health request for setup-only cases. This proves the callout path is live,
+not which individual test requests reached each pod. The default is one worker
+and zero retries. The maximum is four workers. The wrapper records the archive
+checksum, fresh results and logs under `reports/k3s-suite-*`. Check the exit code
+as well as Jest totals because a missing traffic check or failed cleanup can fail
+the wrapper independently. The runner sweeps namespaces labelled with the random
+run ID on exit. A hard kill can interrupt cleanup. This lane exercises staged
+application files behind Envoy and does not test live Gateway reconciliation,
+image builds or CLI cutover.
 
 ### Live Envoy Gateway on K3s
 
@@ -320,6 +385,7 @@ temporary app. The CLI must hit the expected Deployment's progress deadline.
 npm run test:e2e:k3s:lifecycle -- k3s-lab stall-pool
 npm run test:e2e:k3s:lifecycle -- k3s-lab stall-routing
 npm run test:e2e:k3s:lifecycle -- k3s-lab stall-partial
+npm run test:e2e:k3s:lifecycle -- k3s-lab stall-secondary
 ```
 
 - `stall-pool` adds a readiness gate with no controller. The test checks that
@@ -330,9 +396,16 @@ npm run test:e2e:k3s:lifecycle -- k3s-lab stall-partial
   after both green app replicas are ready. The second routing replica remains
   unready. The monitor compares the middleware build with the responding app
   build on each request.
+- `stall-secondary` builds two pools with two replicas each from a shared base image.
+  The test holds the incoming secondary pool behind a readiness gate while
+  the incoming default pool rolls out. Both pool Services and the origin must
+  still select blue after the failure. Each request to `/visit` or
+  `/visit-secondary` must return the matching pool's pod and middleware
+  revision. The monitor checks blue → green → blue independently for each
+  pool because their Service selectors can switch at different times.
 
 Before retrying, the harness compares the local state with its pre-fault copy
-and the cluster ConfigMap, checks both Service selectors, verifies blue's
+and the cluster ConfigMap, checks every active Service selector, verifies blue's
 running image digests, and rejects any probe that failed or reached green.
 It restores the original template and retries the same build without
 rebuilding the images. The controller's 50-second progress deadline can
@@ -356,6 +429,14 @@ routing replica. Neither fault admitted green app traffic before the retry.
 Counts span the failed deployment, successful retry and rollback. Each
 monitored response identified the same build in middleware and the handler.
 These observations apply to the single-pool fixture and its sampled requests.
+
+The two-pool run on 2026-12-13 held the secondary pool at zero ready replicas
+with both green default replicas available. All three Services retained blue.
+The retry and rollback reached generations 2 and 3. The monitor observed
+742 default and 741 secondary responses with matching app and middleware
+builds. There were 853 edge-only and 630 pool-only executions. No request ID
+appeared twice. This demonstrates per-pool ordering in this sample. Separate
+Service mutations can still expose different revisions across pools.
 
 The separate GKE sandbox test evicted one incoming replica through the
 Kubernetes Eviction API during a rollback. We verified the live warmup
@@ -648,7 +729,7 @@ The specific behaviors the architecture exists to get right, each confirmed agai
   failures it re-ran, including the 60-case partial-fallback matrix. The replica-local fixture
   assertions are documented above. The old table remains a historical receipt until another
   complete 1,082-suite cluster run replaces it.
-- **Performance is unverified.** No load testing, no throughput tuning, no published benchmarks. This is the "operational hardening" the README's status refers to.
+- **Performance under load remains unverified.** The [local timing smoke](#warm-loopback-latency) measures serial requests. Throughput and saturation remain open.
 - **The generic provider is younger** than the GKE one and has correspondingly less real-world exposure, though it passes the same unit suite and its live verification covered the full request path.
 - **Portable rollout continuity is data-plane tested, not yet cluster-rollout verified.** A
   Docker-gated suite runs real Envoy in front of an old/new pool selector. It differentially
@@ -679,6 +760,54 @@ Response compression has a real Envoy transport suite:
 It defaults to Docker and skips when no runtime is available. The Linux-only suite uses
 loopback sockets and host networking, verifies codec negotiation and decoded payloads,
 streaming, range exclusions, response metadata and signed dispatch headers.
+
+### Warm loopback latency
+
+From a checkout with dependencies installed, pass the trusted local tarball
+under test. To build a fresh one instead, run `npm pack` first.
+
+```sh
+mkdir -p reports
+node scripts/perf-local.mjs ./next-community-adapter-k8s-0.1.0.tgz > reports/adapter-latency.json
+```
+
+The script builds two isolated copies of the main fixture's routes, proxy and
+public assets with the same cache-component settings. One runs under
+`next start`. The other uses the archive's staged portable pool. Both bind to
+ephemeral loopback ports. Each response must pass its status and content checks.
+The script also checks the pool's middleware marker for matched success cases.
+
+For each server and path, it discards five warmups and times 40 requests
+through the end of the response body. The servers alternate going first.
+One request runs at a time with at least 100 ms between requests. The JSON
+includes the archive SHA-256, raw milliseconds and nearest-rank p50 and p95.
+
+This measures warm local requests with identity encoding. It excludes TLS,
+proxies, shared cache, cold starts and overlapping requests. Host activity and
+the small sample size can move the percentiles. Use an isolated load test
+before setting capacity or latency targets.
+
+#### Timing smoke on 2026-12-13
+
+The main fixture returned the expected result for all 900 requests across
+four paths to the application. The table reports end-to-end median / p95 in
+milliseconds for 40 timed requests after five warmups per cell.
+
+| Request            |   next start | Portable pool |     K3s Envoy |     GKE HTTPS |
+| ------------------ | -----------: | ------------: | ------------: | ------------: |
+| Static text        |  1.82 / 2.87 |   1.92 / 3.10 |   4.59 / 5.32 | 58.62 / 70.48 |
+| JSON               |  3.79 / 5.55 |  4.26 / 10.10 |   6.61 / 7.77 | 63.80 / 73.63 |
+| Middleware rewrite | 5.02 / 10.99 |   2.61 / 4.55 |   6.20 / 7.29 | 64.84 / 71.57 |
+| SSR                | 8.25 / 15.89 |  8.54 / 13.20 | 11.38 / 13.73 | 72.70 / 86.87 |
+| Middleware denial  |  2.48 / 6.33 |   2.53 / 4.68 |   3.94 / 4.78 | 54.06 / 60.98 |
+
+The first two columns used the local script at draft `63cee82`. Separate
+probes 300 ms apart used the same assertions with an edge marker on matched
+successes. K3s used the draft build, kubectl port-forward, the two-replica
+Helm setup and Valkey. Envoy counted 225 replies and zero failures. GKE
+used the already deployed generation 84 fixture over the public network.
+Network distance, deployment builds, caches and background load differ.
+These timings cannot isolate routing overhead or predict sustained capacity.
 
 ### Browser continuity across builds
 
