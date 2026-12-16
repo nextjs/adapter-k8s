@@ -11,12 +11,15 @@ import {
   writeFileSync,
   symlinkSync,
   readFileSync,
+  readlinkSync,
   existsSync,
   lstatSync,
   realpathSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { factorSharedPoolFiles } from "../src/pool-image-layout.js";
 import {
   stageFile,
   stagingFailures,
@@ -275,6 +278,250 @@ describe("resolveAndCopyExternals", () => {
     await resolveAndCopyExternals(src, dest);
     expect(existsSync(path.join(dest, "stale.js"))).toBe(false);
     expect(existsSync(path.join(dest, "current.js"))).toBe(true);
+  });
+
+  it("deduplicates node_modules externals via in-context relative symlinks so bare and hashed requires share one instance", async () => {
+    // Reproduce the real Turbopack + firebase-admin@14 + @genkit-ai/firebase layout:
+    //   - Turbopack chunks require `firebase-admin-<hash>/firestore`
+    //   - `@genkit-ai/firebase` executes bare `require("firebase-admin/firestore")`
+    //   - NFT already staged a partial subset of `node_modules/firebase-admin` in contextDir
+    //   - Nested `google-auth-library@11` inside `firebase-admin` coexists with root `google-auth-library@9`
+    write(
+      "node_modules/firebase-admin/package.json",
+      JSON.stringify({
+        name: "firebase-admin",
+        version: "14.5.1",
+        exports: { "./firestore": "./lib/firestore.js" },
+      }),
+    );
+    write(
+      "node_modules/firebase-admin/lib/firestore.js",
+      "class FieldValue {} FieldValue.serverTimestamp = () => new FieldValue(); module.exports = { FieldValue };",
+    );
+    write("node_modules/firebase-admin/lib/untraced.js", "module.exports = { ok: true };");
+    write(
+      "node_modules/firebase-admin/node_modules/google-auth-library/package.json",
+      JSON.stringify({ name: "google-auth-library", version: "11.3.4" }),
+    );
+    write(
+      "node_modules/google-auth-library/package.json",
+      JSON.stringify({ name: "google-auth-library", version: "9.15.1" }),
+    );
+    write(
+      "node_modules/@genkit-ai/firebase/package.json",
+      JSON.stringify({ name: "@genkit-ai/firebase", version: "1.44.0", main: "./index.js" }),
+    );
+    write(
+      "node_modules/@genkit-ai/firebase/index.js",
+      'const { FieldValue } = require("firebase-admin/firestore"); module.exports = { makeTs: () => FieldValue.serverTimestamp() };',
+    );
+
+    const src = path.join(tmpDir, ".next/node_modules");
+    mkdirSync(path.join(src, "@genkit-ai"), { recursive: true });
+    symlinkSync(
+      path.join(tmpDir, "node_modules/firebase-admin"),
+      path.join(src, "firebase-admin-a14c8a5423a75469"),
+    );
+    symlinkSync(
+      path.join(tmpDir, "node_modules/@genkit-ai/firebase"),
+      path.join(src, "@genkit-ai/firebase-8e3875e2e6869899"),
+    );
+    symlinkSync(
+      path.join(tmpDir, "node_modules/firebase-admin/node_modules/google-auth-library"),
+      path.join(src, "google-auth-library-e9fa78c37ab9d9c1"),
+    );
+    symlinkSync(
+      path.join(tmpDir, "node_modules/google-auth-library"),
+      path.join(src, "google-auth-library-e1cc72d9d8d0eeca"),
+    );
+
+    const contextDir = path.join(tmpDir, ".k8s-adapter/output/pools/default/context");
+    // Simulate a partial NFT copy already present in context/node_modules/firebase-admin
+    mkdirSync(path.join(contextDir, "node_modules/firebase-admin/lib"), { recursive: true });
+    writeFileSync(
+      path.join(contextDir, "node_modules/firebase-admin/package.json"),
+      readFileSync(path.join(tmpDir, "node_modules/firebase-admin/package.json")),
+    );
+    writeFileSync(
+      path.join(contextDir, "node_modules/firebase-admin/lib/firestore.js"),
+      readFileSync(path.join(tmpDir, "node_modules/firebase-admin/lib/firestore.js")),
+    );
+    mkdirSync(path.join(contextDir, ".next/server/chunks"), { recursive: true });
+
+    const dest = path.join(contextDir, ".next/node_modules");
+    await resolveAndCopyExternals(src, dest, { projectDir: tmpDir, contextDir });
+
+    const faLink = path.join(dest, "firebase-admin-a14c8a5423a75469");
+    expect(lstatSync(faLink).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(faLink)).toBe("../../node_modules/firebase-admin");
+    // Full package contents were merged into the partial NFT copy.
+    expect(existsSync(path.join(contextDir, "node_modules/firebase-admin/lib/untraced.js"))).toBe(
+      true,
+    );
+
+    const genkitLink = path.join(dest, "@genkit-ai/firebase-8e3875e2e6869899");
+    expect(lstatSync(genkitLink).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(genkitLink)).toBe("../../../node_modules/@genkit-ai/firebase");
+
+    // Nested google-auth-library@11 stays pointed at firebase-admin's nested copy, not root@9.
+    const nestedAuthLink = path.join(dest, "google-auth-library-e9fa78c37ab9d9c1");
+    expect(readlinkSync(nestedAuthLink)).toBe(
+      "../../node_modules/firebase-admin/node_modules/google-auth-library",
+    );
+    expect(
+      JSON.parse(readFileSync(path.join(nestedAuthLink, "package.json"), "utf-8")).version,
+    ).toBe("11.3.4");
+    expect(readlinkSync(path.join(dest, "google-auth-library-e1cc72d9d8d0eeca"))).toBe(
+      "../../node_modules/google-auth-library",
+    );
+
+    // Real Node CJS resolution: Turbopack hashed external and bare require inside @genkit-ai/firebase
+    // share the exact same FieldValue constructor.
+    const chunkReq = createRequire(path.join(contextDir, ".next/server/chunks/_.js"));
+    const { FieldValue } = chunkReq("firebase-admin-a14c8a5423a75469/firestore") as {
+      FieldValue: new () => object;
+    };
+    const { makeTs } = chunkReq("@genkit-ai/firebase-8e3875e2e6869899") as {
+      makeTs: () => object;
+    };
+    expect(makeTs() instanceof FieldValue).toBe(true);
+  });
+
+  it("keeps a hoisted external separate from the app's version even when traced first", async () => {
+    const projectDir = path.join(tmpDir, "apps/web");
+    const contextDir = path.join(tmpDir, "context");
+    const src = path.join(projectDir, ".next/node_modules");
+    const dest = path.join(contextDir, ".next/node_modules");
+    mkdirSync(src, { recursive: true });
+    const key = "node_modules/@demo/foo/index.js";
+    const hoisted = write(key, "module.exports = {version: 2}");
+    const local = write("apps/web/" + key, "module.exports = {version: 1}");
+    symlinkSync(path.dirname(hoisted), path.join(src, "foo-a"));
+    symlinkSync(path.dirname(local), path.join(src, "foo-b"));
+    // Tracing and full package staging must agree on which package owns each file.
+    const traced = assetDestPath(projectDir, key, hoisted, tmpDir);
+    write(path.join("context", traced), readFileSync(hoisted, "utf8"));
+    await resolveAndCopyExternals(src, dest, { projectDir, repoRoot: tmpDir, contextDir });
+    const req = createRequire(path.join(contextDir, ".next/server/chunk.js"));
+    expect(req("foo-b").version).toBe(1);
+    expect(req("foo-a").version).toBe(2);
+    expect(req("@demo/foo")).toBe(req("foo-b"));
+    expect(req.resolve("foo-a")).toBe(path.join(contextDir, traced));
+  });
+
+  it("uses the workspace's pnpm link before the repository's version", async () => {
+    const projectDir = path.join(tmpDir, "apps/web");
+    const contextDir = path.join(tmpDir, "context");
+    const src = path.join(projectDir, ".next/node_modules");
+    mkdirSync(src, { recursive: true });
+    mkdirSync(path.join(projectDir, "node_modules"));
+    for (const version of [1, 2]) {
+      const file = write(
+        `node_modules/.pnpm/foo@${version}/node_modules/foo/index.js`,
+        `module.exports = {version:${version}}`,
+      );
+      symlinkSync(
+        path.dirname(file),
+        path.join(version === 1 ? projectDir : tmpDir, "node_modules/foo"),
+      );
+      symlinkSync(path.dirname(file), path.join(src, `foo-${version}`));
+    }
+    write("context/node_modules/foo/index.js", "module.exports = {version:1}");
+    await resolveAndCopyExternals(src, path.join(contextDir, ".next/node_modules"), {
+      projectDir,
+      repoRoot: tmpDir,
+      contextDir,
+    });
+    const req = createRequire(path.join(contextDir, ".next/server/chunk.js"));
+    expect(req("foo-1")).toBe(req("foo"));
+    expect(req("foo-2").version).toBe(2);
+  });
+
+  it("maps pnpm virtual-store top-level packages to canonical node_modules/<pkg> while isolating nested versions", async () => {
+    const pnpmTop = path.join(
+      tmpDir,
+      "node_modules/.pnpm/firebase-admin@14.5.1/node_modules/firebase-admin",
+    );
+    mkdirSync(pnpmTop, { recursive: true });
+    writeFileSync(
+      path.join(pnpmTop, "package.json"),
+      JSON.stringify({ name: "firebase-admin", version: "14.5.1" }),
+    );
+    symlinkSync(
+      ".pnpm/firebase-admin@14.5.1/node_modules/firebase-admin",
+      path.join(tmpDir, "node_modules/firebase-admin"),
+    );
+
+    const pnpmNested = path.join(
+      tmpDir,
+      "node_modules/.pnpm/google-auth-library@11.3.4/node_modules/google-auth-library",
+    );
+    mkdirSync(pnpmNested, { recursive: true });
+    writeFileSync(
+      path.join(pnpmNested, "package.json"),
+      JSON.stringify({ name: "google-auth-library", version: "11.3.4" }),
+    );
+    write(
+      "node_modules/google-auth-library/package.json",
+      JSON.stringify({ name: "google-auth-library", version: "9.15.1" }),
+    );
+
+    const src = path.join(tmpDir, ".next/node_modules");
+    mkdirSync(src, { recursive: true });
+    symlinkSync(pnpmTop, path.join(src, "firebase-admin-a14c8a5423a75469"));
+    symlinkSync(pnpmNested, path.join(src, "google-auth-library-e9fa78c37ab9d9c1"));
+
+    const contextDir = path.join(tmpDir, ".k8s-adapter/output/pools/default/context");
+    const dest = path.join(contextDir, ".next/node_modules");
+    await resolveAndCopyExternals(src, dest, { projectDir: tmpDir, contextDir });
+
+    expect(readlinkSync(path.join(dest, "firebase-admin-a14c8a5423a75469"))).toBe(
+      "../../node_modules/firebase-admin",
+    );
+    expect(readlinkSync(path.join(dest, "google-auth-library-e9fa78c37ab9d9c1"))).toBe(
+      "../../node_modules/.pnpm/google-auth-library@11.3.4/node_modules/google-auth-library",
+    );
+  });
+
+  it("preserves relative external symlinks cleanly across multi-pool factorSharedPoolFiles", async () => {
+    write(
+      "node_modules/firebase-admin/package.json",
+      JSON.stringify({ name: "firebase-admin", version: "14.5.1" }),
+    );
+    write("node_modules/firebase-admin/index.js", "module.exports = { id: 1 };");
+    const src = path.join(tmpDir, ".next/node_modules");
+    mkdirSync(src, { recursive: true });
+    symlinkSync(
+      path.join(tmpDir, "node_modules/firebase-admin"),
+      path.join(src, "firebase-admin-a14c8a5423a75469"),
+    );
+
+    const poolA = path.join(tmpDir, ".k8s-adapter/output/pools/a/context");
+    const poolB = path.join(tmpDir, ".k8s-adapter/output/pools/b/context");
+    await resolveAndCopyExternals(src, path.join(poolA, ".next/node_modules"), {
+      projectDir: tmpDir,
+      contextDir: poolA,
+    });
+    await resolveAndCopyExternals(src, path.join(poolB, ".next/node_modules"), {
+      projectDir: tmpDir,
+      contextDir: poolB,
+    });
+
+    const baseDir = path.join(tmpDir, ".k8s-adapter/output/pool-base");
+    await factorSharedPoolFiles([poolA, poolB], baseDir);
+
+    // Shared package files moved into pool-base/dependencies/node_modules/firebase-admin,
+    // while each pool delta keeps the relative symlink `../../node_modules/firebase-admin`
+    // that resolves inside the layered /app image.
+    expect(
+      existsSync(path.join(baseDir, "dependencies/node_modules/firebase-admin/index.js")),
+    ).toBe(true);
+    expect(
+      readlinkSync(path.join(poolA, ".next/node_modules/firebase-admin-a14c8a5423a75469")),
+    ).toBe("../../node_modules/firebase-admin");
+    expect(
+      readlinkSync(path.join(poolB, ".next/node_modules/firebase-admin-a14c8a5423a75469")),
+    ).toBe("../../node_modules/firebase-admin");
   });
 });
 
