@@ -40,11 +40,11 @@ import {
   computeDispatchProof,
   type ProofFieldValue,
   buildProofHeaderNames,
+  EDGE_STRIPPED_REQUEST_HEADERS,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
-  INTERNAL_SECRET_HEADER,
   PROOF_COVERED_CONTEXT_HEADERS,
-  UNTRUSTED_NEXT_REQUEST_HEADERS,
+  routeGraphUsesPreviewPlaceholder,
 } from "../routing-common.js";
 
 type LoadedModule = Record<string, unknown>;
@@ -100,6 +100,15 @@ function getRawHeader(headers: HeaderValue[], key: string): Buffer | undefined {
  * as the bytes that will arrive at the pool, not as the ext_proc list happens to be shaped.
  * Returns `undefined` for an absent header, which the proof covers distinctly from an empty value.
  */
+// Does a Cookie header carry a cookie with this exact name (any value)?
+function hasCookie(cookieHeader: string | null, name: string): boolean {
+  if (!cookieHeader) return false;
+  return cookieHeader.split(";").some((part) => {
+    const eq = part.indexOf("=");
+    return (eq < 0 ? part : part.slice(0, eq)).trim() === name;
+  });
+}
+
 function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undefined {
   const values: Buffer[] = [];
   for (const h of headers) {
@@ -110,12 +119,7 @@ function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undef
   return coalesceWireHeaderBytes(key, values);
 }
 
-const STRIPPED_INCOMING_HEADERS = new Set<string>([
-  ...INTERNAL_DISPATCH_HEADERS,
-  ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-  INTERNAL_SECRET_HEADER,
-  INTERNAL_DISPATCH_PROOF_HEADER,
-]);
+const STRIPPED_INCOMING_HEADERS = new Set<string>([...EDGE_STRIPPED_REQUEST_HEADERS]);
 
 /**
  * Build the request `Headers` object from raw ext_proc wire entries using the SAME byte-level
@@ -436,6 +440,9 @@ export function createRequestHandler(
     ? buildMismatchReader(opts.committedBuildFile, manifest.buildId, opts.initialBuildMismatch)
     : undefined;
   const poolOnlyEdgeMiddleware = manifest.middleware?.runtime === "edge";
+  // P1. Routes gated on the (redacted) preview id — Next's `fallback: false` draft-mode routes —
+  // cannot be evaluated here; see routeGraphUsesPreviewPlaceholder.
+  const draftModeRoutesNeedPool = routeGraphUsesPreviewPlaceholder(manifest.routeGraph);
   // Per-request budget mirrored from the server's withTimeout shed — when it fires,
   // this signal aborts so middleware awaiting a slow upstream is actually cancelled
   // instead of racing a shed response it can no longer influence. 0 disables.
@@ -574,7 +581,6 @@ export function createRequestHandler(
     // x-output-id / x-mw-evaluated would be deciding on attacker input). The pool
     // applies the same strip-unless-proof discipline server-side.
     const headers = buildRequestHeaders(requestHeaders);
-
     // A retained request must be resolved with that build's middleware and route table.
     // Clear every verdict so the stable origin performs the authenticated retention hop.
     if (
@@ -585,15 +591,7 @@ export function createRequestHandler(
         headers.get("next-action") ?? undefined,
       )
     ) {
-      return buildHeaderMutationResponse(
-        [],
-        [
-          ...INTERNAL_DISPATCH_HEADERS,
-          ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-          INTERNAL_SECRET_HEADER,
-          INTERNAL_DISPATCH_PROOF_HEADER,
-        ],
-      );
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
     if (shedSignal?.aborted) {
       throw shedSignal.reason ?? new DOMException("Aborted", "AbortError");
@@ -605,15 +603,18 @@ export function createRequestHandler(
     // During observed build skew the receiving build owns the entire decision,
     // including any redirects. Do not run middleware before delegating.
     if (poolOnlyEdgeMiddleware || (buildMismatch && (await buildMismatch()))) {
-      return buildHeaderMutationResponse(
-        [],
-        [
-          ...INTERNAL_DISPATCH_HEADERS,
-          ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-          INTERNAL_SECRET_HEADER,
-          INTERNAL_DISPATCH_PROOF_HEADER,
-        ],
-      );
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+    }
+
+    // P1. A request presenting the draft-mode cookie may match a route this build gates on the
+    // preview id (`fallback: false` pages render ungenerated paths in draft mode). This tier never
+    // holds the id — the manifest carries an unmatchable placeholder instead — so resolving here
+    // would route a legitimate draft request as if it were not one, and stamp that verdict as
+    // trusted. Hand it to the pool untrusted, exactly like the edge-middleware case above: the pool
+    // restores the id from its image, validates the cookie, and runs middleware itself. Requests
+    // presenting the cookie (valid or not) skip edge resolution and pay one resolution in the pool.
+    if (draftModeRoutesNeedPool && hasCookie(headers.get("cookie"), "__prerender_bypass")) {
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
     // N18 (SECURITY): does this request's `_rsc` authenticate its RSC headers? Read off the
@@ -660,15 +661,7 @@ export function createRequestHandler(
     // extension and have the pool dispatch straight to a handler, bypassing middleware auth.
     // No secret is added, so the pool treats the request as untrusted → runs Phase 1.
     if (middlewareModule && method !== "GET" && method !== "HEAD") {
-      return buildHeaderMutationResponse(
-        [],
-        [
-          ...INTERNAL_DISPATCH_HEADERS,
-          ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-          INTERNAL_SECRET_HEADER,
-          INTERNAL_DISPATCH_PROOF_HEADER,
-        ],
-      );
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
     let middlewareResponse: Response | undefined;
@@ -933,12 +926,7 @@ export function createRequestHandler(
     // Every internal dispatch header the extension does NOT set this response must be actively
     // removed, so a client can't smuggle one past the extension (setHeaders only overwrites the
     // keys it lists). We start by clearing all of them, then un-clear each key we set below.
-    const clear = new Set<string>([
-      ...INTERNAL_DISPATCH_HEADERS,
-      ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-      INTERNAL_SECRET_HEADER,
-      INTERNAL_DISPATCH_PROOF_HEADER,
-    ]);
+    const clear = new Set<string>(EDGE_STRIPPED_REQUEST_HEADERS);
     const setDispatch = (key: string, value: string) => {
       mutations.push({ key, value });
       clear.delete(key);
@@ -1095,15 +1083,7 @@ export function createRequestHandler(
     // defaults to `http`), never mint a trusted dispatch proof: clear the dispatch vocabulary so
     // the pool re-resolves locally under its own consistent scheme witness.
     if (internalSecret && scheme !== poolScheme) {
-      return buildHeaderMutationResponse(
-        [],
-        [
-          ...INTERNAL_DISPATCH_HEADERS,
-          ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-          INTERNAL_SECRET_HEADER,
-          INTERNAL_DISPATCH_PROOF_HEADER,
-        ],
-      );
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
     if (internalSecret) {
@@ -1123,6 +1103,8 @@ export function createRequestHandler(
       // (Names the egress `clear` set removes — the dispatch vocabulary and
       // UNTRUSTED_NEXT_REQUEST_HEADERS — can never appear here: buildProofHeaderNames excludes
       // them precisely because their wire value differs across the hop.)
+      // P1: the revalidation credential (PRERENDER_REVALIDATE_REQUEST_HEADERS) is never set here —
+      // it is cleared on egress, so the transcript binds it ABSENT, which is what the pool reads.
       for (const name of [...PROOF_COVERED_CONTEXT_HEADERS, ...proofHeaderNames]) {
         covered[name] = getWireHeaderBytes(requestHeaders, name);
       }
@@ -1193,15 +1175,7 @@ export function createRequestHandler(
           `(${projectedBytes} bytes projected); handing the request to the pool untrusted so it ` +
           `re-resolves locally`,
       );
-      return buildHeaderMutationResponse(
-        [],
-        [
-          ...INTERNAL_DISPATCH_HEADERS,
-          ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-          INTERNAL_SECRET_HEADER,
-          INTERNAL_DISPATCH_PROOF_HEADER,
-        ],
-      );
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
     const response = buildHeaderMutationResponse(mutations, [...clear]);

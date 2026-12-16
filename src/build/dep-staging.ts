@@ -1,12 +1,14 @@
 // src/build/dep-staging.ts
 import { constants, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { copyFile, cp, lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
+import { copyFile, cp, lstat, mkdir, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { targetPlatform, type TargetPlatform } from "../target-platform.js";
 import { ADAPTER_MODULE_DIR } from "./config-loader.js";
 import {
   assertCanonicalSourceAllowed,
+  assertStagedWithin,
+  stagedRepoPath,
   assertSafeDirectoryTree,
   type StageFileOptions,
 } from "./staging.js";
@@ -50,13 +52,59 @@ export function resolveDepDir(
 }
 
 export interface ResolveExternalsOptions {
+  /** Project root used to map `.next/node_modules/<pkg>-<hash>` symlinks back to `node_modules/...`. */
   projectDir?: string;
   allowedSourceRoots?: readonly string[];
+  /** Optional monorepo root when `node_modules/` is hoisted above `projectDir`. */
+  repoRoot?: string;
+  /**
+   * Staged Docker build context root (e.g. `.k8s-adapter/output/pools/<pool>/context`).
+   * When provided, symlinks whose real target lives under `<projectDir|repoRoot>/node_modules/...`
+   * are copied/merged ONCE into `<contextDir>/node_modules/...` and referenced from `dest` via
+   * an in-context relative symlink preserved by Docker `COPY`. This prevents Node from loading
+   * two separate physical copies of externalized packages (e.g. `firebase-admin` loaded both via
+   * Turbopack's hashed external and via bare `require("firebase-admin/firestore")` from
+   * `@genkit-ai/firebase`, which breaks `instanceof FieldValue` / `@opentelemetry/api` singletons).
+   */
+  contextDir?: string;
+}
+
+async function resolveCanonicalExternalRel(
+  realTarget: string,
+  roots: string[],
+): Promise<string | null> {
+  for (const root of roots) {
+    const realRoot = await realpath(root).catch(() => path.resolve(root));
+    const rel = path.relative(realRoot, realTarget);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    const parts = rel.split(path.sep);
+    if (parts[0] !== "node_modules" || parts.length < 2) continue;
+    // Under pnpm's virtual store (`.pnpm/`), map top-level packages whose root
+    // `node_modules/<pkg>` symlink points to the same realTarget back to
+    // `node_modules/<pkg>`, while keeping version-distinct nested packages isolated.
+    if (parts[1] === ".pnpm") {
+      const lastNm = parts.lastIndexOf("node_modules");
+      if (lastNm > 0 && lastNm < parts.length - 1) {
+        const tailRel = parts.slice(lastNm).join(path.sep);
+        // A workspace link can point into the repo's store. Only the first
+        // visible installation owns the bare path, even if the repo links another.
+        for (const candidateRoot of roots) {
+          const visible = await realpath(path.join(candidateRoot, tailRel)).catch(() => null);
+          if (visible) return visible === realTarget ? tailRel : rel;
+        }
+      }
+    }
+    return stagedRepoPath(rel, roots[0]!, root);
+  }
+  return null;
 }
 
 // Resolve and copy .next/node_modules/ — Turbopack creates symlinks to
 // real node_modules packages. Docker COPY doesn't follow symlinks outside
-// the build context, so we resolve each symlink and copy the real content.
+// the build context: when `contextDir` is supplied, stage each `node_modules/`
+// target once into `<contextDir>/node_modules/...` and point the hashed entry
+// at it with an in-context relative symlink so Node's module cache deduplicates
+// Turbopack hashed requires with bare requires from `/app/node_modules`.
 export async function resolveAndCopyExternals(
   src: string,
   dest: string,
@@ -66,7 +114,10 @@ export async function resolveAndCopyExternals(
   const resolvedProjectDir = path.resolve(options?.projectDir ?? path.resolve(src, "..", ".."));
   const realProjectDir = await realpath(resolvedProjectDir).catch(() => resolvedProjectDir);
   const approvedRoots = new Set<string>([realProjectDir]);
-  for (const root of options?.allowedSourceRoots ?? []) {
+  for (const root of [
+    ...(options?.allowedSourceRoots ?? []),
+    ...(options?.repoRoot ? [options.repoRoot] : []),
+  ]) {
     const resolved = path.resolve(root);
     approvedRoots.add(await realpath(resolved).catch(() => resolved));
   }
@@ -85,61 +136,110 @@ export async function resolveAndCopyExternals(
   if (existsSync(dest)) await rm(dest, { recursive: true, force: true });
   await mkdir(dest, { recursive: true });
 
-  await resolveAndCopyExternalsInner(src, dest, realProjectDir, canonicalRoots);
-}
+  const roots = [
+    ...(options?.projectDir ? [options.projectDir] : []),
+    ...(options?.repoRoot && options.repoRoot !== options.projectDir ? [options.repoRoot] : []),
+  ];
+  const contextDir = options?.contextDir ? path.resolve(options.contextDir) : undefined;
 
-async function resolveAndCopyExternalsInner(
-  src: string,
-  dest: string,
-  realProjectDir: string,
-  approvedRoots: readonly string[],
-): Promise<void> {
-  const entries = await readdir(src);
+  type SymlinkItem = {
+    srcEntry: string;
+    destEntry: string;
+    realTarget: string;
+    isDirectory: boolean;
+    canonicalRel: string | null;
+    depth: number;
+  };
+  const symlinkItems: SymlinkItem[] = [];
 
-  for (const entry of entries) {
-    const srcEntry = path.join(src, entry);
-    const destEntry = path.join(dest, entry);
-    const stat = await lstat(srcEntry);
+  const collect = async (srcDir: string, destDir: string): Promise<void> => {
+    const entries = await readdir(srcDir);
+    for (const entry of entries) {
+      const srcEntry = path.join(srcDir, entry);
+      const destEntry = path.join(destDir, entry);
+      const stat = await lstat(srcEntry);
 
-    if (stat.isSymbolicLink()) {
-      // Resolve the symlink to its real target and copy the content.
-      // N50 (review, Medium): this was a bare `await realpath(...)`, which REJECTS for a
-      // dangling link — so a stale `.next/node_modules` entry (a package removed from
-      // node_modules after the last build, or a pruned pnpm store) aborted `next build`
-      // with an unattributed `ENOENT: no such file or directory, realpath '...'`, and the
-      // `existsSync(realTarget)` guard below it was dead code (unreachable). Catch, then
-      // fail with the entry name and the fix.
-      const realTarget = await realpath(srcEntry).catch(() => null);
-      if (realTarget === null || !existsSync(realTarget)) {
-        throw new Error(
-          `[adapter-k8s] Dangling symlink in the Turbopack externals directory: ` +
-            `${srcEntry} does not resolve to an existing target. This usually means ` +
-            `node_modules changed after the last build (a removed/upgraded package, a ` +
-            `pruned pnpm store, or a switched branch) and ${path.dirname(src)} is stale. ` +
-            `Delete the dist directory and re-run \`next build\`.`,
-        );
+      if (stat.isSymbolicLink()) {
+        // Resolve the symlink to its real target and validate it before staging.
+        // N50 (review, Medium): this was a bare `await realpath(...)`, which REJECTS for a
+        // dangling link — so a stale `.next/node_modules` entry (a package removed from
+        // node_modules after the last build, or a pruned pnpm store) aborted `next build`
+        // with an unattributed `ENOENT: no such file or directory, realpath '...'`, and the
+        // `existsSync(realTarget)` guard below it was dead code (unreachable). Catch, then
+        // fail with the entry name and the fix.
+        const realTarget = await realpath(srcEntry).catch(() => null);
+        if (realTarget === null || !existsSync(realTarget)) {
+          throw new Error(
+            `[adapter-k8s] Dangling symlink in the Turbopack externals directory: ` +
+              `${srcEntry} does not resolve to an existing target. This usually means ` +
+              `node_modules changed after the last build (a removed/upgraded package, a ` +
+              `pruned pnpm store, or a switched branch) and ${path.dirname(srcDir)} is stale. ` +
+              `Delete the dist directory and re-run \`next build\`.`,
+          );
+        }
+        assertCanonicalSourceAllowed(srcEntry, realTarget, realProjectDir, canonicalRoots);
+        const targetStat = statSync(realTarget);
+        if (targetStat.isDirectory())
+          await assertSafeDirectoryTree(realTarget, realTarget, realProjectDir, canonicalRoots);
+        const canonicalRel =
+          contextDir && roots.length > 0
+            ? await resolveCanonicalExternalRel(realTarget, roots)
+            : null;
+        symlinkItems.push({
+          srcEntry,
+          destEntry,
+          realTarget,
+          isDirectory: targetStat.isDirectory(),
+          canonicalRel,
+          depth: canonicalRel ? canonicalRel.split(path.sep).length : Number.MAX_SAFE_INTEGER,
+        });
+      } else if (stat.isDirectory()) {
+        // Recurse into scoped package directories (e.g., @opentelemetry/)
+        await mkdir(destEntry, { recursive: true });
+        await collect(srcEntry, destEntry);
+      } else {
+        const realFile = await realpath(srcEntry);
+        assertCanonicalSourceAllowed(srcEntry, realFile, realProjectDir, canonicalRoots);
+        await copyFile(realFile, destEntry, constants.COPYFILE_FICLONE);
       }
-      // CWE-59: validate canonical symlink target and every nested entry before dereferencing.
-      assertCanonicalSourceAllowed(srcEntry, realTarget, realProjectDir, approvedRoots);
-      const targetStat = statSync(realTarget);
-      if (targetStat.isDirectory()) {
-        await assertSafeDirectoryTree(realTarget, realTarget, realProjectDir, approvedRoots);
-        await cp(realTarget, destEntry, {
+    }
+  };
+
+  await collect(src, dest);
+
+  // Stage shallower canonical targets (e.g. `node_modules/firebase-admin`) before
+  // nested sub-packages (e.g. `node_modules/firebase-admin/node_modules/google-auth-library`)
+  // so parent copies populate nested directories first and nested symlinks reuse them.
+  symlinkItems.sort((a, b) => a.depth - b.depth || a.destEntry.localeCompare(b.destEntry));
+
+  for (const item of symlinkItems) {
+    await mkdir(path.dirname(item.destEntry), { recursive: true });
+    if (contextDir && item.canonicalRel) {
+      const stagedCanon = path.join(contextDir, item.canonicalRel);
+      assertStagedWithin(contextDir, stagedCanon, item.canonicalRel);
+      if (item.isDirectory) {
+        await mkdir(path.dirname(stagedCanon), { recursive: true });
+        await cp(item.realTarget, stagedCanon, {
           recursive: true,
           dereference: true,
+          force: false,
+          errorOnExist: false,
           mode: constants.COPYFILE_FICLONE,
         });
-      } else {
-        await copyFile(realTarget, destEntry, constants.COPYFILE_FICLONE);
+      } else if (!existsSync(stagedCanon)) {
+        await mkdir(path.dirname(stagedCanon), { recursive: true });
+        await copyFile(item.realTarget, stagedCanon, constants.COPYFILE_FICLONE);
       }
-    } else if (stat.isDirectory()) {
-      // Recurse into scoped package directories (e.g., @opentelemetry/)
-      await mkdir(destEntry, { recursive: true });
-      await resolveAndCopyExternalsInner(srcEntry, destEntry, realProjectDir, approvedRoots);
+      const relLink = path.relative(path.dirname(item.destEntry), stagedCanon);
+      await symlink(relLink, item.destEntry, item.isDirectory ? "dir" : "file");
+    } else if (item.isDirectory) {
+      await cp(item.realTarget, item.destEntry, {
+        recursive: true,
+        dereference: true,
+        mode: constants.COPYFILE_FICLONE,
+      });
     } else {
-      const realFile = await realpath(srcEntry).catch(() => srcEntry);
-      assertCanonicalSourceAllowed(srcEntry, realFile, realProjectDir, approvedRoots);
-      await copyFile(realFile, destEntry, constants.COPYFILE_FICLONE);
+      await copyFile(item.realTarget, item.destEntry, constants.COPYFILE_FICLONE);
     }
   }
 }

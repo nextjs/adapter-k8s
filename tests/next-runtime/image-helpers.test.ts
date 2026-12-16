@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { loadImageHashHelpers, loadImageSharp } from "../../src/next-runtime/image-helpers.js";
+import { loadImageOptimizerHelpers } from "../../src/next-runtime/image-optimizer.js";
 
 describe("app-local image helper compatibility", () => {
   it.each([false, true])("uses the app's helpers with split modules=%s", (split) => {
@@ -11,10 +11,10 @@ describe("app-local image helper compatibility", () => {
       if (split && id === "next/dist/server/image-optimizer/transform") return sharp;
       throw new Error(`Unexpected module: ${id}`);
     });
-    const loaded = loadImageHashHelpers(appRequire);
+    const loaded = loadImageOptimizerHelpers(appRequire as unknown as NodeRequire);
     expect(loaded.getHash(["build", 1])).toBe("hash");
     expect(loaded.extractEtag(null, Buffer.from("image"))).toBe("etag");
-    expect(loadImageSharp(appRequire, 2, false)).toBe("native-sharp");
+    expect(loaded.getSharp(2, false)).toBe("native-sharp");
     expect(sharp.getSharp).toHaveBeenCalledWith(2, false);
     if (!split)
       expect(appRequire.mock.calls.every(([id]) => id === "next/dist/server/image-optimizer")).toBe(
@@ -25,9 +25,18 @@ describe("app-local image helper compatibility", () => {
   it("preserves native-loader failures for the existing unavailable-image response", () => {
     const failure = new Error("native module unavailable");
     const appRequire = (id: string): unknown => {
-      if (id === "next/dist/server/image-optimizer") return {};
+      if (id === "next/dist/server/image-optimizer")
+        return {
+          getSharp() {
+            throw failure;
+          },
+          getHash: vi.fn(),
+          extractEtag: vi.fn(),
+        };
       throw failure;
     };
-    expect(() => loadImageSharp(appRequire, null, null)).toThrow(failure);
+    expect(() =>
+      loadImageOptimizerHelpers(appRequire as unknown as NodeRequire).getSharp(null, null),
+    ).toThrow(failure);
   });
 });

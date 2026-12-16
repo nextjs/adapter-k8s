@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createImageCache } from "../../src/next-runtime/image-cache.js";
 import {
   imageVariantKey,
+  loadImageOptimizerHelpers,
   type ImageParams,
   type OptimizedImage,
 } from "../../src/next-runtime/image-optimizer.js";
@@ -17,10 +18,8 @@ import {
 
 const require = createRequire(import.meta.url);
 const { defaultConfig } = require("next/dist/server/config-shared");
+const { getHash } = loadImageOptimizerHelpers(require);
 const { ImageOptimizerCache } = require("next/dist/server/image-optimizer");
-const { getHash } = require("next/dist/server/image-optimizer").getHash
-  ? require("next/dist/server/image-optimizer")
-  : require("next/dist/server/image-optimizer/extract-etag");
 const REPO_ROOT = process.cwd();
 
 function docker(args: string[]): string {

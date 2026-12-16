@@ -468,6 +468,8 @@ export async function stagePoolContexts(
       if (existsSync(nextNodeModules)) {
         const dest = path.join(projectDir, poolStageDir, distDirRel, "node_modules");
         await resolveAndCopyExternals(nextNodeModules, dest, {
+          repoRoot,
+          contextDir: path.join(projectDir, poolStageDir),
           projectDir,
           allowedSourceRoots: [projectDir, repoRoot],
         });
@@ -782,6 +784,8 @@ export async function stageRoutingServiceContext(
     const nextNodeModulesDest = path.join(routingServiceContextRoot, distDirRel, "node_modules");
     if (existsSync(nextNodeModules)) {
       await resolveAndCopyExternals(nextNodeModules, nextNodeModulesDest, {
+        repoRoot,
+        contextDir: routingServiceContextRoot,
         projectDir,
         allowedSourceRoots: [projectDir, repoRoot],
       });

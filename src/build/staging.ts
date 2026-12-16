@@ -1,5 +1,5 @@
 // src/build/staging.ts
-import { constants, existsSync, statSync } from "node:fs";
+import { constants, existsSync, realpathSync, statSync } from "node:fs";
 import { copyFile, cp, lstat, mkdir, readdir, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -28,6 +28,7 @@ export interface StageFileOptions {
 }
 
 export interface BuildStagerOptions {
+  repoRoot?: string;
   /** Additional canonical source roots permitted for traced assets (e.g. monorepo `repoRoot`). */
   allowedSourceRoots?: readonly string[];
 }
@@ -226,7 +227,11 @@ function escapesContext(relPath: string): boolean {
 // The staged destination must stay inside the build context. See the N50 note on
 // assetDestPath: without this assertion a `../`-prefixed traced-asset key either put the
 // file outside `context/` (silently absent from the image) or overwrote repo files.
-function assertStagedWithin(stageDir: string, absDest: string, destRelativePath: string): void {
+export function assertStagedWithin(
+  stageDir: string,
+  absDest: string,
+  destRelativePath: string,
+): void {
   if (absDest !== stageDir && !absDest.startsWith(stageDir + path.sep)) {
     throw new Error(
       `[adapter-k8s] Refusing to stage outside the Docker build context: ` +
@@ -301,7 +306,9 @@ export class BuildStager {
   private readonly rebasedAssetWarnings = new Set<string>();
   private readonly extraAllowedSourceRoots: readonly string[];
 
+  private readonly repoRoot: string | undefined;
   constructor(options?: BuildStagerOptions) {
+    this.repoRoot = options?.repoRoot;
     this.extraAllowedSourceRoots = options?.allowedSourceRoots ?? [];
   }
 
@@ -348,7 +355,12 @@ export class BuildStager {
   //       `<repo>/package.json` with the source file's contents.
   // Escaping keys are now rebased into a synthetic in-context path (never `..`), and
   // stageFile asserts containment as a backstop.
-  assetDestPath(projectDir: string, repoRootRelativeKey: string, absAsset: string): string {
+  assetDestPath(
+    projectDir: string,
+    repoRootRelativeKey: string,
+    absAsset: string,
+    repoRoot = this.repoRoot ?? projectDir,
+  ): string {
     const normalizedProjectDir = path.resolve(projectDir);
     const abs = path.isAbsolute(absAsset)
       ? path.resolve(absAsset)
@@ -356,7 +368,8 @@ export class BuildStager {
     if (abs === normalizedProjectDir || abs.startsWith(normalizedProjectDir + path.sep)) {
       return path.relative(normalizedProjectDir, abs);
     }
-    if (!escapesContext(repoRootRelativeKey)) return path.normalize(repoRootRelativeKey);
+    if (!escapesContext(repoRootRelativeKey))
+      return stagedRepoPath(path.normalize(repoRootRelativeKey), projectDir, repoRoot);
 
     // The key escapes the build context. Rebase it into a path that stays inside:
     //   - anything under a `node_modules/` segment is re-rooted at the LAST such segment, so
@@ -545,4 +558,21 @@ export class BuildStager {
       }
     }
   }
+}
+
+// Flattening the app and repo roots into one context can collapse two different
+// installations. Keep the app's package on the bare lookup path and move the
+// shadowed repo package (including its nested dependencies) as a unit. NFT and
+// Turbopack must agree here, otherwise a partial trace can seed the wrong version.
+export function stagedRepoPath(rel: string, projectDir: string, repoRoot: string): string {
+  if (projectDir === repoRoot || !rel.startsWith("node_modules" + path.sep)) return rel;
+  const parts = rel.split(path.sep);
+  if (parts[1] === ".pnpm") return rel;
+  const packagePath = parts.slice(0, parts[1]?.startsWith("@") ? 3 : 2).join(path.sep);
+  const local = path.join(projectDir, packagePath);
+  const hoisted = path.join(repoRoot, packagePath);
+  if (existsSync(local) && existsSync(hoisted) && realpathSync(local) !== realpathSync(hoisted)) {
+    return path.join("node_modules", ".adapter-hoisted", rel);
+  }
+  return rel;
 }

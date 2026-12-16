@@ -10,6 +10,7 @@ import { pipeline } from "node:stream";
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_EXECUTION_DEADLINE_HEADER,
   INTERNAL_SECRET_HEADER,
@@ -154,6 +155,7 @@ export async function proxyExternalRewrite(
       ...stripRequestHopByHopHeaders(req.headers),
       host: target.host,
     };
+    for (const name of PRERENDER_REVALIDATE_REQUEST_HEADERS) delete forwardHeaders[name];
     restateFramingHeaders(forwardHeaders, bufferedBody, req.method, false);
 
     // agent: false prevents reusing an idle http(s).globalAgent keep-alive socket

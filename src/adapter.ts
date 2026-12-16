@@ -1,5 +1,5 @@
 // src/adapter.ts
-import { writeFile, mkdir, copyFile, rm, readdir } from "node:fs/promises";
+import { writeFile, mkdir, copyFile, rm, readdir, rename } from "node:fs/promises";
 import { constants, existsSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -77,8 +77,9 @@ export function assetDestPath(
   projectDir: string,
   repoRootRelativeKey: string,
   absAsset: string,
+  repoRoot?: string,
 ): string {
-  return defaultStager.assetDestPath(projectDir, repoRootRelativeKey, absAsset);
+  return defaultStager.assetDestPath(projectDir, repoRootRelativeKey, absAsset, repoRoot);
 }
 
 export function assertNoStagingFailures(): void {
@@ -527,7 +528,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Isolated per-build staging state (stagedPaths, stagingFailures, rebasedAssetWarnings)
       // so sequential or concurrent builds in the same process never leak state or failures.
-      const stager = new BuildStager({ allowedSourceRoots: [projectDir, repoRoot] });
+      const stager = new BuildStager({ repoRoot, allowedSourceRoots: [projectDir, repoRoot] });
 
       // Config and release name are needed by the collision guard below (and the
       // rest of the build); resolve them before any artifact is touched.
@@ -642,8 +643,11 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // Dump raw build context for debugging
       const debugDir = path.join(projectDir, OUTPUT_DIR(), "debug");
       await mkdir(debugDir, { recursive: true });
+      // The raw context contains Next's preview identity. Replace any older permissive dump.
+      const debugPath = path.join(debugDir, "build-context.json");
+      const tempPath = debugPath + "." + randomBytes(12).toString("hex");
       await writeFile(
-        path.join(debugDir, "build-context.json"),
+        tempPath,
         JSON.stringify(
           {
             buildId,
@@ -683,7 +687,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           null,
           2,
         ),
+        { mode: 0o600, flag: "wx" },
       );
+      await rename(tempPath, debugPath);
 
       // 1. Classify outputs into pools
       const pools = classifyIntoPools(outputs, cfg);

@@ -5,12 +5,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import {
-  INTERNAL_DISPATCH_HEADERS,
-  INTERNAL_DISPATCH_PROOF_HEADER,
-  INTERNAL_SECRET_HEADER,
-  UNTRUSTED_NEXT_REQUEST_HEADERS,
-} from "../routing-common.js";
+import { EDGE_STRIPPED_REQUEST_HEADERS } from "../routing-common.js";
 
 // Absolute post-header cap matching dispatch's PROXY_ABSOLUTE_DEADLINE_MS so a trickling
 // retained pod cannot pin sockets/FDs indefinitely.
@@ -56,11 +51,10 @@ export function proxyRetainedBuild(
     };
 
     const headers = clean(req.headers);
+    // The shared egress list (P1: it also carries Next's revalidation credential, which a
+    // retained pool running an older adapter would still honor).
     for (const name of [
-      ...INTERNAL_DISPATCH_HEADERS,
-      ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-      INTERNAL_DISPATCH_PROOF_HEADER,
-      INTERNAL_SECRET_HEADER,
+      ...EDGE_STRIPPED_REQUEST_HEADERS,
       "x-adapter-middle-cache",
       "x-adapter-asset",
     ])
