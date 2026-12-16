@@ -17,6 +17,7 @@ import {
   constants,
   existsSync,
   readFileSync,
+  realpathSync,
   statSync,
   appendFileSync,
   writeFileSync,
@@ -255,6 +256,23 @@ export interface ResolveExternalsOptions {
   contextDir?: string;
 }
 
+// Flattening the app and repo roots into one context can collapse two different
+// installations. Keep the app's package on the bare lookup path and move the
+// shadowed repo package (including its nested dependencies) as a unit. NFT and
+// Turbopack must agree here, otherwise a partial trace can seed the wrong version.
+function stagedRepoPath(rel: string, projectDir: string, repoRoot: string): string {
+  if (projectDir === repoRoot || !rel.startsWith("node_modules" + path.sep)) return rel;
+  const parts = rel.split(path.sep);
+  if (parts[1] === ".pnpm") return rel;
+  const packagePath = parts.slice(0, parts[1]?.startsWith("@") ? 3 : 2).join(path.sep);
+  const local = path.join(projectDir, packagePath);
+  const hoisted = path.join(repoRoot, packagePath);
+  if (existsSync(local) && existsSync(hoisted) && realpathSync(local) !== realpathSync(hoisted)) {
+    return path.join("node_modules", ".adapter-hoisted", rel);
+  }
+  return rel;
+}
+
 async function resolveCanonicalExternalRel(
   realTarget: string,
   roots: string[],
@@ -272,14 +290,15 @@ async function resolveCanonicalExternalRel(
       const lastNm = parts.lastIndexOf("node_modules");
       if (lastNm > 0 && lastNm < parts.length - 1) {
         const tailRel = parts.slice(lastNm).join(path.sep);
-        const topCandidate = path.join(realRoot, tailRel);
-        if (existsSync(topCandidate)) {
-          const topReal = await realpath(topCandidate).catch(() => null);
-          if (topReal === realTarget) return tailRel;
+        // A workspace link can point into the repo's store. Only the first
+        // visible installation owns the bare path, even if the repo links another.
+        for (const candidateRoot of roots) {
+          const visible = await realpath(path.join(candidateRoot, tailRel)).catch(() => null);
+          if (visible) return visible === realTarget ? tailRel : rel;
         }
       }
     }
-    return rel;
+    return stagedRepoPath(rel, roots[0]!, root);
   }
   return null;
 }
@@ -439,12 +458,14 @@ export function assetDestPath(
   projectDir: string,
   repoRootRelativeKey: string,
   absAsset: string,
+  repoRoot = projectDir,
 ): string {
   const abs = path.isAbsolute(absAsset) ? absAsset : path.resolve(projectDir, absAsset);
   if (abs === projectDir || abs.startsWith(projectDir + path.sep)) {
     return path.relative(projectDir, abs);
   }
-  if (!escapesContext(repoRootRelativeKey)) return path.normalize(repoRootRelativeKey);
+  if (!escapesContext(repoRootRelativeKey))
+    return stagedRepoPath(path.normalize(repoRootRelativeKey), projectDir, repoRoot);
 
   // The key escapes the build context. Rebase it into a path that stays inside:
   //   - anything under a `node_modules/` segment is re-rooted at the LAST such segment, so
@@ -2071,7 +2092,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           if (!group || typeof group !== "object") continue;
           for (const [relAsset, absAsset] of Object.entries(group as Record<string, unknown>)) {
             if (typeof absAsset !== "string") continue;
-            const relDest = assetDestPath(projectDir, relAsset, absAsset);
+            const relDest = assetDestPath(projectDir, relAsset, absAsset, repoRoot);
             if (isReservedContextDest(relDest)) continue; // see isReservedContextDest
             await stageFile(projectDir, absAsset, relDest, poolName, isShared);
           }
@@ -2723,7 +2744,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           };
           for (const [relAsset, absAsset] of Object.entries(mwAssets)) {
             if (typeof absAsset === "string" && existsSync(absAsset)) {
-              const relDest = assetDestPath(projectDir, relAsset, absAsset);
+              const relDest = assetDestPath(projectDir, relAsset, absAsset, repoRoot);
               if (isReservedContextDest(relDest)) continue; // see isReservedContextDest
               const contextRoot = path.join(projectDir, routingServiceContextDir);
               const dest = path.join(contextRoot, relDest);

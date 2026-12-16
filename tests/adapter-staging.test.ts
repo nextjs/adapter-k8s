@@ -387,6 +387,56 @@ describe("resolveAndCopyExternals", () => {
     expect(makeTs() instanceof FieldValue).toBe(true);
   });
 
+  it("keeps a hoisted external separate from the app's version even when traced first", async () => {
+    const projectDir = path.join(tmpDir, "apps/web");
+    const contextDir = path.join(tmpDir, "context");
+    const src = path.join(projectDir, ".next/node_modules");
+    const dest = path.join(contextDir, ".next/node_modules");
+    mkdirSync(src, { recursive: true });
+    const key = "node_modules/@demo/foo/index.js";
+    const hoisted = write(key, "module.exports = {version: 2}");
+    const local = write("apps/web/" + key, "module.exports = {version: 1}");
+    symlinkSync(path.dirname(hoisted), path.join(src, "foo-a"));
+    symlinkSync(path.dirname(local), path.join(src, "foo-b"));
+    // Tracing and full package staging must agree on which package owns each file.
+    const traced = assetDestPath(projectDir, key, hoisted, tmpDir);
+    write(path.join("context", traced), readFileSync(hoisted, "utf8"));
+    await resolveAndCopyExternals(src, dest, { projectDir, repoRoot: tmpDir, contextDir });
+    const req = createRequire(path.join(contextDir, ".next/server/chunk.js"));
+    expect(req("foo-b").version).toBe(1);
+    expect(req("foo-a").version).toBe(2);
+    expect(req("@demo/foo")).toBe(req("foo-b"));
+    expect(req.resolve("foo-a")).toBe(path.join(contextDir, traced));
+  });
+
+  it("uses the workspace's pnpm link before the repository's version", async () => {
+    const projectDir = path.join(tmpDir, "apps/web");
+    const contextDir = path.join(tmpDir, "context");
+    const src = path.join(projectDir, ".next/node_modules");
+    mkdirSync(src, { recursive: true });
+    mkdirSync(path.join(projectDir, "node_modules"));
+    for (const version of [1, 2]) {
+      const file = write(
+        `node_modules/.pnpm/foo@${version}/node_modules/foo/index.js`,
+        `module.exports = {version:${version}}`,
+      );
+      symlinkSync(
+        path.dirname(file),
+        path.join(version === 1 ? projectDir : tmpDir, "node_modules/foo"),
+      );
+      symlinkSync(path.dirname(file), path.join(src, `foo-${version}`));
+    }
+    write("context/node_modules/foo/index.js", "module.exports = {version:1}");
+    await resolveAndCopyExternals(src, path.join(contextDir, ".next/node_modules"), {
+      projectDir,
+      repoRoot: tmpDir,
+      contextDir,
+    });
+    const req = createRequire(path.join(contextDir, ".next/server/chunk.js"));
+    expect(req("foo-1")).toBe(req("foo"));
+    expect(req("foo-2").version).toBe(2);
+  });
+
   it("maps pnpm virtual-store top-level packages to canonical node_modules/<pkg> while isolating nested versions", async () => {
     const pnpmTop = path.join(
       tmpDir,
