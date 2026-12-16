@@ -7,7 +7,12 @@ import type {
   PoolDefinition,
   RoutingManifest,
 } from "./types.js";
-import { unsafeConditionPattern, type RouteHasCondition } from "./routing-common.js";
+import {
+  mapRouteGraphRoutes,
+  PREVIEW_MODE_ID_PLACEHOLDER,
+  unsafeConditionPattern,
+  type RouteHasCondition,
+} from "./routing-common.js";
 import { assertSafePathname } from "./emit/templates/utils.js";
 import { collectPublicPathnames } from "./pool-server/public-files.js";
 import { normalizeNextDistDir } from "./next-runtime/dist-dir.js";
@@ -55,6 +60,162 @@ function assertSafeMatcherConditions(m: MiddlewareMatcherBuild): void {
           `is \`a+\`; replace repeated alternatives with a character class or another linear ` +
           `expression).`,
       );
+    }
+  }
+}
+
+/**
+ * P1 (SECURITY). The build's preview identity, from <distDir>/prerender-manifest.json. All three
+ * values are credentials: `previewModeId` is the on-demand-revalidation header value AND the
+ * draft-mode cookie value, and the two keys sign/encrypt legacy Preview Mode data. The pool reads
+ * them from the same file inside its own image; the routing manifest must not carry any of them.
+ * Empty when the file is absent (synthetic build contexts, unit tests).
+ */
+function readPreviewIdentity(distDir: string): {
+  previewModeId?: string;
+  secrets: string[];
+} {
+  try {
+    const manifest = JSON.parse(
+      readFileSync(path.join(distDir, "prerender-manifest.json"), "utf-8"),
+    ) as {
+      preview?: {
+        previewModeId?: unknown;
+        previewModeSigningKey?: unknown;
+        previewModeEncryptionKey?: unknown;
+      };
+    };
+    const preview = manifest.preview ?? {};
+    const previewModeId =
+      typeof preview.previewModeId === "string" && preview.previewModeId.length > 0
+        ? preview.previewModeId
+        : undefined;
+    const secrets = [
+      preview.previewModeId,
+      preview.previewModeSigningKey,
+      preview.previewModeEncryptionKey,
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+    return { ...(previewModeId ? { previewModeId } : {}), secrets };
+  } catch (err) {
+    // Only a MISSING file means "no preview identity" (synthetic build contexts, unit tests). An
+    // unreadable or malformed one must not silently switch off both the redaction and the
+    // leak guard below while the compiled matchers still carry the id.
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { secrets: [] };
+    throw new Error(
+      `Could not read ${path.join(distDir, "prerender-manifest.json")} to redact the build's ` +
+        `preview identity from the routing manifest: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/**
+ * P1 (SECURITY). The two conditions Next generates from the preview id: every middleware matcher's
+ * `missing: [{type: "header", key: "x-prerender-revalidate", value: <id>}]`, and the
+ * `has: [{type: "cookie", key: "__prerender_bypass", value: <id>}]` on `fallback: false` dynamic
+ * routes. Only THESE are redacted. Any other appearance of the id (a different key, a destination,
+ * a future Next field) is deliberately left in place so assertManifestCarriesNoPreviewSecrets fails
+ * the build on it, instead of silently becoming a placeholder no tier knows to handle.
+ */
+function isNextPreviewCondition(c: RouteHasCondition): boolean {
+  return (
+    (c.type === "header" && c.key?.toLowerCase() === "x-prerender-revalidate") ||
+    (c.type === "cookie" && c.key === "__prerender_bypass")
+  );
+}
+
+/**
+ * Copied verbatim, those conditions put a live credential in the routing-manifest ConfigMap
+ * (readable with `view` RBAC) and, under `adapter-k8s emit`, in a GitOps repository — enough to skip
+ * middleware on every route and to enter draft mode. Replace the id with the unmatchable
+ * PREVIEW_MODE_ID_PLACEHOLDER; the pool restores it from its own image at startup.
+ */
+function redactPreviewModeId(
+  conds: RouteHasCondition[],
+  previewModeId: string | undefined,
+): RouteHasCondition[] {
+  if (!previewModeId) return conds;
+  return conds.map((c) =>
+    isNextPreviewCondition(c) && c.value === previewModeId
+      ? { ...c, value: PREVIEW_MODE_ID_PLACEHOLDER }
+      : c,
+  );
+}
+
+/** redactPreviewModeId over every route of a route list (route-graph phases carry has/missing). */
+function redactPreviewModeRoutes<
+  T extends { has?: RouteHasCondition[]; missing?: RouteHasCondition[] },
+>(routes: T[], previewModeId: string | undefined): T[] {
+  if (!previewModeId) return routes;
+  return routes.map((r) => ({
+    ...r,
+    ...(r.has ? { has: redactPreviewModeId(r.has, previewModeId) } : {}),
+    ...(r.missing ? { missing: redactPreviewModeId(r.missing, previewModeId) } : {}),
+  }));
+}
+
+/**
+ * P1 (SECURITY). Refuse to emit a routing manifest that still contains any preview credential.
+ * Redaction covers the two conditions Next is known to generate from the id (isNextPreviewCondition);
+ * this catches every other place — a future Next release using it elsewhere, an app's own route on a
+ * different key, a new manifest field. Fatal, because the alternative is a
+ * credential silently written to a ConfigMap and possibly committed to git.
+ */
+export function assertManifestCarriesNoPreviewSecrets(
+  manifest: RoutingManifest,
+  secrets: readonly string[],
+): void {
+  if (secrets.length === 0) return;
+  const serialized = JSON.stringify(manifest);
+  for (const secret of secrets) {
+    if (!serialized.includes(secret)) continue;
+    throw new Error(
+      "The routing manifest contains one of this build's preview-mode secrets " +
+        "(the `preview` block of prerender-manifest.json). The manifest is written to a " +
+        "ConfigMap and, with `adapter-k8s emit`, to your GitOps repository, and the preview id " +
+        "lets a request skip middleware and enter draft mode, so the build stops here instead. " +
+        "The adapter redacts Next's own preview conditions; if your next.config routes or " +
+        "middleware matchers compare `x-prerender-revalidate` or the `__prerender_bypass` cookie " +
+        "against a literal value, remove that condition. Otherwise this is an adapter bug: " +
+        "please report it with your Next.js version.",
+    );
+  }
+}
+
+/**
+ * P1 (SECURITY). The OUTCOME check behind the redaction: after it, no condition Next generates from
+ * the preview id — `x-prerender-revalidate` header conditions (middleware matchers) and
+ * `__prerender_bypass` cookie conditions (`fallback: false` routes) — may carry a literal value.
+ * The secret-substring guard alone trusts prerender-manifest.json to name the id; a missing file,
+ * an empty `preview` block, or a stale file from another build would make both redaction and that
+ * guard no-ops while the routes still carry the real id. Checking the shape catches all of them.
+ */
+export function assertPreviewConditionsRedacted(manifest: RoutingManifest): void {
+  const lists: {
+    where: string;
+    items: { has?: RouteHasCondition[]; missing?: RouteHasCondition[] }[];
+  }[] = [{ where: "middleware matchers", items: manifest.middleware?.matchers ?? [] }];
+  const graph = manifest.routeGraph as Record<string, unknown> | undefined;
+  for (const [phase, routes] of Object.entries(graph ?? {})) {
+    if (Array.isArray(routes)) lists.push({ where: `routeGraph.${phase}`, items: routes });
+  }
+  for (const { where, items } of lists) {
+    for (const item of items) {
+      for (const c of [...(item.has ?? []), ...(item.missing ?? [])]) {
+        if (!isNextPreviewCondition(c) || c.value === undefined) continue;
+        if (c.value === PREVIEW_MODE_ID_PLACEHOLDER) continue;
+        throw new Error(
+          `The routing manifest's ${where} still carry a literal ${c.type} condition on ` +
+            `${JSON.stringify(c.key)} — the build's preview id, which lets a request skip ` +
+            "middleware and enter draft mode — after redaction. The id in " +
+            "<distDir>/prerender-manifest.json (`preview.previewModeId`) is missing or does not " +
+            "match this build's routes; rebuild from a clean .next directory. If your own " +
+            "next.config or middleware matcher compares this header or cookie against a literal, " +
+            "remove that condition: it is reserved for Next's preview identity. The manifest is " +
+            "written to a ConfigMap and, with `adapter-k8s emit`, to your GitOps repository, so " +
+            "the build stops here instead.",
+        );
+      }
     }
   }
 }
@@ -194,6 +355,7 @@ export function buildRoutingManifest({
   const distDirRelative = normalizeNextDistDir(
     path.relative(projectDir, resolvedDistDir).split(path.sep).join(path.posix.sep) || ".",
   );
+  const previewIdentity = readPreviewIdentity(resolvedDistDir);
   // Build pool assignments: pathname → pool name.
   // Also track output id → pool so prerenders can inherit their parent's pool.
   const poolAssignments: Record<string, string> = {};
@@ -346,7 +508,7 @@ export function buildRoutingManifest({
     assertSafePathname(pathname);
   }
 
-  return {
+  const manifest: RoutingManifest = {
     // rsc is inside routeGraph per design doc §5.3
     routeGraph: {
       // See customRouteSources: @next/routing's one global flag cannot represent Next's split
@@ -383,8 +545,10 @@ export function buildRoutingManifest({
             assertSafeMatcherConditions(m);
             return {
               regexp: m.sourceRegex,
-              ...(m.has ? { has: m.has } : {}),
-              ...(m.missing ? { missing: m.missing } : {}),
+              ...(m.has ? { has: redactPreviewModeId(m.has, previewIdentity.previewModeId) } : {}),
+              ...(m.missing
+                ? { missing: redactPreviewModeId(m.missing, previewIdentity.previewModeId) }
+                : {}),
               originalSource: m.source,
             };
           }),
@@ -400,4 +564,13 @@ export function buildRoutingManifest({
     ),
     nextVersion,
   };
+  // Next also writes the id into the ROUTE GRAPH: `fallback: false` dynamic routes carry
+  // `has: [{type: "cookie", key: "__prerender_bypass", value: <previewModeId>}, …]` so a draft-mode
+  // request may render an ungenerated path (build-complete.js fallbackFalseHasCondition).
+  manifest.routeGraph = mapRouteGraphRoutes(manifest.routeGraph, (routes) =>
+    redactPreviewModeRoutes(routes, previewIdentity.previewModeId),
+  );
+  assertManifestCarriesNoPreviewSecrets(manifest, previewIdentity.secrets);
+  assertPreviewConditionsRedacted(manifest);
+  return manifest;
 }

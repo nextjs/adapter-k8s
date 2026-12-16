@@ -26,7 +26,12 @@ import {
   middlewareMayCoverPath,
   INTERNAL_DISPATCH_HEADERS,
   buildProofHeaderNames,
+  hydratePreviewModeConditions,
+  mapRouteGraphRoutes,
+  PREVIEW_MODE_ID_PLACEHOLDER,
+  routeGraphUsesPreviewPlaceholder,
   MW_EVALUATED_TRUSTED,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   parseRequestUrl,
   rscCacheBustingUnvalidated,
   rscParentCandidates,
@@ -1424,12 +1429,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const strictDynamicRoutes: { pageRegex: RegExp }[] = [];
   const runtimeStaticTemplates = new Set<string>();
   const prerenderedPaths = new Set<string>();
+  // Only this image can supply the ID for its redacted routes. The process may have
+  // inherited __NEXT_PREVIEW_MODE_ID from a different build.
+  let imagePreviewModeId: string | undefined;
   if (existsSync(prerenderManifestPath)) {
     try {
       const prerenderManifest = JSON.parse(readFileSync(prerenderManifestPath, "utf-8"));
       const preview = prerenderManifest.preview;
       if (preview) {
-        if (preview.previewModeId) process.env.__NEXT_PREVIEW_MODE_ID = preview.previewModeId;
+        if (typeof preview.previewModeId === "string" && preview.previewModeId.length > 0) {
+          imagePreviewModeId = preview.previewModeId;
+          process.env.__NEXT_PREVIEW_MODE_ID = imagePreviewModeId;
+        }
         if (preview.previewModeSigningKey)
           process.env.__NEXT_PREVIEW_MODE_SIGNING_KEY = preview.previewModeSigningKey;
         if (preview.previewModeEncryptionKey)
@@ -1825,6 +1836,45 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // Node-runtime `proxy.ts`, which left middlewareMatchers `undefined` → matchesMiddleware
   // fail-broad-covered EVERY request (incl. `_next/static`) → every response forced `no-cache`
   // → the CDN cached nothing. The routing manifest carries matchers for both node and edge.
+  //
+  // P1 (SECURITY). The manifest no longer carries the build's preview id — every Next matcher's
+  // `missing: x-prerender-revalidate` condition holds PREVIEW_MODE_ID_PLACEHOLDER instead, because
+  // the manifest is a ConfigMap (and a GitOps file). Restore it here, from the prerender-manifest.json
+  // in this image (loaded into __NEXT_PREVIEW_MODE_ID above), so the in-process revalidation
+  // re-entry keeps skipping middleware exactly as under `next start`. Written back onto the manifest
+  // so every downstream reader (createLocalResolver included) sees the same matchers. Header NAMES
+  // are unchanged, so buildProofHeaderNames below agrees with the routing tier, which never hydrates.
+  if (routingManifest.middleware?.matchers) {
+    routingManifest.middleware.matchers = hydratePreviewModeConditions(
+      routingManifest.middleware.matchers,
+      imagePreviewModeId,
+    );
+  }
+  // Same for the route graph: `fallback: false` dynamic routes are gated on a draft-mode cookie
+  // equal to the id. The routing tier hands every request presenting that cookie to this pool
+  // untrusted, so this is the one tier that evaluates it.
+  routingManifest.routeGraph = mapRouteGraphRoutes(routingManifest.routeGraph, (routes) =>
+    hydratePreviewModeConditions(routes, imagePreviewModeId),
+  );
+  // Fail closed: a manifest the build redacted, in an image whose prerender-manifest.json could not
+  // supply the id (unreadable, truncated, edited), would serve `fallback: false` draft routes and
+  // middleware matchers against the placeholder. Refuse to start; readiness never goes green and
+  // the blue/green cutover keeps the previous build serving (invariant 3).
+  if (
+    !imagePreviewModeId &&
+    (routeGraphUsesPreviewPlaceholder(routingManifest.routeGraph) ||
+      (routingManifest.middleware?.matchers ?? []).some((m) =>
+        [...(m.has ?? []), ...(m.missing ?? [])].some(
+          (c) => c.value === PREVIEW_MODE_ID_PLACEHOLDER,
+        ),
+      ))
+  ) {
+    throw new Error(
+      "[pool-server] The routing manifest carries the redacted preview-id placeholder, but this " +
+        "image's .next/prerender-manifest.json supplied no preview id to restore it. Refusing to " +
+        "start rather than evaluate draft-mode routes and middleware matchers without it.",
+    );
+  }
   const middlewareMatchers: MiddlewareMatcher[] | undefined = routingManifest.middleware?.matchers;
   // The build-derived request headers the dispatch proof covers (routing-common.ts
   // buildProofHeaderNames): the middleware-matcher inputs, because those matchers decide the
@@ -1909,7 +1959,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     applyRequestTrustBoundary(
       mocked.req as unknown as IncomingMessage,
       mocked.res as unknown as ServerResponse,
-      { internalSecret, trustInternalHeaders, proofHeaderNames },
+      // P1: this door alone may carry the revalidation credential — it is the one this pool just
+      // minted (`headers` above), not a client's. See PRERENDER_REVALIDATE_REQUEST_HEADERS.
+      { internalSecret, trustInternalHeaders, proofHeaderNames, allowPrerenderRevalidate: true },
     );
     await handleRequest(
       mocked.req as unknown as IncomingMessage,
@@ -2567,6 +2619,10 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       extMwRequestHeaders = undefined;
       extExternalRewrite = undefined;
       appCacheControl = null;
+      // P1: enforceDispatchBodyBinding stripped the revalidation credential from `req.headers`,
+      // but resolve reads the `headers` snapshot taken before the body existed. A credential the
+      // revoked proof vouched for must not reach the matcher (it would skip middleware).
+      for (const h of PRERENDER_REVALIDATE_REQUEST_HEADERS) headers.delete(h);
     }
 
     // Opt-in diagnostic only. NEVER log request bodies or router state: Server Action

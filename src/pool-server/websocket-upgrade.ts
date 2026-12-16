@@ -21,6 +21,7 @@ import {
   INTERNAL_EXECUTION_DEADLINE_HEADER,
   INTERNAL_SECRET_HEADER,
   MW_EVALUATED_TRUSTED,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
   parseRequestUrl,
 } from "../routing-common.js";
@@ -344,6 +345,8 @@ function removePrivateRawRequestHeaders(req: IncomingMessage): void {
     INTERNAL_DISPATCH_PROOF_HEADER,
     ...INTERNAL_DISPATCH_HEADERS,
     ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+    // P1: an upgrade never legitimately carries Next's revalidation credential.
+    ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
   ]);
   const isPrivate = (name: string) => {
     const lower = name.toLowerCase();
