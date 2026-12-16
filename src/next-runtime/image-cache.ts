@@ -8,7 +8,12 @@ import type {
   IncrementalResponseCacheEntry,
 } from "next/dist/server/response-cache/index.js";
 import type { RouteKind } from "next/dist/server/route-kind.js";
-import { imageVariantKey, type ImageParams, type OptimizedImage } from "./image-optimizer.js";
+import {
+  imageVariantKey,
+  loadImageOptimizerHelpers,
+  type ImageParams,
+  type OptimizedImage,
+} from "./image-optimizer.js";
 
 import { PINNED_NEXT_CANARY } from "./version.js";
 
@@ -26,9 +31,14 @@ export async function createImageCache({
   config: NextConfigRuntime;
 }) {
   const appRequire = createRequire(path.join(projectDir, "package.json"));
-  const { ImageOptimizerCache, getHash } = appRequire(
+  const imageOptimizerModule = appRequire(
     "next/dist/server/image-optimizer",
   ) as typeof import("next/dist/server/image-optimizer.js");
+  const { ImageOptimizerCache } = imageOptimizerModule;
+  const { getHash } = loadImageOptimizerHelpers(
+    appRequire,
+    imageOptimizerModule as unknown as Record<string, unknown>,
+  );
   const { default: ResponseCache } = appRequire(
     "next/dist/server/response-cache",
   ) as typeof import("next/dist/server/response-cache/index.js");
@@ -143,7 +153,9 @@ export async function createImageCache({
           waitUntil,
         },
       );
-      if (entry?.value?.kind !== "IMAGE") {
+      // 16.5 widened ResponseCache.get to include PrerenderFailure (no `value`); images never
+      // produce one, but treat it like a missing entry rather than trusting the type.
+      if (!entry || !("value" in entry) || entry.value?.kind !== "IMAGE") {
         throw new Error("Image response cache returned no image");
       }
       return {

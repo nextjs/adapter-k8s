@@ -105,10 +105,74 @@ function loadImageConfig(images: Record<string, any>, defaults: ImageConfig): Im
   return config;
 }
 
+type HelperFns = {
+  getSharp: (concurrency: unknown, operationCache: unknown) => unknown;
+  extractEtag: (etag: string | null, buffer: Buffer) => string;
+  getHash: (items: (string | number | Buffer)[]) => string;
+};
+
+/**
+ * Where Next keeps the private optimizer helpers the adapter calls, per release line. Each name is
+ * tried in order: the legacy top-level module first, then the split-out files.
+ *  - <= 16.4.5: all three on `server/image-optimizer`.
+ *  - 16.4.6: `getSharp` → `image-optimizer/transform`, `getHash`/`extractEtag` →
+ *    `image-optimizer/extract-etag` (the move #97 tracks).
+ *  - 16.5.0: `getSharp` → `image-optimizer/sharp` (`transform` re-exports it; `sharp` is its
+ *    home and is tried first), and
+ *    `imageOptimizer` takes `ImageOptimizerTransformOptions` built by
+ *    `getImageOptimizerTransformOptions(config)` instead of the whole runtime config
+ *    (#101133/#101184/#101252). Verified against the published 16.4.6 and 16.5.0 packages.
+ */
+const HELPER_MODULES: { [K in keyof HelperFns]: readonly string[] } = {
+  getSharp: [
+    "next/dist/server/image-optimizer/sharp",
+    "next/dist/server/image-optimizer/transform",
+  ],
+  extractEtag: ["next/dist/server/image-optimizer/extract-etag"],
+  getHash: ["next/dist/server/image-optimizer/extract-etag"],
+};
+
+/** Resolve each helper across the supported layouts; one adapter build serves 16.3.8 → 16.5. */
+export function loadImageOptimizerHelpers(
+  appRequire: NodeRequire,
+  upstream: Record<string, unknown> = appRequire("next/dist/server/image-optimizer"),
+): HelperFns & { transformOptions(config: NextConfigRuntime): unknown } {
+  const pick = <K extends keyof HelperFns>(name: K): HelperFns[K] => {
+    const candidates: unknown[] = [upstream[name]];
+    for (const modulePath of HELPER_MODULES[name]) {
+      if (typeof candidates[candidates.length - 1] === "function") break;
+      try {
+        candidates.push((appRequire(modulePath) as Record<string, unknown>)[name]);
+      } catch {
+        // Not in this release's layout; try the next one.
+      }
+    }
+    const fn = candidates.find((c) => typeof c === "function");
+    if (typeof fn !== "function") {
+      throw new Error(
+        `[adapter-k8s] Next.js image optimizer helper ${name} was not found in ` +
+          `next/dist/server/image-optimizer or ${HELPER_MODULES[name].join(", ")}. This ` +
+          `Next.js release moved it again; the adapter's image optimizer needs updating.`,
+      );
+    }
+    return fn as HelperFns[K];
+  };
+  const toOptions = upstream.getImageOptimizerTransformOptions as
+    | ((config: NextConfigRuntime) => unknown)
+    | undefined;
+  return {
+    getSharp: pick("getSharp"),
+    extractEtag: pick("extractEtag"),
+    getHash: pick("getHash"),
+    transformOptions: (config) => (typeof toOptions === "function" ? toOptions(config) : config),
+  };
+}
+
 /** Resolve private helpers from the app so optimizer JavaScript and staged Sharp stay paired. */
 export function createImageOptimizer(projectDir: string, distDir: string) {
   const appRequire = createRequire(path.join(projectDir, "package.json"));
   const upstream = appRequire("next/dist/server/image-optimizer") as typeof ImageOptimizer;
+  const helpers = loadImageOptimizerHelpers(appRequire, upstream);
   const { defaultConfig } = appRequire(
     "next/dist/server/config-shared",
   ) as typeof import("next/dist/server/config-shared.js");
@@ -168,7 +232,7 @@ export function createImageOptimizer(projectDir: string, distDir: string) {
       // should silently serve originals. Memoize failures too (canary.97 incident).
       if (sharpReady === undefined) {
         try {
-          upstream.getSharp(
+          helpers.getSharp(
             config.experimental.imgOptConcurrency,
             config.experimental.imgOptOperationCache,
           );
@@ -180,9 +244,10 @@ export function createImageOptimizer(projectDir: string, distDir: string) {
       }
       if (!sharpReady) throw new upstream.ImageError(503, "Image optimization unavailable");
       return upstream.imageOptimizer(
-        { buffer, contentType, cacheControl, etag: upstream.extractEtag(etag, buffer) },
+        { buffer, contentType, cacheControl, etag: helpers.extractEtag(etag, buffer) },
         params,
-        config,
+        // Next 16.5 (#101184) takes transform options instead of the whole runtime config.
+        helpers.transformOptions(config) as Parameters<typeof upstream.imageOptimizer>[2],
         { isDev: false, silent: true, ...(previousCacheEntry ? { previousCacheEntry } : {}) },
       );
     },

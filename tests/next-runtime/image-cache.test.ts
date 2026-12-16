@@ -8,6 +8,7 @@ import type { NextConfigRuntime } from "next/dist/server/config-shared.js";
 import type { IncrementalResponseCacheEntry } from "next/dist/server/response-cache/index.js";
 import { createImageCache } from "../../src/next-runtime/image-cache.js";
 import {
+  loadImageOptimizerHelpers,
   imageVariantKey,
   type ImageParams,
   type OptimizedImage,
@@ -16,7 +17,9 @@ import {
 const require = createRequire(import.meta.url);
 const { defaultConfig } = require("next/dist/server/config-shared");
 const { resetDiskLRU } = require("next/dist/server/lib/disk-lru-cache.external");
-const { getHash, ImageOptimizerCache } = require("next/dist/server/image-optimizer");
+const { ImageOptimizerCache } = require("next/dist/server/image-optimizer");
+// Same resolution as production: 16.5 moved getHash to image-optimizer/extract-etag.
+const { getHash } = loadImageOptimizerHelpers(require);
 
 const params: ImageParams = {
   href: "/logo.png",
