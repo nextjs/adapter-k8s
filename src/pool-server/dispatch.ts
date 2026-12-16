@@ -16,6 +16,7 @@ import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   computeDispatchProof,
   dispatchProofInputsFromRequest,
   encodeNodeOutgoingDispatchHeaders,
@@ -3283,6 +3284,10 @@ export function createDispatcher(options: DispatcherOptions) {
               ...stripRequestHopByHopHeaders(req.headers),
               host: target.host,
             };
+            // P1 (SECURITY). An in-process `res.revalidate()` of a path that external-rewrites
+            // carries the build's revalidation credential (the preview id) on `req`. Only sibling
+            // POOLS may receive it, over a proof that binds it; an external origin never may.
+            for (const h of PRERENDER_REVALIDATE_REQUEST_HEADERS) delete forwardHeaders[h];
             restateFramingHeaders(forwardHeaders, bufferedBody, req.method, false);
 
             const proxyReq = proxyMod.request(

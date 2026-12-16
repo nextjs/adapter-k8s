@@ -7,6 +7,7 @@ import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   requestTargetPathname,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
   verifyDispatchProof,
@@ -155,7 +156,8 @@ export function enforceDispatchBodyBinding(
   if (declared === undefined) return true;
   delete (req as BodyBoundRequest)[DISPATCH_BODY_DIGEST];
   if (dispatchProofBodyMatches(declared, body)) return true;
-  for (const h of INTERNAL_DISPATCH_HEADERS) {
+  // P1: revoking trust revokes the revalidation credential the proof vouched for, too.
+  for (const h of [...INTERNAL_DISPATCH_HEADERS, ...PRERENDER_REVALIDATE_REQUEST_HEADERS]) {
     delete req.headers[h];
   }
   reportDispatchProofRejected("body-mismatch");
@@ -167,6 +169,13 @@ export interface RequestTrustOptions {
   trustInternalHeaders?: boolean;
   /** Build-derived matcher and RSC headers covered by the per-request dispatch proof. */
   proofHeaderNames?: readonly string[] | undefined;
+  /**
+   * P1. Keep Next's revalidation credential (PRERENDER_REVALIDATE_REQUEST_HEADERS) on a request
+   * that carries no verified proof. ONLY the in-process `revalidate` re-entry (index.ts) sets this:
+   * it mints the header itself, from the id in its own image. Every network-facing caller leaves it
+   * unset, so a client-supplied credential never reaches the matcher, middleware or dispatch.
+   */
+  allowPrerenderRevalidate?: boolean;
 }
 
 /**
@@ -177,7 +186,12 @@ export function applyIncomingRequestTrustBoundary(
   req: IncomingMessage,
   options: RequestTrustOptions,
 ): boolean {
-  const { internalSecret, trustInternalHeaders = false, proofHeaderNames } = options;
+  const {
+    internalSecret,
+    trustInternalHeaders = false,
+    proofHeaderNames,
+    allowPrerenderRevalidate = false,
+  } = options;
 
   // Establish whether the internal dispatch headers on this request can be trusted. With a
   // secret configured (GKE), trust requires a valid PER-REQUEST PROOF over every routing input
@@ -203,6 +217,10 @@ export function applyIncomingRequestTrustBoundary(
   // bug.
   delete (req as BodyBoundRequest)[DISPATCH_BODY_DIGEST];
   let trusted: boolean;
+  // P1: trust established by a VERIFIED proof, as opposed to the legacy no-secret
+  // TRUST_INTERNAL_HEADERS flag. Only the former may carry the revalidation credential, because
+  // only a proof binds its value (proofCoveredHeaderNames).
+  let proofVerified = false;
   if (internalSecret) {
     if (typeof presentedProof !== "string") {
       trusted = false;
@@ -219,6 +237,7 @@ export function applyIncomingRequestTrustBoundary(
       );
       if (verdict.trusted) {
         trusted = decodeAuthenticatedDispatchHeaders(req);
+        proofVerified = trusted;
         if (trusted) {
           // A0-DP-5. A declared body digest is an ASSERTION, not yet a check: the body has not been
           // read at this boundary. Park it so the caller that DOES read the body can enforce it
@@ -254,6 +273,20 @@ export function applyIncomingRequestTrustBoundary(
   // middleware auth); stripping forces the pool's Phase-1 resolver to run with the real body.
   if (!trusted) {
     for (const h of INTERNAL_DISPATCH_HEADERS) {
+      delete req.headers[h];
+    }
+  }
+
+  // P1 (SECURITY). Next compiles every middleware matcher to skip a request whose
+  // `x-prerender-revalidate` equals the build's preview id — which is also every draft-mode
+  // browser's `__prerender_bypass` cookie value. Honoring a client-supplied copy would let any
+  // draft-mode user skip middleware on this fail-safe path (a request that reached the pool
+  // without the routing tier, which strips it there). A proof-carrying request keeps it, because
+  // the proof binds its value (proofCoveredHeaderNames always covers it): the routing tier signs it
+  // absent, so only a sibling pool relaying its own in-process revalidation can present a value
+  // that verifies. See PRERENDER_REVALIDATE_REQUEST_HEADERS.
+  if (!proofVerified && !allowPrerenderRevalidate) {
+    for (const h of PRERENDER_REVALIDATE_REQUEST_HEADERS) {
       delete req.headers[h];
     }
   }

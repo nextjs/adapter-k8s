@@ -7,9 +7,10 @@
 // The staged dir lives UNDER THE REPO ROOT so createRequire(<staged>/package.json)
 // can resolve the repo's `next` (pool-server requires several next/dist modules at
 // boot). It is created and removed by this test.
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { PREVIEW_MODE_ID_PLACEHOLDER } from "../../src/routing-common.js";
 import net, { type AddressInfo } from "node:net";
 import { createServer } from "node:http";
 
@@ -416,6 +417,30 @@ describe("pool-server startup smoke test", () => {
     expect(await res.text()).toBe("array headers");
     expect(res.headers.get("cache-control")).toBe("no-store");
     expect(res.headers.get("cache-tag")).toBeNull();
+  });
+
+  it("refuses an inherited preview ID when the image lacks its prerender manifest", async () => {
+    const stagedB = writeStagedDir(false);
+    try {
+      const file = path.join(stagedB.configDir, "routing-manifest.json");
+      const manifest = JSON.parse(readFileSync(file, "utf8"));
+      manifest.routeGraph.dynamicRoutes = [
+        {
+          sourceRegex: "^/blog/([^/]+)$",
+          has: [{ type: "cookie", key: "__prerender_bypass", value: PREVIEW_MODE_ID_PLACEHOLDER }],
+        },
+      ];
+      writeFileSync(file, JSON.stringify(manifest));
+      vi.stubEnv("CONFIG_DIR", stagedB.configDir);
+      vi.stubEnv("__NEXT_PREVIEW_MODE_ID", "previous-build");
+      vi.stubEnv("PORT", "0");
+      await expect(startPoolServer().then((pool) => pool.close())).rejects.toThrow(
+        /prerender-manifest.json supplied no preview id/,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(stagedB.dir, { recursive: true, force: true });
+    }
   });
 
   it("refuses to start when declared middleware has no callable export", async () => {
