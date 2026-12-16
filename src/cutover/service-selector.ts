@@ -145,7 +145,7 @@ export async function replaceServiceSelector(opts: {
   resume?: WarmupResume | undefined;
   confirmRouting?: (() => Promise<void>) | undefined;
   confirmState?: (() => Promise<void>) | undefined;
-}): Promise<ExecCaptureResult> {
+}): Promise<ExecCaptureResult & { uncertain?: boolean }> {
   const { namespace, service, original, next, annotations, projectId } = opts;
   assertSafeNamespace(namespace);
   assertSafeServiceName(service);
@@ -166,7 +166,28 @@ export async function replaceServiceSelector(opts: {
         stderr: error instanceof Error ? error.message : "Routing readiness check failed",
       };
     }
-    return replace(namespace, service, original, next);
+    const result = await replace(namespace, service, original, next);
+    if (result.exitCode === 0) return result;
+    // The API server may have committed a PATCH before kubectl lost the reply.
+    // Compare the complete selector, including any topology changes, before undoing peers.
+    const read = await execCapture(
+      "kubectl",
+      ["get", "service", service, "-n", namespace, "-o", "json"],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (read.exitCode === 0) {
+      try {
+        const live = JSON.parse(read.stdout);
+        const current = live.spec.selector;
+        if (!unfinishedWarmup(service, current, live.metadata?.annotations)) {
+          if (isDeepStrictEqual(current, original)) return result;
+          if (isDeepStrictEqual(current, next)) return { exitCode: 0, stdout: "", stderr: "" };
+        }
+      } catch {
+        /* Preserve capacity when readback is inconclusive. */
+      }
+    }
+    return { ...result, uncertain: true };
   };
   if (resume && !annotations?.["cloud.google.com/neg-status"])
     throw new Error("Cannot resume warm-up without a GKE NEG");
@@ -427,6 +448,11 @@ export async function replaceServiceSelector(opts: {
         detail += `; could not restore ${service}'s selector, leaving warm-up labels and both builds in place`;
     }
     if (mayCleanLabels) await cleanup();
-    return { exitCode: 1, stdout: "", stderr: detail };
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: detail,
+      uncertain: !mayCleanLabels && (overlapAttempted || finalAttempted),
+    };
   }
 }

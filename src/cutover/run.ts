@@ -30,6 +30,7 @@ import {
   waitPreviousBuildServing,
   waitReadyCapacity,
   warmUpHpas,
+  recoverWarmedHpas,
   type GateContext,
 } from "./gates.js";
 import {
@@ -156,6 +157,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
       `  → Active Service selectors already point at build "${buildId}"; resuming post-cutover state commit and cleanup...`,
     );
     deps.onTrafficSwitched?.();
+    restoreWarmedHpas = () => recoverWarmedHpas(releaseName, namespace, buildId, pools);
     if (checkRetention) {
       retainPrevious = await prepareRetention(
         releaseName,

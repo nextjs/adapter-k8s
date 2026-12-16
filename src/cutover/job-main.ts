@@ -21,6 +21,7 @@
 // 600s) is exactly the wait a PostSync hook would have provided. A2: the routing gate that
 // follows it derives its own, larger budget from the routing tier's live replica count; both
 // budgets are decided inside runCutover, so the Job and the CLI cannot diverge on them.
+import { recoverWarmedHpas } from "./gates.js";
 import { runCutover } from "./run.js";
 import { createEdgeRecovery, revertRoutingServiceToBuild } from "./edge.js";
 import { CutoverExitError } from "./inputs.js";
@@ -131,11 +132,18 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
     hasPortableOrigin: metadata.hasPortableOrigin,
   });
   if (state?.buildId === buildId && selectorState === "all") {
+    await recoverWarmedHpas(releaseName, namespace, buildId, metadata.poolTopology);
     console.log(
       `Build "${buildId}" is already promoted (state CM and live selectors agree). ` +
         `Nothing to do.`,
     );
     return 0;
+  }
+  if (selectorState === "unreadable") {
+    console.error(
+      "Could not establish which build is serving. Retry without reverting the edge or recording a failed promotion.",
+    );
+    return 1;
   }
   if (selectorState === "partial") {
     console.error(

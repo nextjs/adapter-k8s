@@ -1618,6 +1618,68 @@ describe("jobMain — the poison pill", () => {
     },
   );
 
+  it("a transient selector read failure after all traffic moved must not mark the live build failed", async () => {
+    vi.mocked(readState).mockResolvedValue(STATE);
+    const base = cluster({ serviceVersion: BUILD });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found"))
+        return { exitCode: 1, stdout: "", stderr: "timeout" };
+      return base(cmd, args);
+    });
+    expect(await jobMain(env())).not.toBe(0);
+    expect(writeState).not.toHaveBeenCalled();
+  });
+  it.each([true, false])(
+    "handles a lost service patch response with successful readback = %s",
+    async (readable) => {
+      let applied = false;
+      const base = cluster();
+      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+        if (args[1] === "service") {
+          if (args[0] === "patch") {
+            applied = true;
+            return { exitCode: 1, stdout: "", stderr: "timed out waiting for kubectl" };
+          }
+          if (args[0] === "get" && args.includes("--ignore-not-found"))
+            return { exitCode: 0, stdout: applied ? BUILD : PREV, stderr: "" };
+          if (args[0] === "get" && applied)
+            return !readable
+              ? { exitCode: 1, stdout: "", stderr: "timeout" }
+              : cluster({ serviceVersion: BUILD })(cmd, args);
+        }
+        return base(cmd, args);
+      });
+      expect(await jobMain(env())).toBe(readable ? 0 : 1);
+      expect(applied).toBe(true);
+      if (readable) expect(vi.mocked(writeState).mock.calls[0]?.[1].buildId).toBe(BUILD);
+      else expect(writeState).not.toHaveBeenCalled();
+    },
+  );
+  it("restore temporary HPA after a process exit with selectors switched", async () => {
+    writeMetadata({ scaling: { ssr: { min: 1, max: 3, targetCPU: 80 } } });
+    const base = cluster({ serviceVersion: BUILD, newBuildHpa: { min: 6, max: 6 } });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[1] === "hpa" && args.at(-1)?.includes("warm-floor") && args[0] === "get")
+        return { exitCode: 0, stdout: "1:3:6", stderr: "" };
+      if (args[1] === "hpa" && args[0] === "patch" && args.includes("--type=json")) {
+        expect(JSON.parse(args.at(-1)!)).toEqual(
+          expect.arrayContaining([
+            { op: "test", path: "/spec/minReplicas", value: 6 },
+            { op: "replace", path: "/spec/minReplicas", value: 1 },
+            { op: "replace", path: "/spec/maxReplicas", value: 3 },
+            { op: "remove", path: "/metadata/annotations/adapter-k8s.io~1warm-floor" },
+          ]),
+        );
+        events.push("restore-verified");
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found"))
+        return { exitCode: 0, stdout: BUILD, stderr: "" };
+      return base(cmd, args);
+    });
+    expect(await jobMain(env())).toBe(0);
+    expect(events).toContain("restore-verified");
+  });
   it("second GitOps reconciliation: short-circuits after promotion (including origin Service), refuses partial split without poison-pill, and re-runs after rollback", async () => {
     writeMetadata({ hasPortableOrigin: true });
     vi.mocked(loadDeployedCompositionPlan).mockResolvedValue({
@@ -1637,6 +1699,8 @@ describe("jobMain — the poison pill", () => {
       if (args[0] === "get" && args[1] === "service") {
         return { exitCode: 0, stdout: `${BUILD}\n`, stderr: "" };
       }
+      if (args[0] === "get" && args[1] === "hpa" && args.at(-1)?.includes("warm-floor"))
+        return { exitCode: 0, stdout: "", stderr: "" };
       throw new Error(`unexpected kubectl ${args.join(" ")}`);
     });
     expect(await jobMain(env())).toBe(0);

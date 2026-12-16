@@ -137,6 +137,12 @@ export async function switchTrafficToNewBuild(opts: {
         annotations: serviceAnnotations.get(activeServiceName),
         projectId: opts.projectId,
       });
+      if (patchResult.uncertain) {
+        deps.onTrafficSwitched?.();
+        throw new Error(
+          `Cannot determine the active selector for ${activeServiceName}. Both builds remain running. Inspect traffic before retrying.`,
+        );
+      }
       if (patchResult.exitCode !== 0) {
         patchFailures.push({
           pool: servicePool,
@@ -402,9 +408,9 @@ export async function flipSelectorsToPreviousBuild(opts: {
       projectId: opts.projectId,
     });
     if (patchResult.exitCode !== 0) {
-      if (opts.plan.resume)
+      if (opts.plan.resume || patchResult.uncertain)
         throw new Error(
-          `Cannot confirm resumed cutover of ${svcName}: ${sanitizeForTerminal(patchResult.stderr.trim())}. Inspect live traffic and the recovery marker before retrying. Both builds were kept running.`,
+          `Cannot confirm ${opts.plan.resume ? "resumed " : ""}cutover of ${svcName}: ${sanitizeForTerminal(patchResult.stderr.trim())}. Inspect live traffic and the recovery marker before retrying. Both builds were kept running.`,
         );
       patchFailures.push({
         service: svcName,

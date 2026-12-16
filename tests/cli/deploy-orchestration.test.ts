@@ -3699,6 +3699,7 @@ describe("runDeploy — N67: the new build's HPA must not undo the pre-cutover w
       .at(-1)!;
     expect(restore[1]).toContain("--field-manager=helm");
     expect(JSON.parse(restore[1].at(-1)!)).toEqual({
+      metadata: { annotations: { "adapter-k8s.io/warm-floor": null } },
       spec: { minReplicas: 1, maxReplicas: 10 },
     });
   });

@@ -585,6 +585,80 @@ export function computeCapacityTargets(
   return capacityTargets;
 }
 
+// The process can die after switching selectors but before restoring the bounds.
+// Record the temporary floor in the same patch as the bounds. A replacement Job
+// restores only that exact warm-up, never an unrelated autoscaler edit.
+const WARM_FLOOR = "adapter-k8s.io/warm-floor";
+function parseWarmup(marker: string) {
+  if (!/^\d+:\d+:\d+$/.test(marker)) return;
+  const [min, max, floor] = marker.split(":").map(Number) as [number, number, number];
+  if ([min, max, floor].every(Number.isSafeInteger) && min > 0 && max >= min && floor > min)
+    return { min, max, floor };
+  return undefined;
+}
+
+export async function recoverWarmedHpas(
+  releaseName: string,
+  namespace: string,
+  buildId: string,
+  pools: string[],
+) {
+  for (const pool of pools) {
+    const { hpa } = poolResourceNames(releaseName, pool, buildId);
+    const read = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "hpa",
+        hpa,
+        "-n",
+        namespace,
+        "-o",
+        "jsonpath={.metadata.annotations.adapter-k8s\\.io/warm-floor}",
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    const marker = read.stdout.trim();
+    if (read.exitCode === 0 && !marker) continue;
+    const bounds = parseWarmup(marker);
+    if (read.exitCode !== 0 || !bounds) {
+      console.warn(
+        `  ! Cannot confirm temporary HPA bounds for ${hpa}; verify the live autoscaler.`,
+      );
+      continue;
+    }
+    const { min, max, floor } = bounds;
+    const markerPath = "/metadata/annotations/adapter-k8s.io~1warm-floor";
+    const patch = [
+      { op: "test", path: markerPath, value: marker },
+      { op: "test", path: "/spec/minReplicas", value: floor },
+      { op: "test", path: "/spec/maxReplicas", value: Math.max(max, floor) },
+      { op: "replace", path: "/spec/minReplicas", value: min },
+      { op: "replace", path: "/spec/maxReplicas", value: max },
+      { op: "remove", path: markerPath },
+    ];
+    const restore = await execCapture(
+      "kubectl",
+      [
+        "patch",
+        "hpa",
+        hpa,
+        "-n",
+        namespace,
+        "--type=json",
+        "--field-manager=helm",
+        "-p",
+        JSON.stringify(patch),
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (restore.exitCode !== 0)
+      console.warn(
+        `  ! Could not restore temporary HPA bounds on ${hpa}; verify the live autoscaler.`,
+      );
+  }
+}
+
 export interface HpaWarmup {
   capacityTargets: Map<string, number>;
   /**
@@ -644,7 +718,10 @@ export async function warmUpHpas(
             // chart-rendered HPA, so the next `helm upgrade` must not conflict here.
             "--field-manager=helm",
             "-p",
-            JSON.stringify({ spec: { minReplicas: min, maxReplicas: max } }),
+            JSON.stringify({
+              metadata: { annotations: { [WARM_FLOOR]: null } },
+              spec: { minReplicas: min, maxReplicas: max },
+            }),
           ],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
@@ -700,7 +777,7 @@ export async function warmUpHpas(
         namespace,
         "--ignore-not-found",
         "-o",
-        "jsonpath={.metadata.name}|{.spec.minReplicas}|{.spec.maxReplicas}",
+        "jsonpath={.metadata.name}|{.spec.minReplicas}|{.spec.maxReplicas}|{.metadata.annotations.adapter-k8s\\.io/warm-floor}",
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
@@ -713,7 +790,7 @@ export async function warmUpHpas(
       );
     }
 
-    const [hpaFound, hpaMinField, hpaMaxField] = hpaRead.stdout.trim().split("|");
+    const [hpaFound, hpaMinField, hpaMaxField, marker] = hpaRead.stdout.trim().split("|");
     if (!hpaFound) {
       await abortWarmupSetup(
         `The new build's expected HPA ${newHpaName} was not found after Helm applied the ` +
@@ -733,6 +810,20 @@ export async function warmUpHpas(
       );
     }
 
+    // A previous Job may have stopped before switching even the first Service.
+    // Carry its original bounds through a second warm-up or a no-op retry.
+    const prior = marker ? parseWarmup(marker) : undefined;
+    if (
+      marker &&
+      (!prior || prior.floor !== hpaMin || Math.max(prior.max, prior.floor) !== hpaMax)
+    ) {
+      await abortWarmupSetup(
+        `Cannot reconcile temporary warm-up bounds on ${newHpaName}. Check the live autoscaler before retrying.`,
+      );
+    }
+    const min = prior?.min ?? hpaMin;
+    const max = prior?.max ?? hpaMax;
+    if (prior) warmedHpas.push({ name: newHpaName, min, max });
     if (outgoing !== undefined && hpaMin < outgoing) {
       const warmMin = outgoing;
       const warmMax = Math.max(hpaMax, warmMin);
@@ -753,7 +844,10 @@ export async function warmUpHpas(
           "--type=merge",
           "--field-manager=helm",
           "-p",
-          JSON.stringify({ spec: { minReplicas: warmMin, maxReplicas: warmMax } }),
+          JSON.stringify({
+            metadata: { annotations: { [WARM_FLOOR]: [min, max, warmMin].join(":") } },
+            spec: { minReplicas: warmMin, maxReplicas: warmMax },
+          }),
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
@@ -766,7 +860,7 @@ export async function warmUpHpas(
             `remove the required capacity. Nothing was cut over.`,
         );
       }
-      warmedHpas.push({ name: newHpaName, min: hpaMin, max: hpaMax });
+      if (!prior) warmedHpas.push({ name: newHpaName, min, max });
     }
   }
 
