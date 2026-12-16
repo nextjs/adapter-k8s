@@ -1429,12 +1429,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const strictDynamicRoutes: { pageRegex: RegExp }[] = [];
   const runtimeStaticTemplates = new Set<string>();
   const prerenderedPaths = new Set<string>();
+  // Only this image can supply the ID for its redacted routes. The process may have
+  // inherited __NEXT_PREVIEW_MODE_ID from a different build.
+  let imagePreviewModeId: string | undefined;
   if (existsSync(prerenderManifestPath)) {
     try {
       const prerenderManifest = JSON.parse(readFileSync(prerenderManifestPath, "utf-8"));
       const preview = prerenderManifest.preview;
       if (preview) {
-        if (preview.previewModeId) process.env.__NEXT_PREVIEW_MODE_ID = preview.previewModeId;
+        if (typeof preview.previewModeId === "string" && preview.previewModeId.length > 0) {
+          imagePreviewModeId = preview.previewModeId;
+          process.env.__NEXT_PREVIEW_MODE_ID = imagePreviewModeId;
+        }
         if (preview.previewModeSigningKey)
           process.env.__NEXT_PREVIEW_MODE_SIGNING_KEY = preview.previewModeSigningKey;
         if (preview.previewModeEncryptionKey)
@@ -1841,21 +1847,21 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   if (routingManifest.middleware?.matchers) {
     routingManifest.middleware.matchers = hydratePreviewModeConditions(
       routingManifest.middleware.matchers,
-      process.env.__NEXT_PREVIEW_MODE_ID,
+      imagePreviewModeId,
     );
   }
   // Same for the route graph: `fallback: false` dynamic routes are gated on a draft-mode cookie
   // equal to the id. The routing tier hands every request presenting that cookie to this pool
   // untrusted, so this is the one tier that evaluates it.
   routingManifest.routeGraph = mapRouteGraphRoutes(routingManifest.routeGraph, (routes) =>
-    hydratePreviewModeConditions(routes, process.env.__NEXT_PREVIEW_MODE_ID),
+    hydratePreviewModeConditions(routes, imagePreviewModeId),
   );
   // Fail closed: a manifest the build redacted, in an image whose prerender-manifest.json could not
   // supply the id (unreadable, truncated, edited), would serve `fallback: false` draft routes and
   // middleware matchers against the placeholder. Refuse to start; readiness never goes green and
   // the blue/green cutover keeps the previous build serving (invariant 3).
   if (
-    !process.env.__NEXT_PREVIEW_MODE_ID &&
+    !imagePreviewModeId &&
     (routeGraphUsesPreviewPlaceholder(routingManifest.routeGraph) ||
       (routingManifest.middleware?.matchers ?? []).some((m) =>
         [...(m.has ?? []), ...(m.missing ?? [])].some(
