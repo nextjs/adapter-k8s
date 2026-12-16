@@ -119,7 +119,7 @@ function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undef
   return coalesceWireHeaderBytes(key, values);
 }
 
-const STRIPPED_INCOMING_HEADERS = new Set<string>([...EDGE_STRIPPED_REQUEST_HEADERS]);
+const STRIPPED_INCOMING_HEADERS = new Set<string>(EDGE_STRIPPED_REQUEST_HEADERS);
 
 /**
  * Build the request `Headers` object from raw ext_proc wire entries using the SAME byte-level
@@ -369,21 +369,19 @@ async function readBoundedResponseBody(
 function buildMismatchReader(file: string, buildId: string, initialMismatch = false) {
   // Older state ConfigMaps lack committed-build. Helm knows which build it
   // initially selects. Stop using that bootstrap hint after a valid projection.
-  let bootstrap = initialMismatch;
   let refreshAt = 0;
-  let mismatch = false;
+  let mismatch = initialMismatch;
   let pending: Promise<void> | undefined;
   return async () => {
     if (!pending && Date.now() >= refreshAt) {
       pending = readBoundedUtf8(file, 128)
         .then((id) => {
           if (id !== null && BUILD_ID_RE.test(id)) {
-            bootstrap = false;
             mismatch = id !== buildId;
-          } else mismatch = bootstrap;
+          }
         })
         .catch(() => {
-          mismatch = bootstrap;
+          // A transient projection failure is not evidence that the observed skew ended.
         })
         .finally(() => {
           refreshAt = Date.now() + 250;
@@ -401,6 +399,7 @@ export function createRequestHandler(
   opts?: {
     committedBuildFile?: string;
     initialBuildMismatch?: boolean;
+    deploymentBuildId?: string;
     timeoutMs?: number;
     maxImmediateBodyBytes?: number;
     maxTotalBodyBytes?: number;
@@ -437,7 +436,11 @@ export function createRequestHandler(
   // The incoming build can remove middleware. Its redirects must still wait
   // for cutover, even though this process has no middleware module to load.
   const buildMismatch = opts?.committedBuildFile
-    ? buildMismatchReader(opts.committedBuildFile, manifest.buildId, opts.initialBuildMismatch)
+    ? buildMismatchReader(
+        opts.committedBuildFile,
+        opts.deploymentBuildId ?? manifest.buildId,
+        opts.initialBuildMismatch,
+      )
     : undefined;
   const poolOnlyEdgeMiddleware = manifest.middleware?.runtime === "edge";
   // P1. Routes gated on the (redacted) preview id — Next's `fallback: false` draft-mode routes —
@@ -595,6 +598,12 @@ export function createRequestHandler(
     }
     if (shedSignal?.aborted) {
       throw shedSignal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+
+    // Delegate before middleware executes. Otherwise its side effects run
+    // again in the pool when the two tiers derive different schemes.
+    if (internalSecret && scheme !== poolScheme) {
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
     // Edge middleware requires Next's sandbox, which only the pool runtime owns today. Do not
@@ -867,13 +876,19 @@ export function createRequestHandler(
       // N40: carry the body as BYTES, streamed with per-response + process-wide bounds and true
       // reader.cancel() on shedSignal abort so oversized or stalled middleware bodies cannot OOM
       // the routing-service pod or outlive the request timeout.
-      const bodyResult = await readBoundedResponseBody(
-        mwRes,
-        maxImmediateBodyBytes,
-        bodyBudget,
-        shedSignal,
-        releaseManagedByServer,
-      );
+      // On HEAD the declared length describes the GET representation. No
+      // payload is transferred or charged against the body budget.
+      if (method === "HEAD") void mwRes.body?.cancel().catch(() => {});
+      const bodyResult: ReadBodyResult =
+        method === "HEAD"
+          ? { ok: true, body: new Uint8Array(0), reservedBytes: 0 }
+          : await readBoundedResponseBody(
+              mwRes,
+              maxImmediateBodyBytes,
+              bodyBudget,
+              shedSignal,
+              releaseManagedByServer,
+            );
       if (!bodyResult.ok) {
         return buildImmediateResponse(
           bodyResult.reason === "budget-exceeded" ? 503 : 502,
@@ -1078,14 +1093,6 @@ export function createRequestHandler(
     // Absent in emulate/tests (no secret configured) — the pool re-resolves locally. Computed
     // BEFORE the header-budget projection below so the proof counts against it, and so the bail
     // path (which clears the vocabulary and stamps nothing) stays consistent.
-    // If the routing tier resolved under a scheme the pool will NOT derive (specifically
-    // `:scheme: https` with no `x-forwarded-proto` header, where the pool's `requestProtocol`
-    // defaults to `http`), never mint a trusted dispatch proof: clear the dispatch vocabulary so
-    // the pool re-resolves locally under its own consistent scheme witness.
-    if (internalSecret && scheme !== poolScheme) {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
-    }
-
     if (internalSecret) {
       const covered: Record<string, ProofFieldValue> = {};
       for (const m of mutations) {

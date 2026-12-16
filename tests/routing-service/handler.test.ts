@@ -370,6 +370,49 @@ describe("createRequestHandler middleware invocation (Fix A)", () => {
     vi.clearAllMocks();
   });
 
+  it("preserves observed skew through a missing projection", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dispatch-build-"));
+    const file = path.join(dir, "committed-build");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const manifest = makeManifest({
+        middleware: { filePath: "proxy.js", runtime: "nodejs", matchers: [] },
+      });
+      const handler = createRequestHandler(
+        manifest,
+        { default: vi.fn() },
+        { committedBuildFile: file, deploymentBuildId: "green" },
+      );
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      writeFileSync(file, "blue");
+      const response = await handler(makeHeaders("/about"));
+      const mutation = response.requestHeaders!.response!.headerMutation!;
+      expect(mutation.setHeaders ?? []).toEqual([]);
+      expect(mutation.removeHeaders).toEqual(
+        expect.arrayContaining([
+          ...INTERNAL_DISPATCH_HEADERS,
+          INTERNAL_SECRET_HEADER,
+          INTERNAL_DISPATCH_PROOF_HEADER,
+        ]),
+      );
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      rmSync(file);
+      vi.setSystemTime(Date.now() + 1000);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      writeFileSync(file, "green");
+      vi.setSystemTime(Date.now() + 1000);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("defers the whole decision on version skew and recovers native routing after projection refresh", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "dispatch-build-"));
     const file = path.join(dir, "committed-build");
@@ -2570,6 +2613,32 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     expect(parsed["set-cookie"]).toEqual(["p1=1; Path=/", "p2=2; Path=/"]);
   });
 
+  it("does not buffer the GET representation for a middleware HEAD response", async () => {
+    const response = new Response("", { headers: { "content-length": "5242880" } });
+    const middleware = {
+      default: vi.fn().mockResolvedValue({ response, waitUntil: Promise.resolve() }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+    const handler = createRequestHandler(makeManifest(), middleware, {
+      maxImmediateBodyBytes: 100,
+    });
+    const res = await handler(
+      makeHeaders("/big").map((h) => (h.key === ":method" ? { ...h, value: "HEAD" } : h)),
+    );
+    expect(res.immediateResponse?.status?.code).toBe(200);
+    expect(res.immediateResponse?.body).toHaveLength(0);
+    expect(response.bodyUsed).toBe(true);
+  });
+
   it("caps oversized streaming middleware immediate response bodies with 502 and cancels the stream", async () => {
     let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
@@ -2839,7 +2908,9 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     expect(emptyProto.immediateResponse?.status?.code).toBe(400);
 
     // :scheme=https with absent x-forwarded-proto: pool derives "http", so no proof may be minted
+    vi.mocked(resolveRoutes).mockClear();
     const missingProto = await handler([...base, { key: ":scheme", value: "https" }]);
+    expect(resolveRoutes).not.toHaveBeenCalled();
     const missingMutation = missingProto.requestHeaders?.response?.headerMutation;
     expect(missingMutation?.setHeaders ?? []).toEqual([]);
     expect(missingMutation?.removeHeaders).toContain(INTERNAL_DISPATCH_PROOF_HEADER);

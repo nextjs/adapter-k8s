@@ -351,9 +351,14 @@ describe("Next 16.5 collapsed routes with real @next/routing", () => {
     nextVersion: "16.5.1",
   };
 
-  it.each(["/from/blue", "/direct"])(
-    "orders configured headers, redirects and Proxy at %s",
-    async (path) => {
+  it.each([
+    ["/from/blue", ""],
+    ["/from/blue", "http://localhost"],
+    ["/from/blue", "https://other.example"],
+    ["/direct", ""],
+  ] as const)(
+    "orders configured headers, redirects and Proxy at %s with destination origin '%s'",
+    async (path, origin) => {
       const app = {
         ...manifest,
         middleware: { filePath: "proxy.js" },
@@ -363,7 +368,7 @@ describe("Next 16.5 collapsed routes with real @next/routing", () => {
             { sourceRegex: "^/.*$", headers: { "x-phase": "config", "x-overlap": "config" } },
             {
               sourceRegex: "^/from/([^/]+)$",
-              headers: { Location: "/dest?slug=$1&color=a&color=b#details" },
+              headers: { Location: origin + "/dest?slug=$1&color=a&color=b#details" },
               status: 307,
             },
           ],
@@ -413,7 +418,11 @@ describe("Next 16.5 collapsed routes with real @next/routing", () => {
           expect(local.url.searchParams.getAll("tag")).toEqual(["a", "b"]);
           expect(local.url.searchParams.getAll("color")).toEqual(["a", "b"]);
           expect(local.url.hash).toBe("#details");
-          expect(header("location")).toBe(local.url.pathname + local.url.search + local.url.hash);
+          expect(header("location")).toBe(
+            origin === "https://other.example"
+              ? local.url.href
+              : local.url.pathname + local.url.search + local.url.hash,
+          );
         }
         expect(edge.immediateResponse?.status?.code).toBe(307);
       }

@@ -2051,18 +2051,18 @@ export function routingPhases(
     });
     // applyDestination uses URLSearchParams.set and treats a fragment as
     // query text. The expanded Location retains both the hash and duplicate
-    // keys. Restore those only for local rule redirects that terminated
+    // keys. Restore those only for configured redirects that terminated
     // before Proxy. Middleware owns its Location verbatim.
     const location = result.resolvedHeaders?.get("location");
     if (
       hasConfigRedirect &&
       !reachedProxy &&
       result.redirect &&
-      location?.startsWith("/") &&
-      !location.startsWith("//")
+      location &&
+      ((location.startsWith("/") && !location.startsWith("//")) || /^https?:\/\//i.test(location))
     ) {
       const target = new URL(location, params.url);
-      if (target.origin === params.url.origin && result.redirect.url.origin === target.origin) {
+      if (result.redirect.url.origin === target.origin) {
         const destinationKeys = new Set(target.searchParams.keys());
         for (const [key, value] of params.url.searchParams) {
           if (!destinationKeys.has(key)) target.searchParams.append(key, value);

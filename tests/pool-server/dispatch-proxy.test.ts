@@ -139,10 +139,13 @@ describe("external-rewrite proxy hardening", () => {
       }),
     );
     const front = await track(
-      startFront({
-        kind: "external-rewrite",
-        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
-      }),
+      startFront(
+        {
+          kind: "external-rewrite",
+          url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+        },
+        { externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
+      ),
     );
     await fetch(`http://127.0.0.1:${front.port}/api`, {
       headers: {

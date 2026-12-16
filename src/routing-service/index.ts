@@ -367,6 +367,8 @@ async function main() {
   // cert files (or their deliberate absence, after a generation failure) when it picks its
   // transport.
   const handler = createRequestHandler(manifest, middlewareModule, {
+    // The deployment ID can differ from the Next data-route build ID in the manifest.
+    deploymentBuildId: buildId,
     committedBuildFile: "/committed/build-id",
     initialBuildMismatch: process.env.ADAPTER_K8S_INITIAL_BUILD_MISMATCH === "true",
     timeoutMs,
