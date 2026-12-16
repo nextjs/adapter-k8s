@@ -775,7 +775,12 @@ export class ValkeyIncrementalCacheHandler {
             }
           : {}),
         lastModified: signalStale
-          ? staleByTagLastModified(entry, clock.localNow, ctx.revalidate, ctx.kind === "FETCH")
+          ? staleByTagLastModified(
+              entry,
+              clock.localNow,
+              ctx.kind === "FETCH" ? ctx.revalidate : (entry.revalidateSeconds ?? ctx.revalidate),
+              ctx.kind === "FETCH",
+            )
           : localLastModified,
         value,
       };

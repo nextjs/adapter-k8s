@@ -76,6 +76,7 @@ class FakeValkeyClient implements ValkeyClient {
     if (String(args[0]) === READ_VALKEY_TIME_SCRIPT) return serverNow();
     if (String(args[0]) === STORE_USE_CACHE_ENTRY_SCRIPT) {
       this.multiCount++;
+      const versionsKey = String(args.splice(3, 1)[0]);
       const key = String(args[2]);
       const meta = JSON.parse(String(args[3])) as Record<string, unknown>;
       const entryTimestamp = Number(args[6]);
@@ -88,6 +89,7 @@ class FakeValkeyClient implements ValkeyClient {
         if (previous <= sharedNow + MAX_CLOCK_SKEW_MS && previous > Number(meta.timestamp))
           return -1;
       }
+      await this.hset(versionsKey, args[8]!, args[9]!);
       await this.hset(key, "m", JSON.stringify(meta), "v", args[4]!);
       this.multiExpireArgs.push(Number(args[5]));
       if (this.execFailure) throw this.execFailure;
@@ -136,6 +138,8 @@ class FakeValkeyClient implements ValkeyClient {
   }
   async hmget(_key: string, ...fields: string[]): Promise<(string | null)[]> {
     if (this.hmgetError) throw this.hmgetError;
+    if (_key.endsWith(":versions"))
+      return fields.map((f) => this.hashes.get(_key)?.[f]?.toString() ?? null);
     this.hmgetCalls.push(fields);
     return fields.map((field) =>
       field === TAG_MANIFEST_EPOCH_FIELD
@@ -276,6 +280,22 @@ describe("set/get round-trip (fake client)", () => {
     expect(await readStream(got!.value)).toBe("hello");
   });
 
+  it("winner visible to prepared replicas after two successful writes", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 100000;
+    const opts = { client, buildId: "front", now: () => client.serverNow };
+    const a = new ValkeyCacheHandler(opts),
+      b = new ValkeyCacheHandler(opts);
+    await (
+      await a.prepareForInvocation()
+    )(() => a.set("k", Promise.resolve(makeEntry("old", { timestamp: 99000 }))));
+    await (
+      await b.prepareForInvocation()
+    )(() => b.set("k", Promise.resolve(makeEntry("new", { timestamp: 99900 }))));
+    expect(await readStream((await a.get("k", []))!.value)).toBe("new");
+    const result = await (await a.prepareForInvocation())(() => a.get("k", []));
+    expect(result && (await readStream(result.value))).toBe("new");
+  });
   it("does not admit a losing write locally or reset the winning TTL", async () => {
     const client = new FakeValkeyClient();
     client.serverNow = 100_000;
@@ -622,14 +642,14 @@ describe("H4: non-finite lifetimes are refused, EXEC failures are detected", () 
     // Lua is atomic. A transport error can arrive after Valkey committed the script, so cleanup
     // must not race a later writer and delete its value.
     expect(client.delCalls).toEqual([]);
-    expect(client.hashes.size).toBe(1);
+    expect(client.hashes.has("k8s:h4c:entry:k")).toBe(true);
   });
 
   it("does NOT DEL a previously cached entry when the entry promise itself rejects", async () => {
     const client = new FakeValkeyClient();
     const h = new ValkeyCacheHandler({ client, buildId: "h4d", now: () => 1000 });
     await h.set("k", Promise.resolve(makeEntry("good")));
-    expect(client.hashes.size).toBe(1);
+    expect(client.hashes.has("k8s:h4d:entry:k")).toBe(true);
     await h.set("k", Promise.reject(new Error("render failed")));
     // The write was never dispatched, so no cleanup DEL may remove the old entry.
     expect(client.delCalls).toEqual([]);

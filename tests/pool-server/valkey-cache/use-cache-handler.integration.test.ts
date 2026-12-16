@@ -271,8 +271,11 @@ describe.skipIf(!dockerAvailable && !serverBinary)("ValkeyCacheHandler (integrat
     const reader = replica(0);
     // A blanket first-write-wins rule must also fail. Verify the seed is
     // visible before the two overlapping computations replace it.
-    await reader.set(key, Promise.resolve(makeEntry("seed", { timestamp: start - 25_000 })));
-    expect(await readStream((await reader.get(key, []))!.value)).toBe("seed");
+    const prepare = await reader.prepareForInvocation();
+    await prepare(() =>
+      reader.set(key, Promise.resolve(makeEntry("seed", { timestamp: start - 25_000 }))),
+    );
+    expect(await readStream((await preparedGet(reader, key, []))!.value)).toBe("seed");
     let finish!: (entry: CacheEntry) => void;
     const pending = new Promise<CacheEntry>((resolve) => {
       finish = resolve;
@@ -282,6 +285,8 @@ describe.skipIf(!dockerAvailable && !serverBinary)("ValkeyCacheHandler (integrat
     finish(makeEntry("old", { timestamp: start + 20_000 - 10_000 }));
     await olderWrite;
 
+    // A replica with a previously admitted seed must converge without tag updates.
+    expect(await readStream((await preparedGet(reader, key, []))!.value)).toBe("new");
     // Read through a fresh replica, independent of all three writers.
     const hit = await replica(0).get(key, []);
     expect(hit).toBeDefined();

@@ -285,6 +285,15 @@ describe("N80: a stale-by-tag read signals SWR, not a blocking re-render", () =>
     return { h, clock };
   };
 
+  it.each([5, 600])(
+    "uses the stored ISR policy after tag invalidation even when the reader requests %i seconds",
+    async (revalidate) => {
+      const { h, clock } = await setup("policy", { revalidate: REVALIDATE, expire: EXPIRE });
+      expect((await h.get("/p", { revalidate }))?.lastModified).toBe(
+        clock.t - (REVALIDATE + 1) * 1000,
+      );
+    },
+  );
   it("returns a lastModified just past the revalidate window, still inside expire", async () => {
     const { h, clock } = await setup("n80a", { revalidate: REVALIDATE, expire: EXPIRE });
     const got = await h.get("/p", {});

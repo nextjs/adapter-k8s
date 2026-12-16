@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ValkeyClient } from "./client.js";
 import { assertSafeBuildId, capTags, DURABLE_TTL_SECONDS } from "./incremental-cache-handler.js";
@@ -45,7 +46,16 @@ interface StoredRead {
   freshness: Freshness;
 }
 
+// Keep preflight independent of the number of keys the application has written.
+// A collision only invalidates an unrelated local hit. Never reuse a timestamp as
+// the version since two successful writes can have the same computation start.
+const VERSION_FIELDS = Array.from({ length: 128 }, (_, i) => String(i));
+function versionSlot(key: string): number {
+  return createHash("sha256").update(key).digest()[0]! % VERSION_FIELDS.length;
+}
 interface LocalEntry {
+  slot: number;
+  version: string | null;
   /** Earliest applicable tag expiry, translated to this replica's clock. */
   tagExpiresAt: number;
   tags: string[];
@@ -65,7 +75,7 @@ const SERVER_TIMESTAMP_MARKER = "__adapter_k8s_valkey_time__";
  * The translation must preserve the elapsed render time: stamping completion time would let an
  * invalidation that arrived during a long computation lose to the completed write.
  *
- * ARGV is `[meta, value, ttlSeconds, entryTimestamp, clientNow]`. Meta keeps the marker first so
+ * ARGV is `[meta, value, ttlSeconds, entryTimestamp, clientNow, slot, version]`. Meta keeps the marker first so
  * the exact-prefix replacement cannot collide with application tags or future fields.
  */
 export const STORE_USE_CACHE_ENTRY_SCRIPT = `
@@ -99,6 +109,8 @@ if previous then
   end
 end
 local stamped = '{"timestamp":' .. storedTimestamp .. string.sub(payload, string.len(marker) + 1)
+redis.call('HSET', KEYS[2], ARGV[6], ARGV[7])
+redis.call('EXPIRE', KEYS[2], ${DURABLE_TTL_SECONDS})
 redis.call('HSET', KEYS[1], 'm', stamped, 'v', ARGV[2])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
 if math.abs(now - clientNow) > ${MAX_CLOCK_SKEW_MS} then return 1 end
@@ -213,6 +225,7 @@ export class ValkeyCacheHandler implements CacheHandler {
    * background; recomputing once is correct, while moving static content into the runtime stage is
    * not (cached-navigation fallback params then leak across client segment-cache entries). */
   private readonly localEntries = new Map<string, LocalEntry>();
+  private versions: (string | null)[] = [];
   private localBytes = 0;
   private manifestEpoch: string | undefined;
   private backingAvailable = true;
@@ -311,7 +324,7 @@ export class ValkeyCacheHandler implements CacheHandler {
     };
   }
 
-  private warmLocalEntry(cacheKey: string, softTags: string[]): void {
+  private warmLocalEntry(cacheKey: string, softTags: string[]): Promise<void> | undefined {
     const invocation = this.preparedInvocations.getStore();
     if (
       !invocation ||
@@ -328,7 +341,9 @@ export class ValkeyCacheHandler implements CacheHandler {
     const token = Symbol("warm");
     this.warming.set(cacheKey, token);
     this.activeWarmCount++;
-    void this.readStored(cacheKey, softTags)
+    const slot = versionSlot(cacheKey);
+    const version = this.versions[slot] ?? null;
+    return this.readStored(cacheKey, softTags)
       .then((read) => {
         // A stale backing entry is useful to unprepared callers for SWR, but the staged front must
         // not turn it fresh by dropping the per-tag manifest. The current request is already a
@@ -337,12 +352,15 @@ export class ValkeyCacheHandler implements CacheHandler {
           !read ||
           read.freshness.state !== "fresh" ||
           this.manifestEpoch !== epoch ||
+          this.versions[slot] !== version ||
           this.warming.get(cacheKey) !== token ||
           this.pendingSets.has(cacheKey)
         ) {
           return;
         }
         this.putLocalEntry(cacheKey, {
+          slot,
+          version,
           tags: read.meta.tags,
           verifiedSoftTags: capTags(softTags),
           stale: read.meta.stale,
@@ -373,15 +391,18 @@ export class ValkeyCacheHandler implements CacheHandler {
    *
    * Next invokes `CacheHandler.get()` while deciding staged-render ownership. Even a successful
    * network-backed read resolves too late and turns a static Cache Component into runtime data.
-   * The pool awaits this method before any cache-dependent fast path. It reads only the manifest's
-   * fixed-size epoch; `get` can then make the current request's decision from local state without
+   * The pool awaits this method before any cache-dependent fast path. It reads the manifest epoch
+   * and a fixed-size snapshot of entry versions; `get` can then make the current request's decision from local state without
    * I/O. Any tag update evicts the whole bounded front. The subsequent backing warm checks only
    * the requested entry's explicit and implicit tags before admitting it to that front.
    */
   async prepareForInvocation(): Promise<PreparedUseCacheRunner> {
     let preparedEpoch: string | undefined;
     try {
-      const [rawEpoch] = await this.client.hmget(this.tagsKey, TAG_MANIFEST_EPOCH_FIELD);
+      const [[rawEpoch], versions] = await Promise.all([
+        this.client.hmget(this.tagsKey, TAG_MANIFEST_EPOCH_FIELD),
+        this.client.hmget(this.prefix + "versions", ...VERSION_FIELDS),
+      ]);
       const epoch = rawEpoch ?? "0";
       if (!/^(?:0|[1-9]\d*)$/.test(epoch)) {
         throw new Error("invalid Valkey tag-manifest epoch");
@@ -389,9 +410,23 @@ export class ValkeyCacheHandler implements CacheHandler {
       if (epoch !== this.manifestEpoch) {
         this.clearLocalEntries();
       }
+      // Tag epochs do not change when a peer replaces an entry. Drop every
+      // superseded value before render. Refill a small bounded batch here so
+      // alternating replicas do not continually regenerate the same hot key.
+      this.versions = versions;
+      const refresh: [string, string[]][] = [];
+      for (const [key, entry] of this.localEntries) {
+        if (entry.version === versions[entry.slot]) continue;
+        this.removeLocalEntry(key);
+        if (refresh.length < 8) refresh.push([key, entry.verifiedSoftTags]);
+      }
       this.manifestEpoch = epoch;
       preparedEpoch = epoch;
       this.backingAvailable = true;
+      if (refresh.length)
+        await this.preparedInvocations.run({ epoch, softTagsByCacheKey: new Map() }, () =>
+          Promise.all(refresh.map(([key, tags]) => this.warmLocalEntry(key, tags))),
+        );
     } catch (error) {
       // Fail stale, not fresh: if the invalidation authority cannot be read, discard every local
       // value and let this request recompute. The render still stays staged correctly because its
@@ -564,15 +599,21 @@ export class ValkeyCacheHandler implements CacheHandler {
         DURABLE_TTL_SECONDS,
       );
       const clientNow = this.now();
+      const slot = versionSlot(cacheKey);
+      const version = randomUUID();
+      const before = this.versions[slot];
       const clamped = await this.client.eval(
         STORE_USE_CACHE_ENTRY_SCRIPT,
-        1,
+        2,
         key,
+        this.prefix + "versions",
         JSON.stringify(meta),
         buf,
         String(Math.ceil(ttl)),
         String(entry.timestamp),
         String(clientNow),
+        String(slot),
+        version,
       );
       // A newer shared entry won. Never admit the losing body to the local front.
       if (clamped === -1) return;
@@ -601,12 +642,15 @@ export class ValkeyCacheHandler implements CacheHandler {
         );
         if (
           freshness.state === "fresh" &&
+          (this.versions[slot] === before || this.versions[slot] === version) &&
           invocation.epoch !== undefined &&
           invocation.epoch === this.manifestEpoch &&
           this.backingAvailable &&
           this.pendingSets.get(cacheKey) === gate
         ) {
           this.putLocalEntry(cacheKey, {
+            slot,
+            version,
             tags: meta.tags,
             verifiedSoftTags: softTags,
             stale: entry.stale,
