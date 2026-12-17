@@ -24,6 +24,7 @@ export async function prepareRetention(
   namespace: string,
   incoming: string,
   outgoing: string | null,
+  mode: "prepare" | "resume" = "prepare",
 ): Promise<{ complete: () => Promise<void> } | null> {
   assertSafeReleaseName(releaseName);
   assertSafeNamespace(namespace);
@@ -111,32 +112,58 @@ export async function prepareRetention(
         /* Replace corrupt prior state with the newly verified inventories. */
       }
     }
+    // The outgoing record may still describe its own predecessor. Preserve it
+    // only if the original verification above succeeded, never blindly on retry.
+    if (mode === "resume" && build.buildId === outgoing && index[outgoing] !== prior)
+      throw new Error("Cannot resume promotion: outgoing retention index is missing or invalid");
   }
-  const json = JSON.stringify(index);
+  // After selectors switch the original index is the recovery record. Never
+  // republish the provisional hour on a retry or replace a concurrent promotion.
+  if (mode === "resume") {
+    const existing = previousRecords[incoming];
+    const deadline = existing?.payload && JSON.parse(existing.payload)?.[0]?.expiresAt;
+    if (
+      !Number.isSafeInteger(deadline) ||
+      Object.keys(previousRecords).length !== 2 ||
+      !Object.hasOwn(previousRecords, outgoing)
+    ) {
+      throw new Error("Cannot resume promotion: retention index no longer matches the build pair");
+    }
+    const expected = signRetention(
+      builds.map((build) => ({ ...build, expiresAt: deadline })),
+      secrets.get(incoming)!,
+    );
+    if (expected.payload !== existing.payload || expected.signature !== existing.signature) {
+      throw new Error("Cannot resume promotion: retention index changed during cutover");
+    }
+    if (deadline <= Date.now()) return null;
+  }
+  const json = mode === "resume" ? previousIndex.data["index.json"] : JSON.stringify(index);
   if (Buffer.byteLength(json) > RETENTION_MAX_BYTES)
     throw new Error("Combined retention index exceeds 800KB");
-  const applied = await execCaptureStdin(
-    "kubectl",
-    [previousIndex ? "replace" : "create", "-f", "-"],
-    JSON.stringify({
-      apiVersion: "v1",
-      kind: "ConfigMap",
-      metadata: {
-        name: retentionName(releaseName),
-        namespace,
-        ...(previousIndex ? { resourceVersion: previousIndex.metadata.resourceVersion } : {}),
-        labels: {
-          "app.kubernetes.io/name": releaseName,
-          "app.kubernetes.io/component": "retention-index",
-          "app.kubernetes.io/managed-by": "adapter-k8s",
+  if (mode === "prepare") {
+    const applied = await execCaptureStdin(
+      "kubectl",
+      [previousIndex ? "replace" : "create", "-f", "-"],
+      JSON.stringify({
+        apiVersion: "v1",
+        kind: "ConfigMap",
+        metadata: {
+          name: retentionName(releaseName),
+          namespace,
+          ...(previousIndex ? { resourceVersion: previousIndex.metadata.resourceVersion } : {}),
+          labels: {
+            "app.kubernetes.io/name": releaseName,
+            "app.kubernetes.io/component": "retention-index",
+            "app.kubernetes.io/managed-by": "adapter-k8s",
+          },
         },
-      },
-      data: { "index.json": json },
-    }),
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  if (applied.exitCode !== 0) throw new Error("Could not publish retained build index");
-
+        data: { "index.json": json },
+      }),
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (applied.exitCode !== 0) throw new Error("Could not publish retained build index");
+  }
   async function waitForIndex(document: string) {
     const digest = createHash("sha256").update(document).digest("hex");
     const deadline = Date.now() + 120_000;
@@ -206,13 +233,15 @@ export async function prepareRetention(
     // A mounted file can be newer than a reader's 250ms in-memory cache.
     await delay(300);
   }
-  await waitForIndex(json);
-  // Arm before cutover: if the CLI dies after committing state, the cluster can
-  // retire the standby at the finite preparation deadline. Active builds are protected.
-  await setRetentionExpiry(releaseName, namespace, outgoing, builds[1]!.pools, expiresAt);
-  console.log(
-    `  → Previous build remains routable until ${new Date(expiresAt).toISOString()}; one standby replica per pool`,
-  );
+  if (mode === "prepare") {
+    await waitForIndex(json);
+    // Arm before cutover: if the CLI dies after committing state, the cluster can
+    // retire the standby at the finite preparation deadline. Active builds are protected.
+    await setRetentionExpiry(releaseName, namespace, outgoing, builds[1]!.pools, expiresAt);
+    console.log(
+      `  → Previous build remains routable until ${new Date(expiresAt).toISOString()}; one standby replica per pool`,
+    );
+  }
   return {
     complete: async () => {
       try {

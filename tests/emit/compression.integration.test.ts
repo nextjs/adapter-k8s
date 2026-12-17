@@ -64,7 +64,7 @@ describe.skipIf(!available)("response compression (real Envoy)", () => {
   let port: number;
   let adminPort: number;
   let finishStream: (() => void) | undefined;
-  const seen: { url?: string; headers: IncomingHttpHeaders }[] = [];
+  const seen: { url: string | undefined; headers: IncomingHttpHeaders }[] = [];
   function get(url = "/", headers: Record<string, string> = {}, method = "GET") {
     return new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>(
       (resolve, reject) => {
@@ -319,7 +319,9 @@ describe.skipIf(!available)("response compression (real Envoy)", () => {
       req.on("upgrade", (res, socket, head) => {
         expect(res.headers["content-encoding"]).toBeUndefined();
         const chunks: Buffer[] = [head];
-        socket.on("data", (chunk) => chunks.push(chunk));
+        socket.on("data", (chunk) =>
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk),
+        );
         socket.on("error", reject);
         socket.setTimeout(2000, () => socket.destroy(new Error("upgrade timed out")));
         socket.on("end", () => {

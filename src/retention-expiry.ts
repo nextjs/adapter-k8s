@@ -35,7 +35,7 @@ export interface ClusterObject {
   spec?: {
     replicas?: number;
     selector?: Record<string, unknown>;
-    scaleTargetRef?: { name?: string };
+    scaleTargetRef?: { kind?: string; name?: string };
   };
   data?: Record<string, string>;
   items?: ClusterObject[];
@@ -80,11 +80,23 @@ export async function cleanupExpiredRetention(
     return 0;
   for (const pool of [...currentPools, ...previousPools]) assertSafePoolName(pool);
   const query = `?labelSelector=${encodeURIComponent(`app.kubernetes.io/name=${release}`)}&limit=500`;
-  const list = async (path: string, all = false) => {
-    const result = await api.get(path + (all ? "?limit=500" : query));
-    if (!Array.isArray(result.items) || result.metadata?.continue)
-      throw new Error("Incomplete retention cleanup list");
-    return result.items;
+  const MAX_LIST_PAGES = 20;
+  const list = async (basePath: string, all = false) => {
+    const items: ClusterObject[] = [];
+    let continueToken: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const baseQuery = all ? "?limit=500" : query;
+      const suffix = continueToken ? `&continue=${encodeURIComponent(continueToken)}` : "";
+      const result = await api.get(basePath + baseQuery + suffix);
+      if (!Array.isArray(result.items)) {
+        throw new Error("Incomplete retention cleanup list");
+      }
+      items.push(...result.items);
+      const nextToken = result.metadata?.continue;
+      if (!nextToken) return items;
+      continueToken = nextToken;
+    }
+    throw new Error("Incomplete retention cleanup list");
   };
   // Capture the Deployment versions BEFORE reading state/traffic guards. A promotion
   // racing any subsequent read or patch invalidates this snapshot by renewing its marker.
@@ -123,7 +135,14 @@ export async function cleanupExpiredRetention(
     )
       continue;
     // An HPA means another controller owns capacity. Never fight it or delete it here.
-    if (hpas.some((hpa) => hpa.spec?.scaleTargetRef?.name === metadata.name)) continue;
+    if (
+      hpas.some(
+        (hpa) =>
+          hpa.spec?.scaleTargetRef?.name === metadata.name &&
+          (!hpa.spec.scaleTargetRef.kind || hpa.spec.scaleTargetRef.kind === "Deployment"),
+      )
+    )
+      continue;
     if ((await api.get(statePath)).data?.["state.json"] !== stateRaw) return scaled;
     try {
       // Scale subresource RBAC cannot edit images, credentials, or pod templates.

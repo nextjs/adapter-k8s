@@ -601,7 +601,7 @@ describe("public request URL vs rewrite invocation target", () => {
   // The destination must therefore stay OUT of the loopback URL for Pages/App PAGE
   // entries; it travels through requestMeta.query / .params / .resolvedPathname.
   function captureInvocation(type: string) {
-    const seen: { innerUrl?: string; initURL?: string; meta?: any } = {};
+    const seen: { innerUrl?: string | undefined; initURL?: string | undefined; meta?: any } = {};
     const handler: NodeHandler = (req, res, ctx) => {
       seen.innerUrl = req.url;
       seen.initURL = ctx.requestMeta.initURL;
@@ -771,6 +771,90 @@ describe("x-nextjs-prerender cache-control normalization (M13 stamping side)", (
   });
 });
 
+describe("closed route invocation", () => {
+  it.each([{ allowQuery: ["lang", "item"] }, { allowQuery: ["lang"] }])(
+    "lets Next revalidate closed prefixes when the cache key selects %j",
+    async ({ allowQuery }) => {
+      const template = "/[lang]/[item]";
+      const renders: boolean[] = [];
+      const d = createDispatcher({
+        handlerLoader: handlerLoaderFor(template, vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test",
+        staticAssets: [],
+        pprCapableRoutes: { [template]: { rootParams: [], allowQuery } },
+        strictDynamicRoutes: [{ template, pageRegex: /^\/[^/]+\/[^/]+$/ }],
+        prerenderedPaths: new Set(["/en/item"]),
+        emulatePlatformCache: true,
+        entrypointOwnsPprShell: true,
+        localHandlerInvoker: async ({ res, minimalMode }) => {
+          renders.push(!!minimalMode);
+          res.writeHead(200);
+          res.end("generation-" + renders.length);
+        },
+      });
+      for (let i = 1; i <= 2; i++) {
+        const res = mockRes();
+        await d.dispatch(
+          mockReq("/en/item"),
+          res,
+          routeResolution({
+            matchedPathname: template,
+            routeMatches: { lang: "en", item: "item" },
+          }),
+        );
+        expect(res._body).toBe("generation-" + i);
+      }
+      expect(renders).toEqual([false, false]);
+    },
+  );
+  it("preserves a literal percent sequence in a concrete output's dynamic params", async () => {
+    const handler: NodeHandler = (_req, res, ctx) =>
+      res.end(JSON.stringify(ctx.requestMeta.params));
+    const d = createDispatcher({
+      handlerLoader: handlerLoaderFor("/p/[slug]", handler, "APP_PAGE"),
+      outputIds: ["/p/[slug]"],
+      poolName: "ssr",
+      buildId: "test",
+      staticAssets: [],
+    });
+    const res = mockRes();
+    await d.dispatch(
+      mockReq("/p/literal%2520value"),
+      res,
+      routeResolution({ matchedPathname: "/p/literal%20value" }),
+    );
+    expect(JSON.parse(res._body)).toEqual({ slug: "literal%20value" });
+  });
+  it.each([
+    ["POST", "/p/[slug]", "known", "127.0.0.1", 200],
+    ["POST", "/p/[slug]/", "known", "::1", 200],
+    ["POST", "/p/[slug]", "unknown", "127.0.0.1", 404],
+    ["POST", "/p/unlisted", "known", "127.0.0.1", 404],
+    ["GET", "/p/[slug]", "known", "127.0.0.1", 404],
+    ["POST", "/p/[slug]", "known", "192.0.2.1", 404],
+  ] as const)(
+    "checks a forwarded worker template %s %s %s %s",
+    async (method, pathname, id, address, status) => {
+      const template = "/p/[slug]";
+      const d = createDispatcher({
+        handlerLoader: handlerLoaderFor(template, vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test",
+        staticAssets: [],
+        strictDynamicRoutes: [{ template, pageRegex: /^\/p\/[^/]+\/?$/ }],
+        actionWorkers: new Map([["known", new Set([template])]]),
+        localHandlerInvoker: vi.fn().mockResolvedValue(undefined),
+      });
+      const req = mockReq(pathname, { "next-action": id, "x-action-forwarded": "1" }, method);
+      Object.defineProperty(req, "socket", { value: { remoteAddress: address } });
+      const res = mockRes();
+      await d.dispatch(req, res, routeResolution({ matchedPathname: template }));
+      expect(res._status).toBe(status);
+    },
+  );
+});
+
 describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
   const pprRoutes = {
     "/ppr-page": {
@@ -852,6 +936,31 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     expect(calls[0].minimalMode).toBe(false);
     const meta = (req as any)[Symbol.for("NextInternalRequestMeta")];
     expect(meta?.postponed).toBeUndefined();
+  });
+
+  it("bypasses public shell reads and runtime capture for a verified draft", async () => {
+    vi.stubEnv("__NEXT_PREVIEW_MODE_ID", "test-preview");
+    try {
+      const { calls, invoker } = invokerCapture();
+      const readStored = vi.fn().mockResolvedValue(null);
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        pprRoutes,
+        incrementalCacheShared: true,
+        platformCache: { readStored, read: vi.fn().mockResolvedValue(null) },
+        localHandlerInvoker: invoker,
+      });
+      const req = mockReq("/ppr-page", { cookie: "__prerender_bypass=test-preview" });
+      await dispatcher.dispatch(req, mockRes(), routeResolution({ matchedPathname: "/ppr-page" }));
+      expect(readStored).not.toHaveBeenCalled();
+      expect(calls[0]).toMatchObject({ minimalMode: false, capturePostponedState: false });
+      expect(calls[0].responsePrefix).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("runs a VERIFIED on-demand revalidation request NON-minimal (revalidate-reason)", async () => {
@@ -1246,7 +1355,7 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
             fallbackFilePath: shellFile,
             revalidate: 1,
           },
-        },
+        } as NonNullable<Parameters<typeof createDispatcher>[0]["pprRoutes"]>,
         incrementalCacheShared: true,
         builtAt: new Date(Date.now() - 60_000).toISOString(),
         localHandlerInvoker: invoker as any,
@@ -1346,6 +1455,107 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
       );
       expect(calls).toHaveLength(1);
       expect(calls[0].minimalMode).toBe(true);
+    });
+
+    it.each([
+      ["filesystem", true],
+      ["flight handler", true],
+      ["shared", true],
+      ["failed fill", true],
+      ["concurrent", true],
+      ["no budget", false],
+      ["partial key", false],
+      ["no owner", false],
+      ["prefetch", false],
+      ["action", false],
+      ["rewrite", false],
+      ["partial prefetching", false],
+      ["unclassified", false],
+      ["resume", false],
+      ["document", false],
+    ] as const)("prepares a cold on-demand Flight entry only once (%s)", async (mode, warm) => {
+      const template = "/x/[id]";
+      const { calls, invoker } = invokerCapture();
+      if (mode === "failed fill") {
+        invoker.mockImplementationOnce(async (args) => {
+          calls.push(args);
+          throw new Error("prefetch failed");
+        });
+      }
+      const d = createDispatcher({
+        handlerLoader: handlerLoaderFor(
+          mode === "flight handler" ? template + ".rsc" : template,
+          vi.fn(),
+          "APP_PAGE",
+        ),
+        poolName: "ssr",
+        buildId: "test",
+        staticAssets: [],
+        rscConfig,
+        pprCapableRoutes: {
+          [template]: { rootParams: [], allowQuery: mode === "partial key" ? [] : ["nxtPid"] },
+        },
+        runtimeStaticTemplates: new Set(mode === "unclassified" ? [] : [template]),
+        entrypointOwnsPprShell: mode !== "no owner" && mode !== "shared",
+        incrementalCacheShared: mode === "shared",
+        partialPrefetching: mode === "partial prefetching",
+        handlerTimeoutMs: mode === "no budget" ? 1 : 1_000,
+        localHandlerInvoker: invoker,
+      });
+      function navigate() {
+        const headers: Record<string, string> = { rsc: "1" };
+        if (mode === "prefetch") headers["next-router-prefetch"] = "2";
+        if (mode === "action") headers["next-action"] = "example";
+        if (mode === "resume") headers["next-resume"] = "1";
+        if (mode === "document") delete headers.rsc;
+        return d.dispatch(
+          mockReq("/x/1", headers),
+          mockRes(),
+          routeResolution({
+            matchedPathname: template + ".rsc",
+            routeMatches: { id: "1" },
+            ...(mode === "rewrite" ? { invokePath: "/x/2" } : {}),
+          }),
+        );
+      }
+      if (mode === "concurrent") {
+        await Promise.all([navigate(), navigate()]);
+      } else {
+        await navigate();
+        await navigate();
+      }
+      expect(calls.filter((x) => !x.discardResponse)).toHaveLength(2);
+      expect(calls.filter((x) => x.discardResponse)).toHaveLength(warm ? 1 : 0);
+      if (warm) {
+        expect(calls[0]).toMatchObject({
+          minimalMode: false,
+          discardResponse: true,
+          handlerTimeoutMs: 500,
+          executionTimeoutMs: 500,
+          invocationHeaders: { "next-router-prefetch": "1" },
+        });
+        expect(calls[1].req.headers["next-router-prefetch"]).toBeUndefined();
+      }
+    });
+
+    it("lets Next own on-demand shells with a generated prefix and an open tail", async () => {
+      const template = "/blocking/[one]/[two]";
+      const { calls, invoker } = invokerCapture();
+      const d = createDispatcher({
+        handlerLoader: handlerLoaderFor(template, vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test",
+        staticAssets: [],
+        pprCapableRoutes: { [template]: { rootParams: [], allowQuery: ["nxtPone"] } },
+        entrypointOwnsPprShell: true,
+        localHandlerInvoker: invoker,
+      });
+      await d.dispatch(
+        mockReq("/blocking/c/foo"),
+        mockRes(),
+        routeResolution({ matchedPathname: template, routeMatches: { one: "c", two: "foo" } }),
+      );
+      expect(calls[0].minimalMode).toBe(false);
     });
 
     it("persists fully keyed partial-prefetch entries through the shared cache", async () => {

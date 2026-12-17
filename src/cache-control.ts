@@ -119,13 +119,63 @@ export function grantsSharedCacheFreshness(cacheControl: string): boolean {
   const grantsPositiveSeconds = (name: string): boolean =>
     values(name).some((value) => /^\d+$/.test(value) && Number(value) > 0);
 
-  // s-maxage overrides max-age for shared caches. Duplicate directives make the field invalid;
-  // treating any positive duplicate as a grant is the safe interpretation for this guard.
-  const sMaxAge = values("s-maxage");
-  if (sMaxAge.length > 0) {
-    if (sMaxAge.some((value) => /^\d+$/.test(value) && Number(value) > 0)) return true;
+  // s-maxage overrides max-age for shared caches ONLY when at least one s-maxage value is
+  // syntactically valid delta-seconds (RFC 9111 §5.2.2.10). Shared caches ignore malformed
+  // s-maxage values (e.g. `s-maxage=invalid`) and fall back to `max-age`; letting an invalid
+  // s-maxage shadow `max-age` would let `max-age=3600, s-maxage=invalid` slip past CDN guards.
+  // Duplicate valid directives make the field invalid; treating any positive valid duplicate
+  // as a grant is the safe interpretation for this guard.
+  const validSMaxAge = values("s-maxage").filter((value) => /^\d+$/.test(value));
+  if (validSMaxAge.length > 0) {
+    if (validSMaxAge.some((value) => Number(value) > 0)) return true;
   } else if (grantsPositiveSeconds("max-age")) {
     return true;
   }
   return grantsPositiveSeconds("stale-while-revalidate") || grantsPositiveSeconds("stale-if-error");
+}
+
+/**
+ * Shared-cache freshness headers outside `Cache-Control`:
+ *  - `Expires` is honored by Cloud CDN under USE_ORIGIN_HEADERS even when `Cache-Control` is absent.
+ *  - `CDN-Cache-Control` (RFC 9213) and `Surrogate-Control` override `Cache-Control` on CDNs.
+ */
+export const SHARED_CACHE_ALTERNATE_HEADERS = [
+  "expires",
+  "cdn-cache-control",
+  "surrogate-control",
+] as const;
+
+/**
+ * Neutralize shared-cache freshness headers on a response that must not be served fresh from
+ * a shared CDN without reaching origin/middleware:
+ *  - `Cache-Control` granting shared freshness → replaced with `policy` (`no-store` / `no-cache`);
+ *  - `Expires` → deleted (and `Cache-Control: <policy>` stamped if no `Cache-Control` existed);
+ *  - `CDN-Cache-Control` / `Surrogate-Control` granting shared freshness → deleted (and
+ *    `Cache-Control: <policy>` stamped if no `Cache-Control` existed).
+ */
+export function enforceSharedCachePolicyHeaders(
+  headers: Record<string, string>,
+  policy: "no-store" | "no-cache",
+): Record<string, string> {
+  let hasCacheControl = false;
+  let strippedAlternate = false;
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === "cache-control") {
+      hasCacheControl = true;
+      if (grantsSharedCacheFreshness(headers[key]!)) headers[key] = policy;
+    } else if (lower === "expires") {
+      delete headers[key];
+      strippedAlternate = true;
+    } else if (lower === "cdn-cache-control" || lower === "surrogate-control") {
+      if (grantsSharedCacheFreshness(headers[key]!)) {
+        delete headers[key];
+        strippedAlternate = true;
+      }
+    }
+  }
+  if (strippedAlternate && !hasCacheControl) {
+    headers["cache-control"] = policy;
+  }
+  return headers;
 }

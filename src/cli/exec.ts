@@ -1,5 +1,5 @@
 // src/cli/exec.ts
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess, type StdioOptions } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { sanitizeForTerminal } from "./terminal.js";
@@ -118,13 +118,16 @@ export function resolveWindowsCommand(command: string, pathEnv?: string): string
 // cmd.exe metacharacters (cross-spawn's metaCharsRegExp). Escaping any of these with a
 // leading `^` renders them literal to cmd.exe's parser.
 const CMD_META_CHARS = /([()\][%!^"`<>&|])/g;
+// Command paths (unlike quoted arguments) also treat unescaped spaces as token delimiters in
+// `cmd.exe /d /s /c "<commandLine>"`; `^`-escaping spaces keeps paths like
+// `C:\Program Files (x86)\...\gcloud.cmd` as one token without introducing unescaped quotes
+// inside `/s`'s outer quote pair.
+const CMD_COMMAND_META_CHARS = /([()\][%!^"`<>&| ])/g;
 
 // M2/EINVAL: escape a command path for a cmd.exe command line (cross-spawn
-// lib/util/escape.js `command()`): `^`-escape metacharacters, no quoting — cmd.exe
-// resolves the leading token fine with spaces as long as `/s` outer-quote handling
-// applies (see buildWindowsCmdInvocation).
+// lib/util/escape.js `command()`): `^`-escape metacharacters and spaces, no quoting.
 export function escapeCommand(command: string): string {
-  return command.replace(CMD_META_CHARS, "^$1");
+  return command.replace(CMD_COMMAND_META_CHARS, "^$1");
 }
 
 // M2/EINVAL: escape one argument for a cmd.exe command line (cross-spawn
@@ -210,6 +213,47 @@ function armTimeout(
 }
 
 /**
+ * Maximum partial-line bytes buffered by `exec()` before forcing a sanitized flush.
+ * Keeps memory bounded when a subprocess emits huge single-line output (progress bars,
+ * minified JSON) without newlines.
+ */
+export const MAX_PENDING_LINE_BYTES = 64 * 1024;
+const ESC_HOLD_BACK_BYTES = 1024;
+
+export interface SpawnStreamingOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  stdio?: StdioOptions;
+  signal?: AbortSignal;
+  onError?: (err: Error) => void;
+}
+
+/**
+ * Spawn a long-running streaming subprocess (e.g. `kubectl logs -f`, `emulate` processes)
+ * through the same `planSpawn` + `shell: false` boundary as `exec()`, attaching an error
+ * listener when provided so a missing binary never triggers an unhandled `error` event.
+ */
+export function spawnStreaming(
+  command: string,
+  args: string[],
+  options?: SpawnStreamingOptions,
+): ChildProcess {
+  const plan = planSpawn(command, args);
+  const child = spawn(plan.command, plan.args, {
+    stdio: options?.stdio ?? ["ignore", "pipe", "pipe"],
+    cwd: options?.cwd,
+    ...(options?.env ? { env: { ...process.env, ...options.env } } : {}),
+    shell: false, // M2: never a shell we don't escape for (see buildWindowsCmdInvocation)
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
+    ...(options?.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
+  });
+  if (options?.onError) {
+    child.on("error", options.onError);
+  }
+  return child;
+}
+
+/**
  * Run a command, streaming its output to the terminal.
  *
  * S28 (SECURITY). This used `stdio: "inherit"`, which hands the child our raw file descriptors
@@ -226,22 +270,40 @@ export function exec(command: string, args: string[], options?: ExecOptions): Pr
     const child = spawn(plan.command, plan.args, {
       stdio: ["inherit", "pipe", "pipe"],
       cwd: options?.cwd,
+      ...(options?.env ? { env: { ...process.env, ...options.env } } : {}),
       shell: false, // M2: never a shell we don't escape for (see buildWindowsCmdInvocation)
       windowsVerbatimArguments: plan.windowsVerbatimArguments,
       ...(options?.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),
     });
     // S28: forward line-by-line through the sanitizer. Partial lines are held until their
     // newline arrives so a control sequence cannot be split across two chunks and slip
-    // through; whatever is left at EOF is flushed.
+    // through; long newline-free output is flushed once it exceeds MAX_PENDING_LINE_BYTES
+    // (holding back any trailing short ESC sequence so escapes still cannot split across
+    // flush boundaries); whatever is left at EOF is flushed.
     const forward = (src: NodeJS.ReadableStream | null, dest: NodeJS.WriteStream): (() => void) => {
       let pending = "";
       src?.setEncoding("utf8");
       src?.on("data", (chunk: string) => {
         pending += chunk;
         const lastBreak = pending.lastIndexOf("\n");
-        if (lastBreak === -1) return;
-        dest.write(sanitizeForTerminal(pending.slice(0, lastBreak + 1)));
-        pending = pending.slice(lastBreak + 1);
+        if (lastBreak !== -1) {
+          dest.write(sanitizeForTerminal(pending.slice(0, lastBreak + 1)));
+          pending = pending.slice(lastBreak + 1);
+        }
+        if (pending.length > MAX_PENDING_LINE_BYTES) {
+          const lastEsc = pending.lastIndexOf("\x1b");
+          let splitAt =
+            lastEsc > 0 && pending.length - lastEsc <= ESC_HOLD_BACK_BYTES
+              ? lastEsc
+              : pending.length;
+          // Avoid splitting a UTF-16 surrogate pair across flush boundaries.
+          if (splitAt > 0) {
+            const lastUnit = pending.charCodeAt(splitAt - 1);
+            if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) splitAt -= 1;
+          }
+          dest.write(sanitizeForTerminal(pending.slice(0, splitAt)));
+          pending = pending.slice(splitAt);
+        }
       });
       return () => {
         if (pending) {

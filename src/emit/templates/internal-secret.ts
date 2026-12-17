@@ -96,6 +96,7 @@ export const INTERNAL_SECRET_BUILD_ID_ANNOTATION = "adapter-k8s/build-id";
 
 /** The stable name written by adapter versions before per-build secret names existed. */
 export function legacyInternalSecretName(releaseName: string): string {
+  assertSafeReleaseName(releaseName);
   return `${releaseName}-${INTERNAL_SECRET_NAME}`;
 }
 
@@ -110,6 +111,8 @@ export function legacyInternalSecretName(releaseName: string): string {
  * builds' pods back on one mutable value, exactly the case this scheme exists to remove.
  */
 export function internalSecretName(releaseName: string, buildId: string): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeBuildId(buildId);
   const digest = createHash("sha256").update(buildId).digest("hex").slice(0, 8);
   return sanitizeK8sName(`${releaseName}-ihs-${buildId}`, `-${digest}`);
 }
@@ -161,12 +164,13 @@ export function renderInternalSecretEnv(
   indent: string,
   secretName?: string,
 ): string {
+  assertSafeReleaseName(releaseName);
   assertSafeBuildId(buildId);
   if (secretName !== undefined) assertSafeSecretName(secretName);
   return `${indent}- name: INTERNAL_HEADER_SECRET
 ${indent}  valueFrom:
 ${indent}    secretKeyRef:
-${indent}      name: ${secretName ?? internalSecretName(releaseName, buildId)}
+${indent}      name: "${secretName ?? internalSecretName(releaseName, buildId)}"
 ${indent}      key: ${INTERNAL_SECRET_KEY}`;
 }
 

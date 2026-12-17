@@ -36,8 +36,8 @@ function getValkeyHandler(): ValkeyIncrementalCacheHandler | undefined {
     // Lazy: only reached in the node pool runtime when a cache is configured. Never in edge.
     const client = createValkeyClient({
       url,
-      password: process.env.VALKEY_AUTH,
-      caCert: process.env.VALKEY_CA_CERT,
+      password: process.env.VALKEY_AUTH || undefined,
+      caCert: process.env.VALKEY_CA_CERT || undefined,
     });
     try {
       sharedHandler = new ValkeyIncrementalCacheHandler({

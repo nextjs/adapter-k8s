@@ -15,7 +15,7 @@ const render = (over: Partial<Parameters<typeof renderGenericGateway>[0]> = {}) 
 describe("renderGenericGateway", () => {
   it("uses the configured GatewayClass rather than a Google one", () => {
     const y = render();
-    expect(y).toContain("gatewayClassName: eg");
+    expect(y).toContain('gatewayClassName: "eg"');
     expect(y).not.toContain("gke-l7");
   });
 
@@ -46,7 +46,7 @@ describe("renderGenericGateway", () => {
     expect(y).toContain("protocol: HTTPS");
     expect(y).toContain("port: 443");
     expect(y).toContain("certificateRefs:");
-    expect(y).toContain("name: app-tls");
+    expect(y).toContain('name: "app-tls"');
     expect(y).toMatch(/- name: http\n\s+hostname: "app\.example\.com"/);
     expect(y).toMatch(/- name: https\n\s+hostname: "app\.example\.com"/);
   });

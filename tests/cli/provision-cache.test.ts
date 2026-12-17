@@ -4,17 +4,30 @@ vi.mock("../../src/cli/exec.js");
 
 import * as exec from "../../src/cli/exec.js";
 import {
+  CACHE_OWNER_LABEL_KEY,
   buildDeleteMemorystoreCommand,
   cacheInstanceName,
+  cacheOwnerFingerprint,
   provisionMemorystore,
+  verifyMemorystoreOwnershipForDelete,
 } from "../../src/cli/provision-cache.js";
+import { cleanupManagedCache } from "../../src/cli/managed-cache-cleanup.js";
 
 const OPTS = {
   projectId: "proj-12345",
   region: "us-central1",
   releaseName: "test-app",
+  clusterName: "test-cluster",
+  namespace: "default",
   log: () => {},
 };
+
+const DEFAULT_OWNER = cacheOwnerFingerprint({
+  projectId: OPTS.projectId,
+  clusterName: OPTS.clusterName,
+  namespace: OPTS.namespace,
+  releaseName: OPTS.releaseName,
+});
 
 // Sequence the gcloud responses a provisioning run makes. The key is matched
 // against the joined args so order doesn't matter.
@@ -37,6 +50,7 @@ const existingConfig = (overrides: Record<string, unknown> = {}) => ({
   tier: "BASIC",
   authorizedNetwork: "projects/proj-12345/global/networks/default",
   connectMode: "DIRECT_PEERING",
+  labels: { [CACHE_OWNER_LABEL_KEY]: DEFAULT_OWNER },
   ...overrides,
 });
 
@@ -86,16 +100,17 @@ describe("provisionMemorystore with AUTH + in-transit encryption", () => {
     ["BASIC", "basic"],
     ["STANDARD_HA", "standard"],
   ] as const)("creates %s with gcloud's tier and AUTH flags", async (tier, gcloudTier) => {
-    // describeInstance is called twice with the same args: not-found first (create
-    // path), then READY (waitForReady). Track calls to sequence the two answers.
-    let describes = 0;
+    let created = false;
     vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
       const joined = args.join(" ");
+      if (joined.includes("instances create")) {
+        created = true;
+        return ok();
+      }
       if (joined.includes("--format=value(state,host,port)")) {
-        describes += 1;
-        return describes === 1
-          ? { exitCode: 1, stdout: "", stderr: "not found" }
-          : ok("READY 10.0.0.1 6379");
+        return created
+          ? ok("READY 10.0.0.1 6379")
+          : { exitCode: 1, stdout: "", stderr: "not found" };
       }
       if (joined.includes("get-auth-string")) return ok("s3cr3t-auth\n");
       if (joined.includes("--format=json(serverCaCerts)")) {
@@ -128,14 +143,17 @@ describe("provisionMemorystore with AUTH + in-transit encryption", () => {
   // reachability (read every cached page; inject content by overwriting cached HTML/RSC).
   // Unset now means secure; only an explicit `false` opts out.
   it("creates WITH AUTH when auth is unset (secure by default)", async () => {
-    let describes = 0;
+    let created = false;
     vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
       const joined = args.join(" ");
+      if (joined.includes("instances create")) {
+        created = true;
+        return ok();
+      }
       if (joined.includes("--format=value(state,host,port)")) {
-        describes += 1;
-        return describes === 1
-          ? { exitCode: 1, stdout: "", stderr: "not found" }
-          : ok("READY 10.0.0.1 6379");
+        return created
+          ? ok("READY 10.0.0.1 6379")
+          : { exitCode: 1, stdout: "", stderr: "not found" };
       }
       if (joined.includes("get-auth-string")) return ok("s3cr3t-auth\n");
       if (joined.includes("--format=json(serverCaCerts)")) {
@@ -154,14 +172,17 @@ describe("provisionMemorystore with AUTH + in-transit encryption", () => {
 
   it("omits AUTH flags ONLY on an explicit opt-out, and says so", async () => {
     const logs: string[] = [];
-    let describes = 0;
+    let created = false;
     vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
       const joined = args.join(" ");
+      if (joined.includes("instances create")) {
+        created = true;
+        return ok();
+      }
       if (joined.includes("--format=value(state,host,port)")) {
-        describes += 1;
-        return describes === 1
-          ? { exitCode: 1, stdout: "", stderr: "not found" }
-          : ok("READY 10.0.0.1 6379");
+        return created
+          ? ok("READY 10.0.0.1 6379")
+          : { exitCode: 1, stdout: "", stderr: "not found" };
       }
       return ok();
     });
@@ -361,14 +382,17 @@ describe("provisionMemorystore with AUTH + in-transit encryption", () => {
   });
 
   it("caps the instance create with a timeout (no infinite deploy hang)", async () => {
-    let describes = 0;
+    let created = false;
     vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
       const joined = args.join(" ");
+      if (joined.includes("instances create")) {
+        created = true;
+        return ok();
+      }
       if (joined.includes("--format=value(state,host,port)")) {
-        describes += 1;
-        return describes === 1
-          ? { exitCode: 1, stdout: "", stderr: "not found" }
-          : ok("READY 10.0.0.1 6379");
+        return created
+          ? ok("READY 10.0.0.1 6379")
+          : { exitCode: 1, stdout: "", stderr: "not found" };
       }
       return ok();
     });
@@ -379,5 +403,322 @@ describe("provisionMemorystore with AUTH + in-transit encryption", () => {
       .mocked(exec.execCapture)
       .mock.calls.find(([, args]) => args.includes("create"));
     expect(createCall?.[2]).toEqual({ timeoutMs: 20 * 60 * 1000 });
+  });
+});
+
+describe("tenant-scoped Memorystore binding and ownership enforcement (CWE-862)", () => {
+  const TENANT_A = {
+    projectId: "proj-12345",
+    clusterName: "prod-cluster",
+    namespace: "tenant-a",
+    releaseName: "web",
+  };
+  const TENANT_B = {
+    projectId: "proj-12345",
+    clusterName: "prod-cluster",
+    namespace: "tenant-b",
+    releaseName: "web",
+  };
+  const TENANT_OTHER_CLUSTER = {
+    projectId: "proj-12345",
+    clusterName: "staging-cluster",
+    namespace: "tenant-a",
+    releaseName: "web",
+  };
+
+  beforeEach(() => {
+    vi.mocked(exec.execCapture).mockReset();
+    delete process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE;
+  });
+
+  it("derives distinct <=40-char instance names across colliding namespaces and clusters", () => {
+    const a = cacheInstanceName(TENANT_A.releaseName, TENANT_A);
+    const b = cacheInstanceName(TENANT_B.releaseName, TENANT_B);
+    const c = cacheInstanceName(TENANT_OTHER_CLUSTER.releaseName, TENANT_OTHER_CLUSTER);
+    expect(a).not.toBe(b);
+    expect(a).not.toBe(c);
+    expect(b).not.toBe(c);
+    expect(a).toMatch(/^[a-z][-a-z0-9]{0,38}[a-z0-9]$/);
+
+    const longRelease = "a-very-long-release-name-exceeding-limit";
+    const longName = cacheInstanceName(longRelease, { ...TENANT_A, releaseName: longRelease });
+    expect(longName.length).toBeLessThanOrEqual(40);
+    expect(longName).toMatch(/^[a-z][-a-z0-9]{0,38}[a-z0-9]$/);
+  });
+
+  it("stamps adapter-k8s-owner label on Memorystore creation", async () => {
+    let created = false;
+    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
+      const joined = args.join(" ");
+      if (joined.includes("instances create")) {
+        created = true;
+        return ok();
+      }
+      if (joined.includes("--format=value(state,host,port)")) {
+        return created
+          ? ok("READY 10.0.0.1 6379")
+          : { exitCode: 1, stdout: "", stderr: "not found" };
+      }
+      if (joined.includes("get-auth-string")) return ok("secret-auth\n");
+      if (joined.includes("--format=json(serverCaCerts)")) {
+        return ok(JSON.stringify({ serverCaCerts: [{ cert: "CA-PEM" }] }));
+      }
+      return ok();
+    });
+
+    await provisionMemorystore({
+      ...OPTS,
+      releaseName: TENANT_A.releaseName,
+      clusterName: TENANT_A.clusterName,
+      namespace: TENANT_A.namespace,
+      auth: true,
+    });
+
+    const createCall = vi
+      .mocked(exec.execCapture)
+      .mock.calls.find(([, args]) => args.includes("create"));
+    expect(createCall?.[1]).toContain(
+      `--labels=${CACHE_OWNER_LABEL_KEY}=${cacheOwnerFingerprint(TENANT_A)}`,
+    );
+  });
+
+  it("fails closed BEFORE credential retrieval when colliding namespace B targets tenant A's instance", async () => {
+    const ownerA = cacheOwnerFingerprint(TENANT_A);
+    mockGcloud([
+      ["--format=value(state,host,port)", ok("READY 10.0.0.1 6379")],
+      [
+        "--format=json(authEnabled,transitEncryptionMode",
+        ok(JSON.stringify(existingConfig({ labels: { [CACHE_OWNER_LABEL_KEY]: ownerA } }))),
+      ],
+      ["get-auth-string", ok("LEAKED-AUTH")],
+      ["--format=json(serverCaCerts)", ok(JSON.stringify({ serverCaCerts: [{ cert: "CA" }] }))],
+    ]);
+
+    await expect(
+      provisionMemorystore({
+        ...OPTS,
+        releaseName: TENANT_B.releaseName,
+        clusterName: TENANT_B.clusterName,
+        namespace: TENANT_B.namespace,
+        instanceName: cacheInstanceName(TENANT_A.releaseName, TENANT_A),
+        auth: true,
+      }),
+    ).rejects.toThrow(/belongs to a different tenant/i);
+
+    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
+    expect(calls.some((c) => c.includes("get-auth-string"))).toBe(false);
+    expect(calls.some((c) => c.includes("serverCaCerts"))).toBe(false);
+  });
+
+  it("fails closed on unowned legacy instances unless explicitly adopted", async () => {
+    const legacyName = "web-cache";
+    mockGcloud([
+      ["--format=value(state,host,port)", ok("READY 10.0.0.1 6379")],
+      [
+        "--format=json(authEnabled,transitEncryptionMode",
+        ok(JSON.stringify(existingConfig({ labels: {} }))),
+      ],
+      ["instances update", ok()],
+      ["get-auth-string", ok("legacy-auth\n")],
+      ["--format=json(serverCaCerts)", ok(JSON.stringify({ serverCaCerts: [{ cert: "CA-PEM" }] }))],
+    ]);
+
+    // Default: unowned legacy instance is rejected BEFORE credential fetch.
+    await expect(
+      provisionMemorystore({
+        ...OPTS,
+        releaseName: TENANT_A.releaseName,
+        clusterName: TENANT_A.clusterName,
+        namespace: TENANT_A.namespace,
+        instanceName: legacyName,
+        auth: true,
+      }),
+    ).rejects.toThrow(/unowned legacy instance/i);
+    expect(
+      vi
+        .mocked(exec.execCapture)
+        .mock.calls.some(([, args]) => args.join(" ").includes("get-auth-string")),
+    ).toBe(false);
+
+    // Explicit audited adoption via env matching exact instance name stamps the owner label.
+    process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE = legacyName;
+    const logs: string[] = [];
+    const endpoint = await provisionMemorystore({
+      ...OPTS,
+      releaseName: TENANT_A.releaseName,
+      clusterName: TENANT_A.clusterName,
+      namespace: TENANT_A.namespace,
+      instanceName: legacyName,
+      auth: true,
+      log: (m) => logs.push(m),
+    });
+    expect(endpoint.authString).toBe("legacy-auth");
+    expect(logs.some((l) => l.includes("Adopting unowned legacy Memorystore"))).toBe(true);
+    const updateCall = vi
+      .mocked(exec.execCapture)
+      .mock.calls.find(([, args]) => args.includes("update"));
+    expect(updateCall?.[1]).toContain(
+      `--update-labels=${CACHE_OWNER_LABEL_KEY}=${cacheOwnerFingerprint(TENANT_A)}`,
+    );
+  });
+
+  it("refuses deletion when owner label mismatches or is absent", async () => {
+    const ownerA = cacheOwnerFingerprint(TENANT_A);
+    const ownerB = cacheOwnerFingerprint(TENANT_B);
+    const instanceName = cacheInstanceName(TENANT_A.releaseName, TENANT_A);
+
+    mockGcloud([
+      [
+        "--format=json(labels)",
+        ok(JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: ownerA } })),
+      ],
+    ]);
+
+    const check = await verifyMemorystoreOwnershipForDelete({
+      instanceName,
+      region: OPTS.region,
+      projectId: OPTS.projectId,
+      expectedOwner: ownerB,
+    });
+    expect(check.ok).toBe(false);
+
+    const cleanupResult = await cleanupManagedCache({
+      releaseName: TENANT_B.releaseName,
+      namespace: TENANT_B.namespace,
+      deletion: buildDeleteMemorystoreCommand(
+        TENANT_B.releaseName,
+        OPTS.region,
+        OPTS.projectId,
+        instanceName,
+      ),
+      ownership: {
+        instanceName,
+        region: OPTS.region,
+        projectId: OPTS.projectId,
+        expectedOwner: ownerB,
+      },
+    });
+    expect(cleanupResult.status).toBe("cloud-delete-failed");
+    expect(vi.mocked(exec.execCapture).mock.calls.some(([, args]) => args.includes("delete"))).toBe(
+      false,
+    );
+  });
+
+  it("fails closed when clusterName or namespace is missing (L1)", async () => {
+    await expect(
+      provisionMemorystore({
+        projectId: "proj-12345",
+        region: "us-central1",
+        releaseName: "test-app",
+        log: () => {},
+      }),
+    ).rejects.toThrow(/without both clusterName and namespace/i);
+  });
+
+  it("detects and adopts an existing unowned legacy <release>-cache without creating a second paid instance (M3)", async () => {
+    const scopedName = cacheInstanceName(TENANT_A.releaseName, TENANT_A);
+    const legacyName = cacheInstanceName(TENANT_A.releaseName);
+    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
+      const joined = args.join(" ");
+      if (joined.includes("services enable")) return ok();
+      if (joined.includes(`describe ${scopedName}`)) {
+        return { exitCode: 1, stdout: "", stderr: "NOT_FOUND" };
+      }
+      if (joined.includes(`describe ${legacyName}`) && joined.includes("value(state,host,port)")) {
+        return ok("READY 10.0.0.9 6379");
+      }
+      if (joined.includes(`describe ${legacyName}`) && joined.includes("authEnabled")) {
+        return ok(JSON.stringify(existingConfig({ labels: {} })));
+      }
+      if (joined.includes(`update ${legacyName}`)) return ok();
+      if (joined.includes(`get-auth-string ${legacyName}`)) return ok("adopted-auth\n");
+      if (joined.includes(`describe ${legacyName}`) && joined.includes("serverCaCerts")) {
+        return ok(JSON.stringify({ serverCaCerts: [{ cert: "CA" }] }));
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected call: ${joined}` };
+    });
+
+    // Without adoption env: fails closed rather than silently creating a duplicate paid instance.
+    await expect(
+      provisionMemorystore({
+        ...OPTS,
+        releaseName: TENANT_A.releaseName,
+        clusterName: TENANT_A.clusterName,
+        namespace: TENANT_A.namespace,
+        auth: true,
+      }),
+    ).rejects.toThrow(/unowned legacy instance.*ADAPTER_K8S_ADOPT_LEGACY_CACHE=web-cache/i);
+    expect(vi.mocked(exec.execCapture).mock.calls.some(([, args]) => args.includes("create"))).toBe(
+      false,
+    );
+
+    // With ADAPTER_K8S_ADOPT_LEGACY_CACHE=web-cache: stamps owner label and reuses web-cache!
+    process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE = legacyName;
+    const ep = await provisionMemorystore({
+      ...OPTS,
+      releaseName: TENANT_A.releaseName,
+      clusterName: TENANT_A.clusterName,
+      namespace: TENANT_A.namespace,
+      auth: true,
+    });
+    expect(ep.host).toBe("10.0.0.9");
+    expect(ep.authString).toBe("adopted-auth");
+    expect(vi.mocked(exec.execCapture).mock.calls.some(([, args]) => args.includes("create"))).toBe(
+      false,
+    );
+  });
+
+  it("cleans up an adopted legacy <release>-cache via legacyFallback when scoped instance is absent (M3)", async () => {
+    const ownerA = cacheOwnerFingerprint(TENANT_A);
+    const scopedName = cacheInstanceName(TENANT_A.releaseName, TENANT_A);
+    const legacyName = cacheInstanceName(TENANT_A.releaseName);
+    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+      const joined = args.join(" ");
+      if (cmd === "gcloud" && joined.includes(`describe ${scopedName}`)) {
+        return { exitCode: 1, stdout: "", stderr: "NOT_FOUND" };
+      }
+      if (cmd === "gcloud" && joined.includes(`describe ${legacyName}`)) {
+        return ok(JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: ownerA } }));
+      }
+      if (cmd === "gcloud" && joined.includes(`delete ${legacyName}`)) {
+        return ok();
+      }
+      if (cmd === "kubectl") return ok();
+      return { exitCode: 1, stdout: "", stderr: `unexpected call: ${cmd} ${joined}` };
+    });
+
+    const result = await cleanupManagedCache({
+      releaseName: TENANT_A.releaseName,
+      namespace: TENANT_A.namespace,
+      deletion: buildDeleteMemorystoreCommand(
+        TENANT_A.releaseName,
+        OPTS.region,
+        OPTS.projectId,
+        scopedName,
+      ),
+      ownership: {
+        instanceName: scopedName,
+        region: OPTS.region,
+        projectId: OPTS.projectId,
+        expectedOwner: ownerA,
+      },
+      legacyFallback: {
+        instanceName: legacyName,
+        deletion: buildDeleteMemorystoreCommand(
+          TENANT_A.releaseName,
+          OPTS.region,
+          OPTS.projectId,
+          legacyName,
+        ),
+      },
+    });
+    expect(result).toEqual({ status: "cleared", cloudAlreadyAbsent: false });
+    expect(
+      vi
+        .mocked(exec.execCapture)
+        .mock.calls.some(
+          ([cmd, args]) => cmd === "gcloud" && args.includes(legacyName) && args.includes("delete"),
+        ),
+    ).toBe(true);
   });
 });

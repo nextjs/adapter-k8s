@@ -88,9 +88,12 @@ describe("routing recovery workload provenance", () => {
     cluster([]);
     const recovery = createEdgeRecovery({
       releaseName: "sample",
+      namespace: "default",
       buildId: "new-build",
       previousBuildId: "old-build",
       registry: "registry.example/attacker",
+      targetImageDigest: undefined,
+      targetPlatform: undefined,
       revertRoutingService: revertRoutingServiceToBuild,
     });
     recovery.markHelmMutationAttempted();

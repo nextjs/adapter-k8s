@@ -12,7 +12,11 @@ describe("E2E shell helpers", () => {
       encoding: "utf8",
       stdio: "pipe",
       timeout: 10_000,
-      env: { ...env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_SYSTEM: devNull },
+      env: {
+        ...env,
+        GIT_CONFIG_GLOBAL: devNull,
+        GIT_CONFIG_SYSTEM: devNull,
+      } as unknown as NodeJS.ProcessEnv,
     });
   });
 });

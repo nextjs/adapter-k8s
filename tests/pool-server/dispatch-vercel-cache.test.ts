@@ -383,6 +383,46 @@ describe("x-vercel-cache iteration 7: platform response store for fully-keyed en
       resolvedHeaders: undefined,
     }) as any;
 
+  it("a draft neither primes the public seen marker nor replays stored public bytes", async () => {
+    vi.stubEnv("__NEXT_PREVIEW_MODE_ID", "test-preview");
+    try {
+      const d = storeDispatcher({ n: 0 }, ["nxtPlang", "nxtPid"]);
+      const render = async (draft: boolean) => {
+        const res = mockRes();
+        await d.dispatch(
+          mockReq("/m/en/one", draft ? { cookie: "__prerender_bypass=test-preview" } : {}),
+          res,
+          matchRes("en", "one"),
+        );
+        return res._body;
+      };
+      expect(await render(true)).toBe("<p>render-1</p>");
+      expect(await render(false)).toBe("<p>render-2</p>");
+      expect(await render(false)).toBe("<p>render-2</p>");
+      expect(await render(true)).toBe("<p>render-3</p>");
+      expect(await render(false)).toBe("<p>render-2</p>");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("partitions exact and rewritten prerenders when routing omitted specialized captures", async () => {
+    const d = storeDispatcher({ n: 0 }, ["nxtPlang", "nxtPid"]);
+    const render = async (path: string, invokePath?: string) => {
+      const res = mockRes();
+      await d.dispatch(mockReq(path), res, {
+        ...matchRes("en", "one"),
+        routeMatches: {},
+        invokePath,
+      });
+      return res._body;
+    };
+    expect(await render("/m/en/one")).toBe("<p>render-1</p>");
+    expect(await render("/m/es/one")).toBe("<p>render-2</p>");
+    expect(await render("/alias", "/m/es/two")).toBe("<p>render-3</p>");
+    expect(await render("/m/es/two")).toBe("<p>render-3</p>");
+  });
+
   it("replays the stored bytes for a seen fully-keyed entry (no re-render)", async () => {
     const counter = { n: 0 };
     const d = storeDispatcher(counter, ["nxtPlang", "nxtPid"]); // covers ALL params

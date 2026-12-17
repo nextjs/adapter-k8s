@@ -121,9 +121,8 @@ function validateStableResource(
       targetRef?.kind !== "Service" ||
       targetRef?.name !== stablePoolResourceNames(releaseName, pool).service
     ) {
-      throw new Error(
-        `Stable HealthCheckPolicy ${wantedName} does not target the pool's stable Service.`,
-      );
+      const label = kind === "gcpbackendpolicy" ? "GCPBackendPolicy" : "HealthCheckPolicy";
+      throw new Error(`Stable ${label} ${wantedName} does not target the pool's stable Service.`);
     }
   }
 

@@ -626,4 +626,29 @@ describe("image optimizer — S32 admission and single-flight", () => {
     releaseEncodes();
     for (const res of await Promise.all(held)) expect(res.status).toBe(200);
   });
+
+  it("serves a cached image HIT without shedding even when admission slots are saturated", async () => {
+    const cachedUrl = "/_next/image?url=/tiny.png&w=256&q=75";
+    const warm = await get(port, cachedUrl, { accept: "image/webp" });
+    expect(warm.status).toBe(200);
+    await waitUntil(
+      () => imageOptimizerAdmissionStats().active === 0,
+      "warm cache write to finish",
+    );
+
+    sharpCalls = 0;
+    holdEncodes();
+    const held = [32, 48, 64].map((w) =>
+      get(port, `/_next/image?url=/covered.png&w=${w}&q=75`, { accept: "image/webp" }),
+    );
+    await waitUntil(() => imageOptimizerAdmissionStats().active === 3, "the gate to fill");
+
+    const hit = await get(port, cachedUrl, { accept: "image/webp" });
+    expect(hit.status).toBe(200);
+    expect(hit.headers["x-nextjs-cache"]).toBe("HIT");
+    expect(hit.body.equals(warm.body)).toBe(true);
+
+    releaseEncodes();
+    for (const res of await Promise.all(held)) expect(res.status).toBe(200);
+  });
 });

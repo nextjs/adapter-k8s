@@ -194,7 +194,10 @@ describe("immutable asset adapter capability", () => {
 
   it("returns the stable top-level Next adapter field", async () => {
     const adapter = createK8sAdapter(validConfig);
-    const modified = (await adapter.modifyConfig!({ experimental: {} } as any, {} as any)) as {
+    const modified = (await adapter.modifyConfig!(
+      { experimental: {} } as any,
+      {} as any,
+    )) as unknown as {
       supportsImmutableAssets?: boolean;
       experimental?: Record<string, unknown>;
     };

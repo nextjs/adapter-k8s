@@ -40,7 +40,9 @@ let failFinal: boolean;
 let failRestore: boolean;
 let missingPod: boolean;
 let recovery: string | undefined;
+let unlabelled: boolean;
 let loseFinalResponse: boolean;
+let competingSelector: boolean;
 const ok = (value: unknown = "") => ({
   exitCode: 0,
   stdout: typeof value === "string" ? value : JSON.stringify(value),
@@ -57,7 +59,9 @@ beforeEach(() => {
   failRestore = false;
   missingPod = false;
   recovery = undefined;
+  unlabelled = false;
   loseFinalResponse = false;
+  competingSelector = false;
   health = vi.fn().mockResolvedValue(new Set(["10.0.0.2"]));
   vi.mocked(GkeBackends).mockImplementation(
     class {
@@ -68,9 +72,23 @@ beforeEach(() => {
   vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
     if (args[0] === "get" && args[1] === "pods") {
       const target = args[args.indexOf("-l") + 1]!.includes("version=new");
+      if (recovery) {
+        const label = JSON.parse(recovery).label;
+        const items = (target ? [newPod] : [oldPod]).map((p) => ({
+          ...p,
+          metadata: { ...p.metadata, labels: target && unlabelled ? {} : { [label]: "1" } },
+        }));
+        return ok({ items: target && missingPod ? [] : items });
+      }
       return ok({ items: target ? (missingPod ? [] : [newPod]) : [oldPod] });
     }
-    if (args[0] === "get" && args[1] === "service") return ok({ spec: { selector } });
+    if (args[0] === "get" && args[1] === "service")
+      return ok({
+        metadata: {
+          annotations: recovery === undefined ? {} : { "adapter-k8s.io/backend-warmup": recovery },
+        },
+        spec: { selector },
+      });
     const patch = JSON.parse(args[args.indexOf("-p") + 1]!);
     if (args[1] === "pod") {
       const name = args[2]!;
@@ -88,6 +106,10 @@ beforeEach(() => {
     }
     expect(patch[0]).toEqual({ op: "test", path: "/spec/selector", value: selector });
     const proposed = patch[1].value;
+    if (competingSelector && proposed["app.kubernetes.io/version"] === "new") {
+      selector = { ...next };
+      return { exitCode: 1, stdout: "", stderr: "selector changed concurrently" };
+    }
     if (
       (failFinal && proposed["app.kubernetes.io/version"] === "new") ||
       (failRestore && proposed["app.kubernetes.io/version"] === "old")
@@ -95,6 +117,10 @@ beforeEach(() => {
       return { exitCode: 1, stdout: "", stderr: "patch failed" };
     selector = proposed;
     for (const operation of patch.slice(2)) {
+      if (operation.path === "/metadata/uid") {
+        expect(operation).toEqual({ op: "test", path: "/metadata/uid", value: "service-uid" });
+        continue;
+      }
       expect(operation.path).toBe("/metadata/annotations/adapter-k8s.io~1backend-warmup");
       if (operation.op === "add") recovery = operation.value;
       else if (operation.op === "test") expect(recovery).toBe(operation.value);
@@ -154,6 +180,32 @@ describe("GKE Service cutover", () => {
     expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
   });
 
+  it("checks middleware after GKE discovery and labelling, before admitting green", async () => {
+    const confirmRouting = async () => {
+      if (labels.get("new-pod")?.size) throw new Error("routing unavailable");
+    };
+    const pending = replaceServiceSelector({ ...opts, confirmRouting });
+    await vi.advanceTimersByTimeAsync(30000);
+    expect((await pending).exitCode).toBe(1);
+    expect(patches).toHaveLength(0);
+    expect(selector).toEqual(original);
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
+  it("restores the outgoing selector if middleware stops serving during GKE overlap", async () => {
+    const confirmRouting = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("routing unavailable"));
+    const pending = replaceServiceSelector({ ...opts, confirmRouting });
+    await vi.advanceTimersByTimeAsync(30000);
+    expect((await pending).exitCode).toBe(1);
+    expect(selector).toEqual(original);
+    expect(recovery).toBeUndefined();
+    expect(patches).toHaveLength(2);
+    expect(patches).not.toContainEqual(next);
+  });
+
   it("resets the propagation interval when any attached backend loses health", async () => {
     health.mockResolvedValueOnce(new Set(["10.0.0.2"])).mockResolvedValueOnce(new Set());
     const result = replaceServiceSelector(opts);
@@ -192,11 +244,64 @@ describe("GKE Service cutover", () => {
     expect(JSON.parse(recovery!).original).toEqual(original);
   });
 
-  it("reads back a final patch with a lost response and restores the outgoing selector", async () => {
+  it("accepts a confirmed final patch after a lost response without a cold switch back", async () => {
     loseFinalResponse = true;
     const result = replaceServiceSelector(opts);
     await vi.advanceTimersByTimeAsync(30_000);
+    expect((await result).exitCode).toBe(0);
+    expect(selector).toEqual(next);
+    expect(patches).toHaveLength(2);
+    expect(recovery).toBeUndefined();
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
+  it("does not undo another writer's matching destination before our final patch", async () => {
+    health.mockImplementationOnce(async () => {
+      selector = { ...next };
+      recovery = undefined;
+      throw new Error("backend read failed");
+    });
+    const result = await replaceServiceSelector(opts);
+    expect(result.exitCode).toBe(1);
+    expect(selector).toEqual(next);
+    expect(patches).toHaveLength(1);
+  });
+
+  it("does not claim a matching destination with an outstanding recovery marker", async () => {
+    const result = replaceServiceSelector(opts);
+    await vi.advanceTimersByTimeAsync(29_999);
+    competingSelector = true;
+    await vi.advanceTimersByTimeAsync(1);
     expect((await result).exitCode).toBe(1);
+    expect(selector).toEqual(next);
+    expect(recovery).toBeDefined();
+    expect(patches).toHaveLength(1);
+  });
+
+  it("rechecks pod identity when the final backend response races an eviction", async () => {
+    const result = replaceServiceSelector(opts);
+    await vi.advanceTimersByTimeAsync(29_999);
+    // The GKE backend can still report a healthy IP after the pod has left.
+    health.mockImplementationOnce(async () => {
+      missingPod = true;
+      return new Set(["10.0.0.2"]);
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await result).stderr).toContain("Incoming pod set changed");
+    expect(selector).toEqual(original);
+    expect(recovery).toBeUndefined();
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
+  it("does not promote on a healthy response arriving after the warmup deadline", async () => {
+    const result = replaceServiceSelector(opts);
+    await vi.advanceTimersByTimeAsync(29_999);
+    health.mockImplementationOnce(async () => {
+      vi.setSystemTime(Date.now() + 300_000);
+      return new Set(["10.0.0.2"]);
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await result).stderr).toContain("did not stabilize");
     expect(selector).toEqual(original);
     expect(recovery).toBeUndefined();
     expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
@@ -221,5 +326,70 @@ describe("GKE Service cutover", () => {
     expect(execCapture).toHaveBeenCalledTimes(1);
     expect(selector).toEqual(next);
     expect(GkeBackends).not.toHaveBeenCalled();
+  });
+});
+
+it.each([
+  { original: { ...original, "adapter-k8s.io/warm-abc": "1" } },
+  { next: { ...next, "adapter-k8s.io/warm-abc": "1" } },
+  { annotations: { "adapter-k8s.io/backend-warmup": "" } },
+])("rejects interrupted overlap before touching pods or selectors %j", async (change) => {
+  await expect(
+    replaceServiceSelector({ ...opts, annotations: {}, ...change }),
+  ).resolves.toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringMatching(/unfinished backend warm-up/),
+  });
+  expect(execCapture).not.toHaveBeenCalled();
+});
+
+describe("resuming a verified interrupted rollback", () => {
+  const label = "adapter-k8s.io/warm-" + "a".repeat(32);
+  function interrupted() {
+    selector = { "app.kubernetes.io/name": "app", [label]: "1" };
+    recovery = JSON.stringify({ original, next, label });
+    return {
+      ...opts,
+      resume: { label, uid: "service-uid" },
+      annotations: { ...annotations, "adapter-k8s.io/backend-warmup": recovery },
+    };
+  }
+  it("waits a fresh stable interval and completes only the existing overlap", async () => {
+    const pending = replaceServiceSelector(interrupted());
+    await vi.advanceTimersByTimeAsync(29999);
+    expect(patches).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await pending).exitCode).toBe(0);
+    expect(patches).toEqual([next]);
+    expect(recovery).toBeUndefined();
+    expect(
+      vi.mocked(execCapture).mock.calls.filter(([, a]) => a[0] === "patch" && a[1] === "pod"),
+    ).toHaveLength(2);
+  });
+  it("checks committed state again after backend propagation and stops on a new generation", async () => {
+    const pending = replaceServiceSelector({
+      ...interrupted(),
+      confirmState: async () => {
+        throw new Error("generation changed");
+      },
+    });
+    await vi.advanceTimersByTimeAsync(30000);
+    expect((await pending).stderr).toContain("generation changed");
+    expect(recovery).toBeDefined();
+    expect(vi.mocked(execCapture).mock.calls.some(([, a]) => a[0] === "patch")).toBe(false);
+  });
+  it("keeps the original marker and labelled pods on health failure", async () => {
+    health.mockRejectedValueOnce(new Error("health unavailable"));
+    const result = await replaceServiceSelector(interrupted());
+    expect(result.stderr).toContain("health unavailable");
+    expect(recovery).toBeDefined();
+    expect(vi.mocked(execCapture).mock.calls.some(([, a]) => a[0] === "patch")).toBe(false);
+  });
+  it("rejects an incoming replacement without the overlap label", async () => {
+    const params = interrupted();
+    unlabelled = true;
+    const result = await replaceServiceSelector(params);
+    expect(result.stderr).toMatch(/overlap pod/);
+    expect(vi.mocked(execCapture).mock.calls.some(([, a]) => a[0] === "patch")).toBe(false);
   });
 });

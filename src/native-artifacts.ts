@@ -87,14 +87,6 @@ export async function pruneForeignSharpPackages(
   return result;
 }
 
-// Sharp is the one native dependency this adapter retargets deliberately: staging selects the
-// requested @img pair, and the emitted Dockerfile installs that pair inside the target image
-// when the build host did not have it. A shared-image context can still carry the host's unused
-// @img optional package; Sharp's runtime loader selects by process.platform/process.arch.
-function isManagedSharpArtifact(relativePath: string): boolean {
-  return /(?:^|\/)node_modules\/@img\/(?:sharp|sharp-libvips)-[^/]+\//.test(relativePath);
-}
-
 function elfArchitecture(header: Buffer): string | undefined {
   if (header.length < 20 || !header.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) {
     return undefined;
@@ -198,7 +190,6 @@ export async function findForeignNativeArtifacts(
       }
       if (!entry.isFile()) continue;
       const relative = path.relative(contextRoot, absolute).split(path.sep).join("/");
-      if (isManagedSharpArtifact(relative)) continue;
       files.push({ absolute, relative });
     }
   };

@@ -1,5 +1,8 @@
 export const SUPPORTED_NEXT_RELEASE_LINE = ">=16.3.8 <17.0.0";
-export const TESTED_NEXT_RELEASE_LINE = ">=16.3.8 <16.4.0";
+// Only the pinned stable release ran the 16.5 fixture matrix. Do not infer
+// compatibility for the intervening 16.4 releases or future patches.
+const TESTED_NEXT_STABLE = "16.5.1";
+export const TESTED_NEXT_RELEASE_LINE = `>=16.3.8 <16.4.0 || ${TESTED_NEXT_STABLE}`;
 export const NEXT_VERSION_OVERRIDE_ENV = "ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT";
 export const PINNED_NEXT_CANARY = "16.3.0-canary.97";
 
@@ -44,7 +47,7 @@ export function checkSupportedNextVersion(version: unknown): NextVersionSupport 
   if (minor === 3 && Number(match[3]) < 8) {
     return { supported: false, reason: "predates the required Next.js 16.3.8 security fixes" };
   }
-  if (minor > 3) {
+  if (minor > 3 && version.split("+", 1)[0] !== TESTED_NEXT_STABLE) {
     return {
       supported: true,
       prerelease: false,

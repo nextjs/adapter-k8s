@@ -472,7 +472,7 @@ describe("PPR serve ladder reads the platform cache", () => {
               value: {
                 kind: "APP_PAGE",
                 html: "<html>materialized post 1</html>",
-                headers: {},
+                headers: { "Cache-Control": "s-maxage=7200", "Cache-Tag": "old" },
                 status: 200,
               },
             };
@@ -490,6 +490,9 @@ describe("PPR serve ladder reads the platform cache", () => {
     } as any);
     expect(keys).toContain("stored:/posts/1");
     expect(res._body).toContain("materialized post 1");
+    expect(res._headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
+    expect(res._headers["Cache-Control"]).toBeUndefined();
+    expect(res._headers["Cache-Tag"]).toBeUndefined();
   });
 
   it("never serves a STORED entry from the TEMPLATE key (sibling-sharing guard)", async () => {

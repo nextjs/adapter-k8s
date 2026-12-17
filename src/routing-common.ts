@@ -385,21 +385,12 @@ export const PROOF_COVERED_CONTEXT_HEADERS = [
 // evaluation and clears the whole list on egress), so binding a wire value for them would compare
 // the edge's pre-strip bytes against the pool's post-clear absence and fail every proof.
 //
-// The W3C trace headers are excluded for that SAME rewritten-between-the-tiers reason, and are
-// worth naming explicitly because only a middleware `matcher` condition can pull them in (they
-// are in neither the dispatch vocabulary nor PROOF_COVERED_CONTEXT_HEADERS). An OTel-enabled
-// routing tier injects `traceparent`/`tracestate` with OVERWRITE_IF_EXISTS_OR_ADD *after*
-// handler() has already minted the proof (routing-service/server.ts injectTraceHeaders), so
-// binding them would compare the edge's pre-injection bytes against the pool's post-injection
-// value and fail EVERY proof for that build — silently and permanently: trusted dispatch off,
-// middleware run twice per request, `x-mw-request-headers` never applied, and nothing logged.
-//
-// ACCEPTED RESIDUAL: a matcher gating on a trace header is then an UNBOUND proof input. That
-// costs no integrity, because the value the pool sees is edge-controlled anyway — the routing
-// tier overwrites it unconditionally on every routed and continued response, so the client's own
-// bytes never reach the pool and there is nothing an attacker could swap that the edge has not
-// already replaced.
-//
+// The W3C trace headers (`traceparent`/`tracestate`) are deliberately NOT excluded here: if a
+// middleware matcher gates on either header, the dispatch proof MUST bind it so a verdict minted
+// under one trace state cannot be transplanted onto another at the pool. To avoid the A5-X3
+// edge-vs-pool mismatch when OTel is enabled, routing-service/handler.ts marks any proof-bound
+// trace headers on the response so routing-service/server.ts preserves their wire values instead
+// of overwriting them after signing.
 // PRERENDER_REVALIDATE_REQUEST_HEADERS are excluded from the MATCHER-derived list only because
 // proofCoveredHeaderNames already covers them for every build (and the edge must sign them as
 // absent, not as the client's wire bytes, which this list's consumers would do).
@@ -410,9 +401,28 @@ const PROOF_EXCLUDED_MATCHER_HEADERS: ReadonlySet<string> = new Set<string>([
   INTERNAL_SECRET_HEADER,
   INTERNAL_DISPATCH_PROOF_HEADER,
   "host",
-  "traceparent",
-  "tracestate",
 ]);
+
+/**
+ * Shared forwarded-protocol normalizer used by BOTH the routing service and the pool server so
+ * both tiers derive the exact same effective client scheme from `x-forwarded-proto`.
+ *
+ * Picks the first non-empty comma-delimited element (RFC 9110 §5.3 — proxies append rightward, so
+ * the leftmost hop is the client-facing edge), normalized lowercase (RFC 3986 §3.1). Returns
+ * `undefined` when absent or not `"http"`/`"https"`.
+ */
+export function parseForwardedProtocol(
+  raw: string | readonly string[] | undefined,
+): "http" | "https" | undefined {
+  const chain = typeof raw === "string" ? raw : raw?.join(",");
+  if (!chain) return undefined;
+  for (const element of chain.split(",")) {
+    const value = element.trim().toLowerCase();
+    if (!value) continue;
+    return value === "https" || value === "http" ? value : undefined;
+  }
+  return undefined;
+}
 
 /**
  * Header names this build's middleware `matcher` has/missing conditions read — the "skip-nomatch
@@ -1245,6 +1255,182 @@ export function unsafeConditionPattern(value: string): string | null {
   return null;
 }
 
+/**
+ * Normalize inline ES2025 modifier groups like `(?i:...)` so `redos-detector` 6.x (which does not
+ * yet parse inline-flag groups) can analyze route `sourceRegex` strings without false syntax
+ * failures. Sets `caseInsensitive` whenever any group turns `i` on.
+ */
+function stripInlineFlagGroupsForAnalysis(pattern: string): {
+  pattern: string;
+  caseInsensitive: boolean;
+} {
+  let caseInsensitive = false;
+  let inCharacterClass = false;
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      out += pattern.slice(i, i + 2);
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "(" && pattern[i + 1] === "?") {
+      const m = /^\(\?([ims]*)(?:-[ims]*)?:/.exec(pattern.slice(i));
+      if (m && m[0].length > 3) {
+        if (m[1]?.includes("i")) caseInsensitive = true;
+        out += "(?:";
+        i += m[0].length - 1;
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return { pattern: out, caseInsensitive };
+}
+
+const NEXT_MW_DATA_PREFIX_RE =
+  /^(\^(?:\\\/[^(?*+[\]{}|\\]+)*)\(\?:\\\/\(_next\\\/data\\\/\[\^\/\]\{1,\}\)\)\?/;
+const NEXT_MW_SUFFIX = "(\\.json|\\.rsc|\\.segments\\/.+\\.segment\\.rsc)?[\\/#\\?]?$";
+// Next 16.5 uses positional captures. With collapseAdapterRoutes the
+// empty alternative represents an ordinary document. Keep the captures
+// intact at runtime since the emitted destination refers to their positions.
+const NEXT_RSC_SUFFIXES = [
+  "(?:\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+  "(\\.rsc|\\.segments/.+\\.segment\\.rsc)(?:/)?$",
+  "(\\.rsc|\\.segments/.+\\.segment\\.rsc|)(?:/)?$",
+];
+const NEXT_STATIC_ONMATCH_RE =
+  /^(\/[A-Za-z0-9._-]+)*\/_next\/static\/\(\?:\[\^\/\]\+\/pages\|pages\|chunks\|immutable\|runtime\|css\|image\|media\|[^()]+\)\/\.\+$/;
+// Next.js built-in `trailingSlash: true` redirects:
+// - strip trailing slash from file paths: `/:file((?!\.well-known(?:/.*)?)(?:[^/]+/)*[^/]+\.\w+)/`
+// - add trailing slash to non-file paths: `/:path((?!\.well-known(?:/.*)?)(?:[^/]+/)*[^/\.]+)`
+// Both are linear O(n) because `/` is excluded from `[^/]+`, so `(?:[^/]+/)*` is delimiter-separated.
+const NEXT_TRAILING_SLASH_REDIRECT_RE =
+  /^\^(?:\\\/[^(?*+[\]{}|\\]+)*\(\?:\\\/\(\(\?!\\\.well-known\(\?:\\\/\.\*\)\?\)\(\?:\[\^\/\]\+\\\/\)\*(?:\[\^\/\]\+\\\.\\w\+\)\)\\\/|\[\^\/\\\.\]\+\)\))\$$/;
+// Next.js `build-complete.js` injects `[/]?` after `^`, `basePath`, or `_next/data/<buildId>`
+// (matching at most one optional leading slash, never a loop).
+const NEXT_OPTIONAL_SLASH_PREFIX_RE = /^(\^[^(?*+[\]{}|]*)\[\/\]\?/;
+
+/**
+ * Strip named capture group headers `(?<name>...)` -> `(?:...)` outside character classes so
+ * `redos-detector` can parse ES2018 patterns emitted by Next.js's `getNamedRouteRegex` while
+ * preserving lookbehind assertions `(?<=...)` / `(?<!...)`.
+ */
+function stripNamedCaptureGroupsForAnalysis(pattern: string): string {
+  let out = "";
+  let inCharacterClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      out += ch + pattern[i + 1]!;
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "(" && pattern[i + 1] === "?" && pattern[i + 2] === "<") {
+      const next = pattern[i + 3];
+      if (next !== "=" && next !== "!") {
+        const end = pattern.indexOf(">", i + 3);
+        if (end !== -1) {
+          out += "(?:";
+          i = end;
+          continue;
+        }
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Normalize exact, linear-time Next.js boilerplate wrappers around user `sourceRegex` patterns so
+ * `redos-detector` analyzes the user/route pattern itself without false-positiving on Next's own
+ * optional `_next/data` prefix, `.json`/`.rsc`/`.segments` suffix, delimiter-separated catch-all
+ * segments, or unanchored built-in `/_next/static` header matcher.
+ */
+function normalizeNextSourceRegexForAnalysis(pattern: string): string {
+  let s = stripNamedCaptureGroupsForAnalysis(pattern);
+  if (NEXT_TRAILING_SLASH_REDIRECT_RE.test(s)) {
+    return "^/(?:[^/]+)$";
+  }
+  if (NEXT_STATIC_ONMATCH_RE.test(s)) {
+    s = `^${s}`;
+  }
+  s = s.replace(NEXT_MW_DATA_PREFIX_RE, "$1");
+  s = s.replace(NEXT_OPTIONAL_SLASH_PREFIX_RE, "$1");
+  if (s.endsWith(NEXT_MW_SUFFIX)) {
+    s = `${s.slice(0, -NEXT_MW_SUFFIX.length)}$`;
+  } else {
+    const suffix = NEXT_RSC_SUFFIXES.find((candidate) => s.endsWith(candidate));
+    if (suffix) s = `${s.slice(0, -suffix.length)}$`;
+  }
+  // Linear path-to-regexp catch-all segments: each repetition starts with literal `/`, which is
+  // disjoint from `[^/#?]` and `[^/]`, so matching is deterministic O(n).
+  s = s.replaceAll("(?:[^\\/#\\?]+?)(?:\\/(?:[^\\/#\\?]+?))*", "[^\\/#\\?]+");
+  s = s.replaceAll("(?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*", "[^\\/]+");
+  return s;
+}
+
+/**
+ * Bounded automaton complexity check for middleware matcher and route-graph `sourceRegex`
+ * expressions. Normalizes Next.js's linear boilerplate wrappers and ES2018/ES2025 syntax so
+ * `redos-detector` runs with a generous step budget against the actual route/matcher body and
+ * rejects exponential/superlinear backtracking patterns (`hitMaxScore` or `score.infinite`).
+ */
+export function unsafeSourceRegexPattern(
+  sourceRegex: string,
+  options?: { caseInsensitive?: boolean },
+): string | null {
+  if (sourceRegex.length > 4096) {
+    return "the pattern exceeds the 4096-character analysis and compilation limit";
+  }
+  if (/\\k</.test(sourceRegex)) {
+    return "named backreferences are not supported by the bounded automaton analysis";
+  }
+  try {
+    const { pattern: withoutInlineFlags, caseInsensitive: inlineCaseInsensitive } =
+      stripInlineFlagGroupsForAnalysis(sourceRegex);
+    const analyzable = normalizeNextSourceRegexForAnalysis(withoutInlineFlags);
+    const analysis = isSafePattern(analyzable, {
+      maxScore: 200,
+      maxSteps: 10_000,
+      caseInsensitive: Boolean(options?.caseInsensitive || inlineCaseInsensitive),
+    });
+    if (!analysis.safe && (analysis.error === "hitMaxScore" || analysis.score?.infinite === true)) {
+      return (
+        "bounded automaton analysis found ambiguous matching paths (superlinear backtracking); " +
+        "synchronous evaluation against public request pathnames could block the event loop"
+      );
+    }
+  } catch {
+    return (
+      "bounded automaton analysis could not parse or prove this pattern safe for synchronous " +
+      "evaluation against a public request pathname"
+    );
+  }
+  return null;
+}
+
 export function conditionRegex(value: string): RegExp | null {
   const cached = conditionRegexCache.get(value);
   if (cached !== undefined) return cached;
@@ -1366,21 +1552,80 @@ export function matchesMiddleware(
 export function middlewareMayCoverPath(
   matchers: MiddlewareMatcher[] | undefined,
   url: URL,
+  options?: {
+    i18n?:
+      | {
+          locales: readonly string[];
+          defaultLocale?: string;
+        }
+      | null
+      | undefined;
+    basePath?: string | undefined;
+    trailingSlash?: boolean | undefined;
+  },
 ): boolean {
   if (!matchers || matchers.length === 0) return true;
-  const paths = [url.pathname];
+  const basePaths = [url.pathname];
   try {
     const decoded = decodeURIComponent(url.pathname);
-    if (decoded !== url.pathname) paths.push(decoded);
+    if (decoded !== url.pathname) basePaths.push(decoded);
   } catch {
     // malformed escape — raw only
+  }
+  const paths = new Set<string>(basePaths);
+  // Next.js's getMiddlewareMatchers() (next/dist/build/analysis/get-page-static-info.js:346)
+  // prepends a mandatory /:nextInternalLocale(...) segment to every compiled matcher regexp
+  // when i18n.locales is configured (unless matcher.locale === false). Runtime matchesMiddleware()
+  // runs after prefixRequestLocale() prefixes the default locale, so unprefixed public URLs
+  // like `/admin` only match the compiled regex in locale-prefixed form (`/en/admin`). Test
+  // all configured locales here so CDN cache policy and static/image fast paths never treat an
+  // unprefixed default-locale path as uncovered.
+  const locales = options?.i18n?.locales;
+  if (locales && locales.length > 0) {
+    const localeList = [...locales];
+    const basePath = options?.basePath ?? "";
+    const trailingSlash = options?.trailingSlash;
+    for (const candidate of basePaths) {
+      const stripped = stripBasePath(candidate, basePath);
+      if (stripped.startsWith("/_next/") || stripped.startsWith("/api/")) continue;
+      if (normalizeLocalePath(stripped, localeList).detectedLocale) continue;
+      for (const locale of localeList) {
+        if (stripped === "/") {
+          paths.add(`${basePath}/${locale}`);
+          if (trailingSlash) paths.add(`${basePath}/${locale}/`);
+        } else {
+          paths.add(`${basePath}/${locale}${stripped}`);
+        }
+      }
+    }
   }
   for (const m of matchers) {
     const re = compileMatcherRegex(m);
     // Same fail-safe as matchesMiddleware: an uncompilable matcher counts as a match.
-    if (!re || paths.some((p) => re.test(p))) return true;
+    if (!re || [...paths].some((p) => re.test(p))) return true;
   }
   return false;
+}
+
+// @next/routing compares URL.pathname verbatim, including afterFiles destinations.
+// Keep the URL representation through invocation, but select pools and outputs
+// with the exact manifest identity. Literal %20 and a space must stay distinct.
+export function routingPathnames(pathnames: string[]) {
+  const outputs = new Map<string, string>();
+  const paths = pathnames.map((pathname) => {
+    const wire = encodeURI(pathname)
+      .replace(/%5B/gi, "[")
+      .replace(/%5D/gi, "]")
+      .replace(/%25(2f|23|3f|5c)/gi, "%$1");
+    if (wire !== pathname) outputs.set(wire, pathname);
+    return wire;
+  });
+  return {
+    paths,
+    output(pathname: string | undefined) {
+      return pathname === undefined ? undefined : (outputs.get(pathname) ?? pathname);
+    },
+  };
 }
 
 // Strip basePath only at a segment boundary — "/docsy" must NOT be treated as
@@ -1428,18 +1673,23 @@ export function templateOutputCandidates(pathname: string, outputIds: string[]):
     const re = new RegExp(`^${pattern}/?$`);
     if (paths.some((c) => re.test(c))) matches.push(id);
   }
-  // Prefer more specific templates: catch-alls are less specific than single
-  // dynamic segments, which are less specific than literals.
-  const weight = (id: string) => (id.match(/\[/g)?.length ?? 0) + (id.includes("...") ? 10 : 0);
-  // N9: tie-break on literal segments, most-literal first. i18n expands one Pages route
-  // into one output per locale, so `/en-US` matches BOTH `/[[...slug]]` and
-  // `/en-US/[[...slug]]` at identical weight — a stable sort then picked whichever came
-  // first in the manifest, and feeding the locale-prefixed concrete path to the
-  // UNPREFIXED template turned the locale into the first catch-all param (`/` rendered
-  // with slug ["en-US"], and locale-prefixed index rewrites 404'd on fallback:false).
-  const literalSegments = (id: string) =>
-    id.split("/").filter((seg) => seg && !seg.includes("[")).length;
-  return matches.sort((a, b) => weight(a) - weight(b) || literalSegments(b) - literalSegments(a));
+  // Compare at the first differing segment, as Next's route tree does.
+  // N9: a literal locale beats a bare catch-all. Likewise /optional/[[...parts]]
+  // owns /optional even if a global /[slug] also matches that concrete seed.
+  function rank(segment: string) {
+    if (segment.startsWith("[[...")) return 3;
+    if (segment.startsWith("[...")) return 2;
+    return segment.startsWith("[") ? 1 : 0;
+  }
+  return matches.sort((a, b) => {
+    const left = a.split("/");
+    const right = b.split("/");
+    for (let i = 1; i < Math.min(left.length, right.length); i++) {
+      const delta = rank(left[i]!) - rank(right[i]!);
+      if (delta) return delta;
+    }
+    return left.length - right.length;
+  });
 }
 
 export function trailingSlashVariants(pathname: string): string[] {
@@ -1763,6 +2013,92 @@ export function prepareRequest(
     manifest.trailingSlash,
   );
   return { kind: "ok", url, originalUrl, isDataRequest, addedLocale };
+}
+
+// Next 16.5 defers a Location-only redirect until after Proxy. Giving the
+// compiled config redirect a destination makes @next/routing terminate in
+// beforeMiddleware, while retaining its own matching, captures and conditions.
+// Leave Next's priority slash normalization on its existing path.
+export function routingPhases(
+  graph: ResolveRoutesParams["routes"],
+  resolve: typeof NextRouting.resolveRoutes,
+) {
+  const beforeMiddleware = graph.beforeMiddleware.map((rule) => {
+    const location = rule.headers?.Location ?? rule.headers?.location;
+    if (
+      !location ||
+      rule.destination ||
+      ![301, 302, 303, 307, 308].includes(rule.status ?? 0) ||
+      ("priority" in rule && rule.priority)
+    )
+      return rule;
+    return { ...rule, destination: location };
+  });
+  const hasConfigRedirect = beforeMiddleware.some((rule, i) => rule !== graph.beforeMiddleware[i]);
+  const routes = { ...graph, beforeMiddleware };
+  const configuredHeaders = beforeMiddleware.filter(
+    (rule) => rule.headers && !rule.status && !rule.destination,
+  );
+  return async (params: Omit<ResolveRoutesParams, "routes">) => {
+    let reachedProxy = false;
+    const result = await resolve({
+      ...params,
+      routes,
+      invokeMiddleware: (ctx) => {
+        reachedProxy = true;
+        return params.invokeMiddleware(ctx);
+      },
+    });
+    // applyDestination uses URLSearchParams.set and treats a fragment as
+    // query text. The expanded Location retains both the hash and duplicate
+    // keys. Restore those only for configured redirects that terminated
+    // before Proxy. Middleware owns its Location verbatim.
+    const location = result.resolvedHeaders?.get("location");
+    if (
+      hasConfigRedirect &&
+      !reachedProxy &&
+      result.redirect &&
+      location &&
+      ((location.startsWith("/") && !location.startsWith("//")) || /^https?:\/\//i.test(location))
+    ) {
+      const target = new URL(location, params.url);
+      if (result.redirect.url.origin === target.origin) {
+        const destinationKeys = new Set(target.searchParams.keys());
+        for (const [key, value] of params.url.searchParams) {
+          if (!destinationKeys.has(key)) target.searchParams.append(key, value);
+        }
+        return { ...result, redirect: { ...result.redirect, url: target } };
+      }
+    }
+    // bodySent drops the accumulated config headers. Replay just those
+    // rules, never user code, later routing phases or the original body.
+    if (result.middlewareResponded && configuredHeaders.length) {
+      const config = await resolve({
+        ...params,
+        pathnames: [],
+        requestBody: new ReadableStream({
+          start(c) {
+            c.close();
+          },
+        }),
+        routes: {
+          ...graph,
+          beforeMiddleware: configuredHeaders,
+          beforeFiles: [],
+          afterFiles: [],
+          dynamicRoutes: [],
+          onMatch: [],
+          fallback: [],
+        },
+        invokeMiddleware: async () => ({}),
+      });
+      return {
+        ...result,
+        resolvedHeaders: mergeHeaders(config.resolvedHeaders, result.resolvedHeaders),
+      };
+    }
+    return result;
+  };
 }
 
 // Post-resolution redirect handling, shared verbatim by both resolvers:
@@ -2160,7 +2496,7 @@ export function filterInternalQuery(
   query: Record<string, string | string[]> | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
-  const out: Record<string, string | string[]> = {};
+  const out: Record<string, string | string[]> = Object.create(null);
   for (const [k, v] of Object.entries(query)) {
     if (k.startsWith("nxtP") || k === "_rsc") continue;
     const values = Array.isArray(v) ? v : [v];
@@ -2202,11 +2538,65 @@ export function sanitizeRouteMatches(
     // oxlint-disable-next-line unicorn/prefer-string-starts-ends-with
     Object.values(matches).filter((value) => /^\$nxtP/.test(value)),
   );
-  if (unresolvedValues.size === 0) return matches;
-  const sanitized = Object.fromEntries(
-    Object.entries(matches).filter(([, value]) => !unresolvedValues.has(value)),
-  );
-  return Object.keys(sanitized).length > 0 ? sanitized : null;
+  const sanitized: Record<string, string> = Object.create(null);
+  let count = 0;
+  for (const [key, value] of Object.entries(matches)) {
+    if (unresolvedValues.size > 0 && unresolvedValues.has(value)) continue;
+    sanitized[key] = value;
+    count++;
+  }
+  return count > 0 || unresolvedValues.size === 0 ? sanitized : null;
+}
+
+export function mergeHeaders(
+  first: Headers | undefined,
+  second: Headers | undefined,
+): Headers | undefined {
+  if (!first && !second) return undefined;
+  const merged = new Headers(first);
+  if (second) {
+    for (const [key, value] of second) {
+      if (key.toLowerCase() === "set-cookie") continue;
+      merged.set(key, value);
+    }
+    for (const cookie of second.getSetCookie()) {
+      merged.append("set-cookie", cookie);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Work around `@next/routing`'s falsy check on `x-middleware-override-headers`:
+ * `NextResponse.next({ request: { headers: new Headers() } })` emits
+ * `x-middleware-override-headers: ""`, which `responseToMiddlewareResult` skips because `""` is
+ * falsy — leaving every original client header intact and copying `x-middleware-override-headers`
+ * onto both request and response headers.
+ *
+ * When the header is present and empty after trimming, clear `reqHeaders` here and return a
+ * header-only `Response` view with `x-middleware-override-headers` (and any `x-middleware-request-*`)
+ * removed so `responseToMiddlewareResult` still processes `x-middleware-next`, rewrites, redirects,
+ * cookies, and custom response headers without resurrecting client headers.
+ */
+export function prepareMiddlewareOverrideResponse(
+  response: Response,
+  reqHeaders: Headers,
+): Response {
+  const overrideHeader = response.headers.get("x-middleware-override-headers");
+  if (overrideHeader === null || overrideHeader.trim() !== "") {
+    return response;
+  }
+  for (const key of Array.from(reqHeaders.keys())) {
+    reqHeaders.delete(key);
+  }
+  const cleanHeaders = new Headers(response.headers);
+  cleanHeaders.delete("x-middleware-override-headers");
+  for (const key of Array.from(cleanHeaders.keys())) {
+    if (key.toLowerCase().startsWith("x-middleware-request-")) {
+      cleanHeaders.delete(key);
+    }
+  }
+  return new Response(null, { status: response.status, headers: cleanHeaders });
 }
 
 export function mergeInvocationQuery(
@@ -2214,14 +2604,21 @@ export function mergeInvocationQuery(
   targetQuery: Record<string, string | string[]> | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!resolvedQuery && !targetQuery) return undefined;
-  return filterInternalQuery({ ...resolvedQuery, ...targetQuery });
+  const combined: Record<string, string | string[]> = Object.create(null);
+  if (resolvedQuery) {
+    for (const [k, v] of Object.entries(resolvedQuery)) combined[k] = v;
+  }
+  if (targetQuery) {
+    for (const [k, v] of Object.entries(targetQuery)) combined[k] = v;
+  }
+  return filterInternalQuery(combined);
 }
 
 /** Read a URL's search params into the resolved-query record shape, collapsing repeated keys
  * into a string[]. Inverse of buildQueryString; both express the one query representation the
  * dispatch protocol (x-invoke-query) and Next's request contract use. */
 export function queryFromUrl(url: URL): Record<string, string | string[]> {
-  const query: Record<string, string | string[]> = {};
+  const query: Record<string, string | string[]> = Object.create(null);
   for (const [key, value] of url.searchParams) {
     const previous = query[key];
     query[key] =
@@ -2258,6 +2655,7 @@ export function restoreRepeatedRewriteQuery(
   requestUrl: URL,
   routes: ResolveRoutesParams["routes"],
   query: Record<string, string | string[]> | undefined,
+  targetPathname?: string,
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
 
@@ -2277,6 +2675,36 @@ export function restoreRepeatedRewriteQuery(
       continue;
     }
     if (!match) continue;
+
+    // Compiled :path* rewrites put the whole capture in one query value.
+    // Pages API handlers expect separate segments. Split before decoding so
+    // an encoded slash inside a segment remains part of that segment.
+    // A page rewrite with an explicit capture (e.g. /?capture=$1) needs
+    // the original scalar even when the source matches multiple segments.
+    // Do not reinterpret a same-named user query for a different destination
+    // or a conditional rule whose header/cookie conditions we cannot verify here.
+    const source =
+      (targetPathname === "/api" || targetPathname?.startsWith("/api/")) &&
+      !route.has?.length &&
+      !route.missing?.length &&
+      route.destination.split("?")[0] === targetPathname &&
+      "source" in route &&
+      typeof route.source === "string"
+        ? route.source
+        : "";
+    const queryTemplate = new URLSearchParams(route.destination.split("?")[1] ?? "");
+    for (const [, name] of source.matchAll(/:([A-Za-z0-9_]+)[*+](?=\/|$)/g)) {
+      if (!name) continue;
+      const ref = /^\$(\d+)$/.exec(queryTemplate.get(name) ?? "");
+      const raw = ref && match[Number(ref[1])];
+      if (!raw) continue;
+      try {
+        if (out[name] === decodeURIComponent(raw))
+          out[name] = raw.split("/").map(decodeURIComponent);
+      } catch {
+        // Keep the router's original value for malformed escapes.
+      }
+    }
 
     let destination = route.destination;
     for (let index = 1; index < match.length; index++) {
@@ -2321,11 +2749,10 @@ export function stripAddedLocale(pathname: string, addedLocale: string | null | 
 /**
  * Derive the internal handler-invocation target for a resolved route. Returns
  * invokePath (path+query string, locale-stripped) only when it differs from the
- * public request URL, and the merged invocation query record. RSC and Pages-data
- * requests intentionally get NO invokePath: their flight/JSON rendering already
- * resolved the right handler+params, and the client reconciles rewrites via the
- * x-nextjs-rewritten-path/-query (App) or x-nextjs-rewrite (Pages) response
- * headers instead. CALLED BY BOTH RESOLVERS (pool-server/resolve.ts Phase 1,
+ * public request URL, and the merged invocation query record. Dynamic Flight needs the
+ * concrete rewrite path for requestMeta.resolvedPathname as well as the client
+ * rewrite signals. Pages data requests keep their JSON transport path.
+ * CALLED BY BOTH RESOLVERS (pool-server/resolve.ts Phase 1,
  * routing-service/handler.ts Phase 2) — there is deliberately no second copy to
  * keep in lockstep; the pool used to carry one and it is what made the rewrite
  * query semantics driftable. Don't reintroduce a private copy in either tier.
@@ -2347,15 +2774,38 @@ export function computeRewriteInvocation(args: {
     args.originalUrl,
     args.routes,
     mergeInvocationQuery(args.resolvedQuery, args.invocationTarget?.query),
+    args.invocationTarget?.pathname ?? args.resolvedPathname,
   );
   let invokePath: string | undefined;
-  const targetPathRaw = args.invocationTarget?.pathname ?? args.resolvedPathname;
+  // For Flight the resolved output can be a template or a transport artifact.
+  // Only an explicit target can replace the public path. A proxy adding /en to
+  // /one/two leaves BOTH paths matching /[locale]/[...pages] with different params.
+  const targetPathRaw =
+    args.invocationTarget?.pathname ?? (args.isRscRequest ? undefined : args.resolvedPathname);
   // An unmatched optional catch-all is represented internally as `/$nxtP<param>`.
   // It is a routing sentinel, never a handler URL.
   const hasUnresolvedDynamicSentinel =
     targetPathRaw?.includes("$nxtP") || /%24nxtP/i.test(targetPathRaw ?? "");
-  if (targetPathRaw && !hasUnresolvedDynamicSentinel && !args.isRscRequest && !args.isDataRequest) {
+  if (targetPathRaw && !hasUnresolvedDynamicSentinel && !args.isDataRequest) {
     const targetPath = stripAddedLocale(targetPathRaw, args.addedLocale);
+    if (args.isRscRequest) {
+      // Interception markers select a parallel branch. Binding its internal
+      // destination as the URL leaks the marker into params (e.g. "(.)x"
+      // for /x/y/z/item). Only the output template identifies the branch,
+      // since a literal parameter may also start with marker text.
+      const intercepted = /\/\(\.{1,3}\)/.test(args.resolvedPathname ?? "");
+      // Static outputs need no param binding. Keep their existing invocation
+      // semantics. Query changes already travel separately through requestMeta.query.
+      return {
+        invokePath:
+          !intercepted &&
+          args.resolvedPathname?.includes("[") &&
+          targetPath !== args.originalUrl.pathname
+            ? targetPath
+            : undefined,
+        invocationQuery,
+      };
+    }
     const qs = buildQueryString(invocationQuery);
     const candidate = targetPath + qs;
     if (candidate !== args.originalUrl.pathname + args.originalUrl.search) invokePath = candidate;
@@ -2532,7 +2982,13 @@ export function localeAlignedRouteParamPathname(
 // have stopped the next reviewer from checking.)
 // Throws (→ 400 at the call site) when the Host header is not a bare authority.
 export function parseRequestUrl(target: string, hostHeader: string | undefined): URL {
-  const base = new URL(`http://${hostHeader ?? "localhost"}`);
+  const rawHost = hostHeader ?? "localhost";
+  // A Host header with `/` or `\` (e.g. "example.com/" or "example.com\\") parses with
+  // `base.pathname === "/"` under WHATWG URL normalization, so reject slashes explicitly.
+  if (/[/\\]/.test(rawHost)) {
+    throw new Error("malformed Host header");
+  }
+  const base = new URL(`http://${rawHost}`);
   // A Host carrying a path/query/fragment/userinfo ("foo/bar", "user@evil") is a
   // malformed authority: splicing it would inject attacker-controlled path segments.
   // Reject rather than guess.
@@ -2797,7 +3253,9 @@ export function grantsSharedCacheFreshness(cacheControl: string): boolean {
 }
 
 export {
+  enforceSharedCachePolicyHeaders,
   hasUnqualifiedCacheControlDirective,
   parseCacheControlDirectives,
+  SHARED_CACHE_ALTERNATE_HEADERS,
   type CacheControlDirective,
 } from "./cache-control.js";

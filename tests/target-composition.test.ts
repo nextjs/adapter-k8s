@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { cacheInstanceName } from "../src/cli/provision-cache.js";
 import {
   compileTarget,
   defineClusterComponent,
@@ -111,7 +112,12 @@ function nginxTelemetrySource(
 describe("Kubernetes target composition", () => {
   describe.each(["owned", "shared"] as const)("%s Gateway request timeouts", (kind) => {
     function exposure(requestTimeout?: string) {
-      const options = { className: "eg", hosts, ingressSources: envoySources, requestTimeout };
+      const options = {
+        className: "eg",
+        hosts,
+        ingressSources: envoySources,
+        ...(requestTimeout !== undefined ? { requestTimeout } : {}),
+      };
       return kind === "owned"
         ? gatewayApiExposure(options)
         : httpRouteExposure({ ...options, parentRefs: [{ name: "shared", namespace: "network" }] });
@@ -133,8 +139,8 @@ describe("Kubernetes target composition", () => {
       const streaming = compile("0s", native);
       const route = (compiled: ReturnType<typeof compile>) =>
         compiled.plan.operations.resources.objects.find((object) => object.kind === "HTTPRoute")!;
-      const before = route(baseline).body.spec as { rules: Record<string, unknown>[] };
-      const after = route(streaming).body.spec as { rules: Record<string, unknown>[] };
+      const before = route(baseline).body!.spec as { rules: Record<string, unknown>[] };
+      const after = route(streaming).body!.spec as { rules: Record<string, unknown>[] };
       expect(before.rules[0]).not.toHaveProperty("timeouts");
       expect(after.rules).toEqual(
         before.rules.map((rule) => ({ ...rule, timeouts: { request: "0s" } })),
@@ -178,7 +184,7 @@ describe("Kubernetes target composition", () => {
       const route = compiled.plan.operations.resources.objects.find(
         (object) => object.kind === "HTTPRoute",
       )!;
-      expect(route.body.spec).toMatchObject({ rules: [{ timeouts: { request: "0s" } }] });
+      expect(route.body!.spec).toMatchObject({ rules: [{ timeouts: { request: "0s" } }] });
     });
 
     it.each(["", "-1s", "0.5s", "1d", "1us", "100000s", "1s1s1s1s1s", "1s\n", " 1s", 0, null])(
@@ -189,24 +195,12 @@ describe("Kubernetes target composition", () => {
     );
   });
 
-  it("rejects invalid GCP routing registration resource names at build time", () => {
-    const target = defineTarget({
-      cluster: gkeCluster({ projectId: "sample-project", region: "us-central1" }),
-      exposure: gatewayApiExposure({ className: "gke-l7-global-external-managed", hosts }),
-      routing: gkeNativeRouting({ extensionName: "Not Valid", addressName: "9-invalid" }),
-    });
+  it("rejects invalid GCP routing registration resource names eagerly", () => {
+    expect(() =>
+      gkeNativeRouting({ extensionName: "Not Valid", addressName: "9-invalid" }),
+    ).toThrow(/traffic extension name/i);
 
-    const gkeContext = context({
-      infrastructure: { projectId: "sample-project", region: "us-central1" },
-    });
-    expect(() => compileTarget(target, gkeContext)).toThrow(/traffic extension name/i);
-
-    const invalidAddress = defineTarget({
-      cluster: gkeCluster({ projectId: "sample-project", region: "us-central1" }),
-      exposure: gatewayApiExposure({ className: "gke-l7-global-external-managed", hosts }),
-      routing: gkeNativeRouting({ addressName: "9-invalid" }),
-    });
-    expect(() => compileTarget(invalidAddress, gkeContext)).toThrow(/global address name/i);
+    expect(() => gkeNativeRouting({ addressName: "9-invalid" })).toThrow(/global address name/i);
   });
 
   it("rejects GKE routing coordinates disconnected from controller-owned resources", () => {
@@ -310,6 +304,55 @@ describe("Kubernetes target composition", () => {
     );
   });
 
+  it.each([undefined, "adapter-k8s.dev/lab-gateway", "example.org/edge/tenant-A"])(
+    "pins both Envoy policy checks to controller %s",
+    (controllerName) => {
+      const compiled = compileTarget(
+        defineTarget({
+          cluster: kubernetesCluster(),
+          exposure: gatewayApiExposure({ className: "lab", hosts }),
+          routing: envoyNativeRouting({
+            gatewayClassName: "lab",
+            ...(controllerName === undefined ? {} : { controllerName }),
+          }),
+        }),
+        context(),
+      );
+      const checks = compiled.plan.operations.resources.readiness.flatMap((check) =>
+        check.kind === "kubernetes-condition" && check.conditionsAt.kind === "ancestors"
+          ? [[check.object.resource, check.conditionsAt.controllerName]]
+          : [],
+      );
+      const expected = controllerName ?? "gateway.envoyproxy.io/gatewayclass-controller";
+      expect(checks.sort()).toEqual([
+        ["clienttrafficpolicies", expected],
+        ["envoyextensionpolicies", expected],
+      ]);
+      expect(compiled.plan.operations.routing.dataplane).toMatchObject({
+        readiness: [
+          expect.objectContaining({
+            conditionsAt: { kind: "ancestors", controllerName: expected },
+          }),
+        ],
+      });
+    },
+  );
+
+  it.each([
+    "",
+    "missing-domain",
+    "Bad.domain/path",
+    "eg.example/",
+    "eg.example/a b",
+    "eg.example/x\n",
+    "a/" + "x".repeat(252),
+    null,
+  ])("rejects invalid Envoy controller name %j", (controllerName) => {
+    expect(() => envoyNativeRouting({ controllerName: controllerName as string })).toThrow(
+      /controllerName/,
+    );
+  });
+
   it("changes target identity when exposure or routing composition changes", () => {
     const manual = compileTarget(
       defineTarget({
@@ -352,7 +395,7 @@ describe("Kubernetes target composition", () => {
       const route = compiled.plan.operations.resources.objects.find(
         (object) => object.kind === "HTTPRoute",
       );
-      expect((route?.body.spec as any)?.rules).toEqual([
+      expect((route?.body?.spec as any)?.rules).toEqual([
         {
           matches: [
             {
@@ -379,7 +422,7 @@ describe("Kubernetes target composition", () => {
       const policy = compiled.plan.operations.resources.objects.find(
         (object) => object.kind === "EnvoyExtensionPolicy",
       );
-      expect((policy?.body.spec as any)?.targetRefs).toEqual([
+      expect((policy?.body?.spec as any)?.targetRefs).toEqual([
         { group: "gateway.networking.k8s.io", kind: "HTTPRoute", name: route?.metadata.name },
       ]);
     },
@@ -399,8 +442,8 @@ describe("Kubernetes target composition", () => {
     expect(route?.apiVersion).toBe("gateway.networking.k8s.io/v1");
     expect(route?.resource).toBe("httproutes");
     expect(JSON.stringify(route?.body)).toContain('"name":"test-app-origin"');
-    expect((route!.body.spec as any).rules).toHaveLength(1);
-    expect((route!.body.spec as any).rules[0].timeouts).toBeUndefined();
+    expect((route!.body!.spec as any).rules).toHaveLength(1);
+    expect((route!.body!.spec as any).rules[0].timeouts).toBeUndefined();
     expect(JSON.stringify(route?.body)).not.toContain("x-upstream-pool");
     expect(compiled.plan.requirements.kubernetes.resources).toContainEqual({
       apiVersion: "gateway.networking.k8s.io/v1",
@@ -443,7 +486,7 @@ describe("Kubernetes target composition", () => {
         context({ pools: orderedPools, defaultPool: "p00" }),
       ).plan.operations.resources.objects.find((object) => object.kind === "HTTPRoute")!;
     const route = compile(pools);
-    const rules = (route.body.spec as any).rules;
+    const rules = (route.body!.spec as any).rules;
     expect(rules).toHaveLength(16);
     expect(rules.slice(0, -1).map((rule: any) => rule.matches[0].headers[0].value)).toEqual(
       pools.slice(1, 16),
@@ -534,7 +577,7 @@ describe("Kubernetes target composition", () => {
     );
     expect(routes).toHaveLength(2);
     const redirect = routes.find((route) => route.metadata.name === "test-app-http-redirect")!;
-    expect(redirect.body.spec).toMatchObject({
+    expect(redirect.body!.spec).toMatchObject({
       rules: [{ filters: [{ type: "RequestRedirect" }] }],
     });
     expect(JSON.stringify(redirect.body)).not.toContain("timeouts");
@@ -1524,11 +1567,17 @@ describe("Kubernetes target composition", () => {
       }),
     );
 
+    const expectedCacheName = cacheInstanceName("test-app", {
+      projectId: "sample-project",
+      clusterName: "test-app-cluster",
+      namespace: "apps",
+      releaseName: "test-app",
+    });
     expect(compiled.plan.operations.cache).toEqual({
       kind: "gcp-memorystore",
       projectId: "sample-project",
       region: "europe-west1",
-      name: "test-app-cache",
+      name: expectedCacheName,
       network: "default",
       sizeGb: 5,
       tier: "STANDARD_HA",
@@ -1538,8 +1587,31 @@ describe("Kubernetes target composition", () => {
       kind: "gcp-memorystore",
       projectId: "sample-project",
       region: "europe-west1",
-      name: "test-app-cache",
+      name: expectedCacheName,
     });
+
+    // Different namespace in the same GCP project + cluster must get a distinct instance name.
+    const otherNamespace = compileTarget(
+      defineTarget({
+        cluster: gkeCluster(),
+        exposure: manualExposure({ hosts }),
+      }),
+      context({
+        namespace: "other-ns",
+        infrastructure: { projectId: "sample-project", region: "us-central1" },
+        cache: {
+          kind: "managed",
+          region: "europe-west1",
+          sizeGb: 5,
+          tier: "STANDARD_HA",
+          auth: true,
+        },
+      }),
+    );
+    expect(otherNamespace.plan.operations.cache.kind).toBe("gcp-memorystore");
+    if (otherNamespace.plan.operations.cache.kind === "gcp-memorystore") {
+      expect(otherNamespace.plan.operations.cache.name).not.toBe(expectedCacheName);
+    }
   });
 
   it("rejects managed-cache intent when no target component declares provisioning", () => {
@@ -1798,8 +1870,12 @@ describe("open build-time hooks", () => {
       }),
       build(ctx) {
         const result = portableRouting().build(ctx);
+        if (result.plan.protocol !== "pool-local-v1" || result.routingTier.enabled) {
+          throw new Error("expected pool-local-v1");
+        }
         return {
           ...result,
+          routingTier: result.routingTier,
           plan: {
             ...result.plan,
             dataplane: {

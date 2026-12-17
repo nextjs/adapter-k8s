@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { assertSafeBuildId, assertSafeReleaseName, escapeHelmActions } from "./utils.js";
+import {
+  assertSafeBuildId,
+  assertSafeReleaseName,
+  escapeHelmActions,
+  renderJobModeReconcilerKeepEntries,
+} from "./utils.js";
 import {
   RETENTION_MAX_BYTES,
   inventorySignature,
@@ -31,11 +36,11 @@ kind: ConfigMap
 metadata:
   name: ${retentionName(release, inventory.buildId)}
   labels:
-    app.kubernetes.io/name: ${release}
+    app.kubernetes.io/name: "${release}"
     app.kubernetes.io/component: retained-build-inventory
   annotations:
     helm.sh/resource-policy: keep
-immutable: true
+${renderJobModeReconcilerKeepEntries("    ")}immutable: true
 data:
   inventory.json: ${escapeHelmActions(JSON.stringify(data))}
   signature: ${JSON.stringify(inventorySignature(data, secret))}

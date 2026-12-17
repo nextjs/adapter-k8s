@@ -133,6 +133,18 @@ export async function resolveRegistryDigestAny(
 ): Promise<string | null> {
   const safePlatform = parseTargetPlatform(platform, "registry digest target platform");
   const [targetOs, targetArch, targetVariant] = safePlatform.split("/");
+  // OCI images built for linux/arm64 (including node:24-slim and Buildx/BuildKit output)
+  // commonly report `variant: "v8"` (and some tools emit `""`), while `SUPPORTED_TARGET_PLATFORMS`
+  // spells the platform `"linux/arm64"` with no variant suffix. Normalize implicit arm64/v8 and
+  // empty variants on the candidate while still rejecting genuinely different variants (e.g. v7).
+  const normalizeCandidateVariant = (
+    arch: string | undefined,
+    variant: string | undefined,
+  ): string | undefined => {
+    if (!variant) return undefined;
+    if (arch === "arm64" && variant === "v8") return undefined;
+    return variant;
+  };
   const matches = (candidate: {
     os?: string | undefined;
     architecture?: string | undefined;
@@ -140,7 +152,8 @@ export async function resolveRegistryDigestAny(
   }) =>
     candidate.os === targetOs &&
     candidate.architecture === targetArch &&
-    (candidate.variant ?? undefined) === (targetVariant ?? undefined);
+    normalizeCandidateVariant(candidate.architecture, candidate.variant) ===
+      (targetVariant ?? undefined);
 
   const craneManifest = await execCapture("crane", ["manifest", imageRef], {
     timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -158,8 +171,18 @@ export async function resolveRegistryDigestAny(
         return child?.digest && DIGEST_RE.test(child.digest) ? child.digest : null;
       }
 
-      // A single-image manifest has no platform field. Its config is the authoritative OS/arch.
-      const config = await execCapture("crane", ["config", imageRef], {
+      // A single-image manifest has no platform field. Resolve the immutable digest FIRST and
+      // inspect config against `<repo>@<digest>` so a mutable-tag retag between calls cannot
+      // verify one image's platform and pin another image's digest.
+      const digest = await execCapture("crane", ["digest", imageRef], {
+        timeoutMs: EXEC_TIMEOUTS.kubectl,
+      }).catch(() => null);
+      const value = digest?.stdout.trim() ?? "";
+      if (digest?.exitCode !== 0 || !DIGEST_RE.test(value)) return null;
+      const colon = imageRef.lastIndexOf(":");
+      const slash = imageRef.lastIndexOf("/");
+      const repo = colon > slash ? imageRef.slice(0, colon) : imageRef;
+      const config = await execCapture("crane", ["config", `${repo}@${value}`], {
         timeoutMs: EXEC_TIMEOUTS.kubectl,
       }).catch(() => null);
       if (config?.exitCode !== 0) return null;
@@ -168,12 +191,7 @@ export async function resolveRegistryDigestAny(
         architecture?: string;
         variant?: string;
       };
-      if (!matches(imageConfig)) return null;
-      const digest = await execCapture("crane", ["digest", imageRef], {
-        timeoutMs: EXEC_TIMEOUTS.kubectl,
-      }).catch(() => null);
-      const value = digest?.stdout.trim() ?? "";
-      return digest?.exitCode === 0 && DIGEST_RE.test(value) ? value : null;
+      return matches(imageConfig) ? value : null;
     } catch {
       // Malformed output is not proof of a platform; try the next independent probe.
     }
@@ -312,8 +330,8 @@ export async function resolveRegistryDigest(
       `--project=${projectId}`,
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  if (res.exitCode !== 0) return null;
+  ).catch(() => null);
+  if (!res || res.exitCode !== 0) return null;
   const digest = res.stdout.trim();
   // Validated at the point of consumption: this string reaches a helm --set and then the pod
   // spec's image reference.
@@ -344,8 +362,8 @@ export async function resolveImageDigest(
       imageRef,
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  if (res.exitCode !== 0) return null;
+  ).catch(() => null);
+  if (!res || res.exitCode !== 0) return null;
   const [reportedPlatform, ...digestLines] = res.stdout.split("\n");
   if (reportedPlatform?.trim() !== safePlatform) return null;
   // The repository is the reference without its tag — `registry/host/repo:tag` → `…/repo`.

@@ -1,5 +1,5 @@
 import { prepareRetention } from "./retention.js";
-import { protectRetentionBuild } from "./retention-expiry.js";
+import { protectRetentionBuild, syncRetentionCleanupScaleTargets } from "./retention-expiry.js";
 // src/cutover/run.ts
 // GitOps PR2: the cutover/promotion orchestrators, extracted from src/cli/deploy.ts step 7
 // (runCutover) and src/cli/rollback.ts steps 1-5 (runRevert). No TTY, no readline, no
@@ -14,6 +14,7 @@ import { waitForCompositionPlanReadiness } from "../cli/composition-plan.js";
 import {
   assertSafeBuildId,
   assertSafeImageRegistry,
+  poolResourceNames,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
 import { routeExtJobName } from "../emit/templates/route-ext-update-job.js";
@@ -23,11 +24,13 @@ import {
   poolRolloutWaitBudget,
   waitPoolRollouts,
   waitRoutingRollout,
+  confirmRoutingReady,
   waitRouteExtJob,
   waitPolicyAccepted,
   waitPreviousBuildServing,
   waitReadyCapacity,
   warmUpHpas,
+  recoverWarmedHpas,
   type GateContext,
 } from "./gates.js";
 import {
@@ -50,6 +53,46 @@ import {
   type CutoverInputs,
   type RevertInputs,
 } from "./inputs.js";
+
+// The previous target is still serving during Helm sync. Only arm the
+// controller once the new generation is durable. Compare the generation too:
+// rolling back and forward during CDN invalidation can restore the same pair.
+async function cleanupStillCurrent(
+  inputs: Pick<CutoverInputs, "projectDir" | "releaseName" | "namespace" | "state">,
+  active: string,
+  standby: string | null,
+): Promise<boolean> {
+  const { projectDir, releaseName, namespace, state } = inputs;
+  let committed: AdapterState | null;
+  try {
+    committed = await readState(projectDir, releaseName, { namespace, clusterOnly: true });
+  } catch (error) {
+    if (!(error instanceof StateUnavailableError)) throw error;
+    console.warn("  ! Cannot confirm committed standby assignment. Leaving capacity unchanged.");
+    return false;
+  }
+  if (
+    committed?.buildId !== active ||
+    committed.previousBuildId !== standby ||
+    committed.generation !== (state?.generation ?? 0) + 1
+  ) {
+    console.warn("  ! Standby assignment changed after cutover. Skipping stale cleanup.");
+    return false;
+  }
+  return true;
+}
+
+async function armStandbyCleanup(
+  { releaseName, namespace }: Pick<CutoverInputs, "releaseName" | "namespace">,
+  scaleTargets: string[],
+) {
+  const status = await syncRetentionCleanupScaleTargets({ releaseName, namespace, scaleTargets });
+  if (status !== "patched") {
+    console.warn(
+      "  ! Could not schedule expired standby cleanup. Standby replicas may remain running until the next deployment.",
+    );
+  }
+}
 
 /**
  * The zero-downtime cutover (deploy step 7): Phase D gate battery, then Phase E promotion.
@@ -101,129 +144,161 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     deps,
   };
 
-  // Fence any old expiry job before this build's readiness checks can pass.
-  try {
-    await protectRetentionBuild(releaseName, namespace, buildId, pools);
-  } catch (error) {
-    await deps.restoreEdgeToPreviousBuild();
-    throw error;
-  }
-  // D1. Wait for the new build's pool Deployments to be ready (7a).
-  await waitPoolRollouts(ctx);
-
-  // D2. Verify the routing service (ext_proc edge) actually rolls out (7a-bis).
-  if (inputs.hasRoutingTier) await waitRoutingRollout(ctx);
-
-  // D3. The traffic extension is part of the middleware security boundary. Reconcile and
-  // verify it while the active Services still select the previous build; never cut traffic
-  // and call the deploy successful with a missing/incomplete ext_proc backend.
-  if (inputs.hasRouteExtJob) {
-    await waitRouteExtJob(ctx, routeExtJobName(releaseName, buildId));
-  }
-
-  // D4-D5. The SAME boundary, for providers that register ext_proc in-cluster.
-  if (inputs.hasEnvoyExtensionPolicy) {
-    await waitPolicyAccepted(ctx);
-  }
-
-  if (compositionSnapshot) {
-    console.log("  → Verifying composition-plan readiness...");
-    try {
-      await waitForCompositionPlanReadiness(compositionSnapshot.plan);
-    } catch (error) {
-      const edge = await deps.restoreEdgeToPreviousBuild();
-      throw new Error(
-        [
-          `Composition-plan readiness failed; refusing traffic cutover: ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-          ...deps.edgeStatusLines(edge),
-        ].join("\n"),
-      );
-    }
-    console.log("  → Composition-plan resources are ready ✓");
-  }
-
-  // D6 (7a-ter). N64/N67/S18: match the outgoing build's capacity under temporarily lifted
-  // HPA bounds; restoreWarmedHpas puts the chart's bounds back on EVERY exit path.
-  const { capacityTargets, restoreWarmedHpas } = await warmUpHpas(
-    ctx,
-    pools,
-    previousReplicasByPool,
-  );
-
-  // D7 (7b). Per-pool /readyz capacity gate with failure diagnostics.
-  await waitReadyCapacity(ctx, capacityTargets, restoreWarmedHpas);
-
-  // The readiness gates can take minutes. A second deploy may have committed during that window,
-  // making this function's `previousBuildId` and state generation stale even when deploy re-read
-  // them immediately before Helm. Check again at the last read-only point before selector
-  // mutation; otherwise the later CAS failure reports an error only after traffic has already
-  // moved to an unrecorded build.
-  try {
-    const latestState = await readState(projectDir, releaseName, {
-      namespace,
-      clusterOnly: stateStore === "cluster-only",
-    });
-    const changed = state
-      ? !latestState ||
-        latestState.buildId !== state.buildId ||
-        (latestState.generation ?? 0) !== (state.generation ?? 0)
-      : latestState !== null;
-    if (changed) {
-      throw new Error(
-        `deploy state changed while build ${buildId} was becoming ready ` +
-          `(expected ${state?.buildId ?? "no committed build"} generation ${state?.generation ?? 0}, ` +
-          `found ${latestState?.buildId ?? "no committed build"} generation ` +
-          `${latestState?.generation ?? 0})`,
-      );
-    }
-  } catch (error) {
-    if (!state && previousBuildId && error instanceof StateUnavailableError) {
-      // Deploy recovered `previousBuildId` from the live Service selectors because committed
-      // state was unavailable. Requiring that same unavailable store here would make repair
-      // impossible. E1 reads every selector again and now verifies it still names this recovered
-      // build before applying any patch, which is the authoritative concurrency check on this
-      // recovery path.
-      console.warn(
-        `  ! Deploy state remains unavailable immediately before cutover; verifying the ` +
-          `recovered build against every live Service selector instead.`,
-      );
-    } else {
-      const edge = await deps.restoreEdgeToPreviousBuild();
-      await restoreWarmedHpas();
-      throw new Error(
-        [
-          `Committed deploy state could not be revalidated immediately before traffic cutover; ` +
-            `refusing to patch Service selectors: ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-          ...deps.edgeStatusLines(edge),
-        ].join("\n"),
-      );
-    }
-  }
-
+  let restoreWarmedHpas: () => Promise<void> = async () => {};
   let retainPrevious: Awaited<ReturnType<typeof prepareRetention>> = null;
-  try {
-    retainPrevious = await prepareRetention(releaseName, namespace, buildId, previousBuildId);
-  } catch (error) {
-    await deps.restoreEdgeToPreviousBuild();
-    await restoreWarmedHpas();
-    throw error;
-  }
+  const checkRetention = inputs.hasRetentionCleanup !== false;
 
-  // E1 (7c). Cut traffic over: patch each active Service selector to the new build.
-  await switchTrafficToNewBuild({
-    projectId: inputs.projectId,
-    releaseName,
-    namespace,
-    safeBuildId,
-    expectedCurrentBuildId: previousBuildId,
-    pools,
-    hasPortableOrigin,
-    defaultPool,
-    deps,
-    restoreWarmedHpas,
-  });
+  if (inputs.selectorsAlreadySwitched) {
+    // A retried cutover Job discovered that every active Service selector already points at
+    // `buildId` (a prior attempt switched traffic and exited before committing state). Skip
+    // pre-switch gates and selector patching so we never revert the edge or fail the
+    // concurrent-selector check while completing durability (E2) and cleanup (E4–E6).
+    console.log(
+      `  → Active Service selectors already point at build "${buildId}"; resuming post-cutover state commit and cleanup...`,
+    );
+    deps.onTrafficSwitched?.();
+    restoreWarmedHpas = () => recoverWarmedHpas(releaseName, namespace, buildId, pools);
+    if (checkRetention) {
+      retainPrevious = await prepareRetention(
+        releaseName,
+        namespace,
+        buildId,
+        previousBuildId,
+        "resume",
+      );
+    }
+  } else {
+    // A first Job install has no previous build or expiry job to fence. Its
+    // default chart also has no retention controller to manage pool annotations.
+    const firstInstall = stateStore === "cluster-only" && !state && !previousBuildId;
+    try {
+      if (checkRetention && !firstInstall)
+        await protectRetentionBuild(releaseName, namespace, buildId, pools);
+    } catch (error) {
+      await deps.restoreEdgeToPreviousBuild();
+      throw error;
+    }
+    // D1. Wait for the new build's pool Deployments to be ready (7a).
+    await waitPoolRollouts(ctx, pools);
+
+    // D2. Verify the routing service (ext_proc edge) actually rolls out (7a-bis).
+    if (inputs.hasRoutingTier) await waitRoutingRollout(ctx);
+
+    // D3. The traffic extension is part of the middleware security boundary. Reconcile and
+    // verify it while the active Services still select the previous build; never cut traffic
+    // and call the deploy successful with a missing/incomplete ext_proc backend.
+    if (inputs.hasRouteExtJob) {
+      await waitRouteExtJob(ctx, routeExtJobName(releaseName, buildId));
+    }
+
+    // D4-D5. The SAME boundary, for providers that register ext_proc in-cluster.
+    if (inputs.hasEnvoyExtensionPolicy) {
+      await waitPolicyAccepted(ctx);
+    }
+
+    if (compositionSnapshot) {
+      console.log("  → Verifying composition-plan readiness...");
+      try {
+        await waitForCompositionPlanReadiness(compositionSnapshot.plan);
+      } catch (error) {
+        const edge = await deps.restoreEdgeToPreviousBuild();
+        throw new Error(
+          [
+            `Composition-plan readiness failed; refusing traffic cutover: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+            ...deps.edgeStatusLines(edge),
+          ].join("\n"),
+        );
+      }
+      console.log("  → Composition-plan resources are ready ✓");
+    }
+
+    // D6 (7a-ter). N64/N67/S18: match the outgoing build's capacity under temporarily lifted
+    // HPA bounds; restoreWarmedHpas puts the chart's bounds back on EVERY exit path.
+    const warmup = await warmUpHpas(ctx, pools, previousReplicasByPool);
+    restoreWarmedHpas = warmup.restoreWarmedHpas;
+
+    // D7 (7b). Per-pool /readyz capacity gate with failure diagnostics.
+    await waitReadyCapacity(ctx, warmup.capacityTargets, restoreWarmedHpas);
+
+    // The readiness gates can take minutes. A second deploy may have committed during that window,
+    // making this function's `previousBuildId` and state generation stale even when deploy re-read
+    // them immediately before Helm. Check again at the last read-only point before selector
+    // mutation; otherwise the later CAS failure reports an error only after traffic has already
+    // moved to an unrecorded build.
+    try {
+      const latestState = await readState(projectDir, releaseName, {
+        namespace,
+        clusterOnly: stateStore === "cluster-only",
+      });
+      const changed = state
+        ? !latestState ||
+          latestState.buildId !== state.buildId ||
+          (latestState.generation ?? 0) !== (state.generation ?? 0)
+        : latestState !== null;
+      if (changed) {
+        throw new Error(
+          `deploy state changed while build ${buildId} was becoming ready ` +
+            `(expected ${state?.buildId ?? "no committed build"} generation ${state?.generation ?? 0}, ` +
+            `found ${latestState?.buildId ?? "no committed build"} generation ` +
+            `${latestState?.generation ?? 0})`,
+        );
+      }
+    } catch (error) {
+      if (!state && previousBuildId && error instanceof StateUnavailableError) {
+        // Deploy recovered `previousBuildId` from the live Service selectors because committed
+        // state was unavailable. Requiring that same unavailable store here would make repair
+        // impossible. E1 reads every selector again and now verifies it still names this recovered
+        // build before applying any patch, which is the authoritative concurrency check on this
+        // recovery path.
+        console.warn(
+          `  ! Deploy state remains unavailable immediately before cutover; verifying the ` +
+            `recovered build against every live Service selector instead.`,
+        );
+      } else {
+        const edge = await deps.restoreEdgeToPreviousBuild();
+        await restoreWarmedHpas();
+        throw new Error(
+          [
+            `Committed deploy state could not be revalidated immediately before traffic cutover; ` +
+              `refusing to patch Service selectors: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+            ...deps.edgeStatusLines(edge),
+          ].join("\n"),
+        );
+      }
+    }
+
+    try {
+      if (checkRetention)
+        retainPrevious = await prepareRetention(releaseName, namespace, buildId, previousBuildId);
+    } catch (error) {
+      await deps.restoreEdgeToPreviousBuild();
+      await restoreWarmedHpas();
+      throw error;
+    }
+
+    // E1 (7c). Cut traffic over: patch each active Service selector to the new build.
+    await switchTrafficToNewBuild({
+      confirmRouting: inputs.hasRoutingTier
+        ? () => confirmRoutingReady(releaseName, namespace, safeBuildId)
+        : undefined,
+      projectId: inputs.projectId,
+      releaseName,
+      namespace,
+      safeBuildId,
+      expectedCurrentBuildId: previousBuildId,
+      pools,
+      hasPortableOrigin,
+      defaultPool,
+      deps,
+      restoreWarmedHpas,
+    });
+    // Active Service selectors now route production traffic to the new build. Notify the
+    // caller immediately so no post-cutover failure (state commit, HPA restoration, retention
+    // finalization, CDN invalidation, or GC) can poison-pill a live serving build.
+    deps.onTrafficSwitched?.();
+  }
 
   // E2 (7d). Commit deploy state IMMEDIATELY after the confirmed cutover — before anything
   // else post-switch. Every extra step between the selector patch and this write is a
@@ -289,12 +364,23 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     // as ABSENT, not as an empty topology: recordedBuildPools rejects [] as malformed on
     // the next read, and there is nothing for rollback to target anyway.
     const recordablePreviousBuildId = previousPools.length > 0 ? previousBuildId : undefined;
+    const previousScaling = recordablePreviousBuildId
+      ? state?.poolScaling?.[recordablePreviousBuildId]
+      : undefined;
+    const poolScaling = {
+      ...(recordablePreviousBuildId && previousScaling
+        ? { [recordablePreviousBuildId]: previousScaling }
+        : {}),
+      ...(inputs.scaling ? { [buildId]: inputs.scaling } : {}),
+    };
     await writeState(
       projectDir,
       {
         buildId,
         previousBuildId,
         cdnTags,
+        cdnInvalidationEnabled: !compositionSnapshot && inputs.cdnEnabled,
+        ...(Object.keys(poolScaling).length ? { poolScaling } : {}),
         ...(Object.keys(routingImageDigests).length > 0 ? { routingImageDigests } : {}),
         poolTopologies: {
           ...(recordablePreviousBuildId ? { [recordablePreviousBuildId]: [...previousPools] } : {}),
@@ -370,7 +456,9 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
         buildId: previousBuildId ?? undefined,
         // M13: the tag recorded when the OUTGOING build deployed — never re-derived
         // here. Absent (pre-recording state) → cdn-invalidate purges --path=/*.
+        invalidationEnabled: inputs.cdnEnabled,
         recordedTag: previousBuildId ? state?.cdnTags?.[previousBuildId] : undefined,
+        ...(stateStore === "cluster-only" ? { useRestApi: true } : {}),
         run: execCapture,
         log: (m) => console.log(m),
       });
@@ -388,8 +476,20 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     return;
   }
 
+  // A newer promotion can land during projection or CDN invalidation. Do not
+  // retire the new serving build using a stale standby assignment.
+  const stillCurrent = () => cleanupStillCurrent(inputs, buildId, previousBuildId);
+  if (retainPrevious && previousBuildId) {
+    if (!(await stillCurrent())) return;
+    await armStandbyCleanup(
+      inputs,
+      previousPools.map((pool) => poolResourceNames(releaseName, pool, previousBuildId).deployment),
+    );
+  }
+
   // E5 (7f). Park the rollback target at zero, or one standby replica for retention.
   await scaleDownPreviousBuild({
+    stillCurrent,
     releaseName,
     namespace,
     buildId,
@@ -400,7 +500,9 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
 
   // E6 (7g). GC superseded builds, retained stable groups, old route-ext Jobs,
   // snapshot/plan ConfigMaps, and unreferenced dispatch Secrets (N87).
+  if (!(await stillCurrent())) return;
   await gcSupersededResources({
+    displacedBuildId: state?.previousBuildId ?? null,
     releaseName,
     namespace,
     buildId,
@@ -457,6 +559,23 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
       );
     }
     const plan = planRollbackCapacity(observed, scaling);
+    // Recovery reuses the exact overlapping pods. Scaling them would invalidate
+    // their warm-up labels, so require sufficient capacity before continuing.
+    if (inputs.resume) {
+      const target = await readLiveCapacity(
+        releaseName,
+        previousDeploy.pool,
+        previousBuildId,
+        namespace,
+      );
+      if (
+        unreadable.length ||
+        target.unreadable.length ||
+        (target.observed.readyReplicas ?? 0) < plan.replicas
+      )
+        throw new Error("Cannot resume warm-up: insufficient verified rollback capacity");
+      continue;
+    }
     capacityByPool.set(previousDeploy.pool, plan);
     const observedNote =
       observed.specReplicas !== null || observed.hpaDesired !== null
@@ -488,6 +607,7 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
   // the default max 3 would drag a 20-replica workload back down mid-incident. An HPA that
   // already exists is WIDENED (its min/max could be the parked build's stale values).
   for (const previousDeploy of previousDeploys) {
+    if (inputs.resume) continue;
     const hpaName = previousDeploy.hpa;
     const scaling = scalingByPool.get(previousDeploy.pool) ?? { min: 1, max: 3, targetCPU: 80 };
     const plan = capacityByPool.get(previousDeploy.pool) ?? {
@@ -546,11 +666,19 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
 
   // 2. Wait for every previous pool's pods to be ready
   console.log(`  → Waiting for previous build pods to be ready...`);
+  const revertRolloutWait = poolRolloutWaitBudget();
   for (const previousDeploy of previousDeploys) {
     await execOrThrow(
       "kubectl",
-      ["rollout", "status", `deployment/${previousDeploy.name}`, "-n", namespace, "--timeout=120s"],
-      { timeoutMs: EXEC_TIMEOUTS.rollout },
+      [
+        "rollout",
+        "status",
+        `deployment/${previousDeploy.name}`,
+        "-n",
+        namespace,
+        revertRolloutWait.arg,
+      ],
+      { timeoutMs: revertRolloutWait.execTimeoutMs },
     );
   }
 
@@ -570,6 +698,8 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
 
   // 3.5 (N70). Snapshot every selector that will change, before the edge is reverted.
   const plan = await snapshotRevertSelectors({
+    resumeLabel: inputs.resume?.label,
+    expectedUid: inputs.resume?.uid,
     releaseName,
     namespace,
     poolNames,
@@ -582,22 +712,27 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
   // target is warming, so re-read at the final read-only point before changing the routing edge.
   // The later writeState generation check is too late: by then both edge and Service selectors
   // have already moved.
-  const latestState = await readState(projectDir, releaseName, { namespace });
-  if (
-    !latestState ||
-    latestState.buildId !== currentBuildId ||
-    latestState.previousBuildId !== previousBuildId ||
-    (latestState.generation ?? 0) !== (state.generation ?? 0)
-  ) {
-    throw new Error(
-      `Committed deploy state changed while rollback target ${previousBuildId} was becoming ready ` +
-        `(expected ${currentBuildId} → ${previousBuildId} generation ${state.generation ?? 0}, ` +
-        `found ${latestState?.buildId ?? "no committed build"} → ` +
-        `${latestState?.previousBuildId ?? "no rollback target"} generation ` +
-        `${latestState?.generation ?? 0}). Refusing to mutate the routing edge or Service selectors.`,
-    );
-  }
-
+  const confirmState = async () => {
+    const latestState = await readState(projectDir, releaseName, {
+      namespace,
+      ...(inputs.resume ? { clusterOnly: true } : {}),
+    });
+    if (
+      !latestState ||
+      latestState.buildId !== currentBuildId ||
+      latestState.previousBuildId !== previousBuildId ||
+      (latestState.generation ?? 0) !== (state.generation ?? 0)
+    ) {
+      throw new Error(
+        `Committed deploy state changed while rollback target ${previousBuildId} was becoming ready ` +
+          `(expected ${currentBuildId} → ${previousBuildId} generation ${state.generation ?? 0}, ` +
+          `found ${latestState?.buildId ?? "no committed build"} → ` +
+          `${latestState?.previousBuildId ?? "no rollback target"} generation ` +
+          `${latestState?.generation ?? 0}). Refusing to mutate the routing edge or Service selectors.`,
+      );
+    }
+  };
+  await confirmState();
   const retainCurrent = await prepareRetention(
     releaseName,
     namespace,
@@ -610,7 +745,7 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
   // middleware/manifest never trails the pools by more than one step.
   assertSafeBuildId(previousBuildId);
   if (registry) assertSafeImageRegistry(registry);
-  await revertRoutingServiceToBuild({
+  const routingRolled = await revertRoutingServiceToBuild({
     releaseName,
     namespace,
     targetBuildId: previousBuildId,
@@ -621,6 +756,10 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
 
   // 4. Switch traffic: patch active Service selectors to the previous build (traffic.ts).
   await flipSelectorsToPreviousBuild({
+    confirmRouting: routingRolled
+      ? () => confirmRoutingReady(releaseName, namespace, safePreviousBuild)
+      : undefined,
+    confirmState,
     projectId: inputs.projectId,
     releaseName,
     namespace,
@@ -728,6 +867,7 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
           buildId: currentBuildId,
           // M13: the tag recorded when the rolled-away-from build deployed — never
           // re-derived here. Absent (pre-recording state) → full --path=/* purge.
+          invalidationEnabled: state.cdnInvalidationEnabled,
           recordedTag: state.cdnTags?.[currentBuildId],
           run: (cmd, args, o) =>
             execCapture(cmd, args, { timeoutMs: EXEC_TIMEOUTS.cloudOperation, ...o }),
@@ -747,6 +887,19 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
       "  → Post-rollback cleanup skipped; the rolled-away build retains its running capacity.",
     );
   } else {
-    await scaleDownCurrentBuild({ namespace, currentDeploys, replicas: retainCurrent ? 1 : 0 });
+    const stillCurrent = () => cleanupStillCurrent(inputs, previousBuildId, currentBuildId);
+    if (retainCurrent) {
+      if (!(await stillCurrent())) return;
+      await armStandbyCleanup(
+        inputs,
+        currentDeploys.map((d) => d.name),
+      );
+    }
+    await scaleDownCurrentBuild({
+      stillCurrent,
+      namespace,
+      currentDeploys,
+      replicas: retainCurrent ? 1 : 0,
+    });
   }
 }

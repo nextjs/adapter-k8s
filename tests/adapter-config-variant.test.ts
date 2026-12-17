@@ -8,6 +8,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
+  assertSafeInfrastructure,
+  gitopsDirName,
   infrastructurePath,
   infrastructureWritePath,
   outputDirName,
@@ -99,8 +101,26 @@ describe("outputDirName — the chart is only valid for its target", () => {
     expect(outputDirName()).toBe("output");
   });
 
-  it("ignores a path-shaped variant for the output directory too", () => {
+  it("rejects a path-shaped variant across all variant-scoped path helpers", () => {
     process.env.ADAPTER_K8S_CONFIG = "../evil";
-    expect(outputDirName()).toBe("output");
+    expect(() => outputDirName()).toThrow(/not a valid variant name/);
+    expect(() => stateFileName()).toThrow(/not a valid variant name/);
+    expect(() => gitopsDirName()).toThrow(/not a valid variant name/);
+    expect(() => infrastructureWritePath("/tmp/app")).toThrow(/not a valid variant name/);
+  });
+});
+
+describe("assertSafeInfrastructure — hosts validation", () => {
+  it("accepts valid DNS-1123 and wildcard hostnames", () => {
+    expect(() =>
+      assertSafeInfrastructure({ hosts: ["example.com", "*.example.com"] }),
+    ).not.toThrow();
+  });
+
+  it("rejects malformed or non-array hosts", () => {
+    expect(() => assertSafeInfrastructure({ hosts: "example.com" })).toThrow(/expected an array/);
+    expect(() => assertSafeInfrastructure({ hosts: ["bad host; calc"] })).toThrow(
+      /Invalid hostname/,
+    );
   });
 });

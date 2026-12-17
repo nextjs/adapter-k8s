@@ -12,7 +12,7 @@
 // This adapter already KNOWS the public hostnames — the gateway config declares them — so
 // unlike aws there is no first-deploy chicken-and-egg: merge every configured gateway
 // hostname, plus an optional ADAPTER_K8S_DEPLOYMENT_HOST override, into allowedOrigins.
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createK8sAdapter } from "../src/adapter.js";
 import type { K8sAdapterConfig } from "../src/types.js";
 
@@ -87,5 +87,44 @@ describe("modifyConfig Server Action origin trust (survey Tier 1 #1)", () => {
     expect(modified.experimental?.serverActions?.allowedOrigins).toEqual(
       expect.arrayContaining(["staging.example.com", "app.example.com"]),
     );
+  });
+
+  it("does NOT auto-promote wildcard gateway hosts or wildcard ADAPTER_K8S_DEPLOYMENT_HOST into allowedOrigins (CWE-352)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      process.env.ADAPTER_K8S_DEPLOYMENT_HOST = "https://*.preview.example.com";
+      const modified = await modify(adapterWithHosts(["*.example.com", "app.example.com"]));
+      expect(modified.experimental?.serverActions?.allowedOrigins).toEqual(["app.example.com"]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("*.example.com"));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("*.preview.example.com"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("omits experimental.serverActions when only wildcard gateway hosts exist and user set none", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const modified = await modify(adapterWithHosts(["*.example.com"]));
+      expect(modified.experimental?.serverActions).toBeUndefined();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("preserves user-explicit next.config allowedOrigins even when a wildcard gateway host is skipped", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const modified = await modify(adapterWithHosts(["*.example.com"]), {
+        experimental: {
+          serverActions: { allowedOrigins: ["trusted-sub.example.com"] },
+        },
+      });
+      expect(modified.experimental?.serverActions?.allowedOrigins).toEqual([
+        "trusted-sub.example.com",
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -37,8 +37,9 @@ import {
   DISPATCH_PROOF_MAX_AGE_MS,
   dispatchProofInputsFromRequest,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  type MiddlewareMatcher,
 } from "../src/routing-common.js";
-import type { RoutingManifest, MiddlewareMatcher } from "../src/types.js";
+import type { RoutingManifest } from "../src/types.js";
 import type { HeaderValue } from "../src/routing-service/ext-proc-types.js";
 
 vi.mock("@next/routing", async (importOriginal) => {
@@ -95,6 +96,7 @@ function extProcHeaders(
     { key: ":scheme", value: "https" },
     { key: ":authority", value: AUTHORITY },
     { key: "host", value: AUTHORITY },
+    { key: "x-forwarded-proto", value: "https" },
   ];
   for (const [key, value] of extra) {
     // Envoy delivers header values in `raw_value` (bytes) whenever it has them, and `raw_value`

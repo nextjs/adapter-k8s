@@ -22,7 +22,7 @@ describe("createPoolServer", () => {
 
     const res = await fetch(`http://127.0.0.1:${address.port}/healthz`);
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = (await res.json()) as { status?: string };
     expect(body.status).toBe("ok");
     expect(onRequest).not.toHaveBeenCalled();
   });
@@ -56,7 +56,7 @@ describe("createPoolServer", () => {
   });
 
   it("delegates non-health requests to onRequest", async () => {
-    const onRequest = vi.fn((req: IncomingMessage, res: ServerResponse) => {
+    const onRequest = vi.fn((_req: IncomingMessage, res: ServerResponse) => {
       res.writeHead(200);
       res.end("handled");
     });

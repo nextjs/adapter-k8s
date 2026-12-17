@@ -69,7 +69,13 @@ const MINIMAL_CHAIN_JSON = JSON.stringify([
 const config = {
   pools: { ssr: { routes: ["appPages"] } },
   provider: {
-    gke: { gateway: { type: "gateway-api", hosts: [{ hostname: "app.example.com" }] } },
+    gke: {
+      gateway: {
+        type: "gateway-api",
+        className: "gke-l7-global-external-managed",
+        hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+      },
+    },
   },
 } as K8sAdapterConfig;
 
@@ -93,7 +99,7 @@ function renderChart(buildId: string, secret: string): Record<string, string> {
 /** The Secret name a rendered manifest's first `secretKeyRef` for INTERNAL_HEADER_SECRET names. */
 function secretRefIn(manifest: string): string {
   const m =
-    /- name: INTERNAL_HEADER_SECRET\s*\n\s*valueFrom:\s*\n\s*secretKeyRef:\s*\n\s*name: (\S+)\s*\n\s*key: (\S+)/.exec(
+    /- name: INTERNAL_HEADER_SECRET\s*\n\s*valueFrom:\s*\n\s*secretKeyRef:\s*\n\s*name: "?([^"\s]+)"?\s*\n\s*key: (\S+)/.exec(
       manifest,
     );
   if (!m) throw new Error("no INTERNAL_HEADER_SECRET secretKeyRef in the rendered manifest");
@@ -269,9 +275,11 @@ describe("N87: a restarted build-A pod cannot trust build B's middleware verdict
   it("accepts and validates a literal legacy Secret name override", () => {
     // Direct template callers can preserve a legacy Secret ref without opening a YAML sink.
     const legacy = legacyInternalSecretName(RELEASE);
-    expect(renderInternalSecretEnv(RELEASE, A.buildId, "  ", legacy)).toContain(`name: ${legacy}`);
+    expect(renderInternalSecretEnv(RELEASE, A.buildId, "  ", legacy)).toContain(
+      `name: "${legacy}"`,
+    );
     expect(renderInternalSecretEnv(RELEASE, A.buildId, "  ")).toContain(
-      `name: ${internalSecretName(RELEASE, A.buildId)}`,
+      `name: "${internalSecretName(RELEASE, A.buildId)}"`,
     );
     for (const bad of [
       'x"\n  hostNetwork: true',

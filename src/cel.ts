@@ -13,6 +13,12 @@ export interface CelGenerationInput {
    * middleware-match probe must test the basePath-prefixed pathname too.
    */
   basePath?: string;
+  /**
+   * Number of pools in the deployment. When > 1, ext_proc must run so the routing
+   * service can stamp `x-upstream-pool` and direct requests to non-default pools even
+   * when there is no middleware, prerender, or dynamic route.
+   */
+  poolCount?: number;
 }
 
 /**
@@ -125,7 +131,7 @@ export function extractStaticPrefix(sourceRegex: string): string | null {
 export const CEL_EXPRESSION_WARN_LENGTH = 512;
 
 export function generateCelExpression(input: CelGenerationInput): string {
-  const { outputs, dynamicRoutes } = input;
+  const { outputs, dynamicRoutes, poolCount } = input;
 
   // Two constants. That is the whole function, deliberately.
   //
@@ -162,7 +168,12 @@ export function generateCelExpression(input: CelGenerationInput): string {
   // dispatch headers. Conservative on purpose: ANY prerender keeps the extension, because PPR
   // routes are not separately identifiable here and losing PPR at the edge is the failure this
   // match condition exists to prevent.
-  if (!outputs.middleware && outputs.prerenders.length === 0 && dynamicRoutes.length === 0) {
+  if (
+    (poolCount ?? 1) <= 1 &&
+    !outputs.middleware &&
+    outputs.prerenders.length === 0 &&
+    dynamicRoutes.length === 0
+  ) {
     return "false";
   }
   return "true";

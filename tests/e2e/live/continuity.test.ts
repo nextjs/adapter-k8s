@@ -44,7 +44,10 @@ describe.skipIf(!build && (!suppliedA || !suppliedB))("browser continuity across
             },
           );
           request.on("error", (error) => {
-            if (res.headersSent) return res.destroy(error);
+            if (res.headersSent) {
+              res.destroy(error);
+              return;
+            }
             res.writeHead(502);
             res.end(error.message);
           });
@@ -72,7 +75,7 @@ describe.skipIf(!build && (!suppliedA || !suppliedB))("browser continuity across
         for (const [from, to, origin] of [
           ["A", "B", B!],
           ["B", "A", A!],
-        ]) {
+        ] as const) {
           const page = await browser.page(`${base}/continuity`);
           await page.waitFor(
             'document.querySelector("[data-testid=continuity]")?.dataset.hydrated === "true"',
@@ -187,7 +190,7 @@ describe.skipIf(!build && (!suppliedA || !suppliedB))("browser continuity across
         for (const [marker, origin] of [
           ["A", A],
           ["B", B],
-        ]) {
+        ] as const) {
           upstream = origin;
           const page = await browser.page(`${base}/continuity`);
           await page.waitFor(

@@ -5,6 +5,7 @@
 // flow (docs/gitops.md) runs `next build` on the application PR BEFORE `adapter-k8s init`
 // ever ran — so the build itself must enforce both, not init alone.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import {
   mkdtempSync,
   rmSync,
@@ -13,6 +14,7 @@ import {
   readFileSync,
   statSync,
   existsSync,
+  symlinkSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -112,5 +114,72 @@ describe("deriveInternalSecret", () => {
     delete process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
     const fileSecret = await deriveInternalSecret(tmpDir, "my-app", "buildn");
     expect(secret).not.toBe(fileSecret);
+  });
+
+  it("refuses a Git-tracked .k8s-adapter/internal-secret.key even when .gitignore lists .k8s-adapter/ (CWE-345)", async () => {
+    execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+    writeFileSync(path.join(tmpDir, ".gitignore"), ".k8s-adapter/\n");
+    mkdirSync(path.dirname(keyPath()), { recursive: true });
+    writeFileSync(keyPath(), "a".repeat(64), { mode: 0o600 });
+    execFileSync("git", ["add", "-f", ".k8s-adapter/internal-secret.key"], { cwd: tmpDir });
+
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).rejects.toThrow(
+      /Refusing to use Git-tracked operator key/,
+    );
+  });
+
+  it("refuses a symlinked operator key file and does not chmod the target (CWE-345)", async () => {
+    const outsideTarget = path.join(tmpDir, "victim.txt");
+    writeFileSync(outsideTarget, "b".repeat(64), { mode: 0o644 });
+    mkdirSync(path.dirname(keyPath()), { recursive: true });
+    symlinkSync(outsideTarget, keyPath());
+
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).rejects.toThrow(
+      /not a symlink or special file/,
+    );
+    // Victim permissions were never touched.
+    expect(statSync(outsideTarget).mode & 0o777).toBe(0o644);
+  });
+
+  it("refuses a symlinked .k8s-adapter directory (CWE-345)", async () => {
+    const outsideDir = path.join(tmpDir, "other-dir");
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(outsideDir, path.join(tmpDir, ".k8s-adapter"));
+
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).rejects.toThrow(
+      /Refusing to use operator state directory/,
+    );
+  });
+
+  it("refuses a low-entropy or malformed operator key file (CWE-345)", async () => {
+    mkdirSync(path.dirname(keyPath()), { recursive: true });
+    writeFileSync(keyPath(), "short-key", { mode: 0o600 });
+
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).rejects.toThrow(
+      /Invalid operator key/,
+    );
+  });
+
+  it("refuses a mixed-case Git-tracked operator key and allows tracked .k8s-adapter/gitops files (L3)", async () => {
+    execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+    const gitopsFile = path.join(tmpDir, ".k8s-adapter", "gitops", "README.md");
+    mkdirSync(path.dirname(gitopsFile), { recursive: true });
+    writeFileSync(gitopsFile, "# GitOps bundle\n");
+    execFileSync("git", ["add", "-f", ".k8s-adapter/gitops/README.md"], { cwd: tmpDir });
+
+    // Tracked .k8s-adapter/gitops/* does NOT block an untracked operator key.
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).resolves.toMatch(
+      /^[a-f0-9]{64}$/,
+    );
+
+    // Mixed-case tracked .K8s-Adapter/Internal-Secret.key IS rejected (macOS/Windows case-folding guard).
+    const mixedKey = path.join(tmpDir, ".K8s-Adapter", "Internal-Secret.key");
+    mkdirSync(path.dirname(mixedKey), { recursive: true });
+    writeFileSync(mixedKey, "d".repeat(64));
+    execFileSync("git", ["add", "-f", ".K8s-Adapter/Internal-Secret.key"], { cwd: tmpDir });
+
+    await expect(deriveInternalSecret(tmpDir, "my-app", "buildn")).rejects.toThrow(
+      /Refusing to use Git-tracked operator key/,
+    );
   });
 });

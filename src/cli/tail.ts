@@ -1,7 +1,7 @@
 // src/cli/tail.ts
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
+import { EXEC_TIMEOUTS, execCapture, spawnStreaming } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { assertSafeInfrastructure, infrastructurePath } from "./infrastructure-validation.js";
 import { resolveK8sNamespace } from "../emit/templates/utils.js";
@@ -127,9 +127,27 @@ export async function runTail(options: {
     const shortId = podName.split("-").pop()!.slice(0, 5);
     const badge = `${component}/${shortId}`;
 
-    const child = spawn("kubectl", ["logs", "-f", "--tail=10", "-n", namespace, podName], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const container =
+      component === "routing-service"
+        ? "routing-service"
+        : component === "route-ext-job"
+          ? "update-ext"
+          : component === "cutover-job"
+            ? "cutover"
+            : "pool-server";
+    const child = spawnStreaming(
+      "kubectl",
+      ["logs", "-f", "--tail=10", "-n", namespace, podName, "-c", container],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        onError: (err) => {
+          activeStreams.delete(podName);
+          process.stderr.write(
+            `${color}${badge.padEnd(25)}${RESET} ${DIM}│${RESET} ${RED}Failed to stream logs: ${sanitizeForTerminal(err.message)}${RESET}\n`,
+          );
+        },
+      },
+    );
 
     child.stdout?.on("data", (data: Buffer) => {
       for (const line of data.toString().split("\n")) {

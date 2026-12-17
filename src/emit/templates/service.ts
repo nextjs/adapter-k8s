@@ -143,7 +143,7 @@ spec:
       type: HTTP
       httpHealthCheck:
         port: 3000
-        requestPath: {{ .Values.poolHealthCheckPath }}
+        requestPath: {{ .Values.poolHealthCheckPath | quote }}
   targetRef:
     group: ""
     kind: Service
@@ -271,7 +271,7 @@ spec:
         # an adapter that predates /readyz answers only /healthz, so a hardcoded /readyz could
         # mark every serving endpoint unhealthy mid-rollout — an outage caused by the upgrade
         # itself. deploy sets this to the liveness path for exactly one cycle in that case.
-        requestPath: {{ .Values.poolHealthCheckPath }}
+        requestPath: {{ .Values.poolHealthCheckPath | quote }}
   targetRef:
     group: ""
     kind: Service
@@ -299,6 +299,7 @@ spec:
   # minAvailable: 1 on a 1-replica pool is the documented "unhealthyPodEvictionPolicy"
   # trade-off we accept — it delays a drain rather than dropping the pool to zero.
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: "${releaseName}"

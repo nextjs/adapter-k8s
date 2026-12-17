@@ -21,6 +21,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -31,6 +33,9 @@ const requestHeader = "X-Adapter-Middle-Cache"
 const maxCacheBytes = 64 << 20
 const maxFileBytes = 1 << 20
 const maxEntries = 4096
+const defaultUpstreamKeepAlive = 75 * time.Second
+const upstreamIdleConnMargin = 15 * time.Second
+const defaultAssetWriteTimeout = 30 * time.Second
 
 type asset struct {
 	FilePath  string `json:"filePath"`
@@ -44,20 +49,38 @@ type cachedFile struct {
 	etag string
 }
 
+type cachedEtag struct {
+	id   string
+	etag string
+}
+
 type fileCache struct {
-	root    *os.Root
-	assets  map[string]string
-	mu      sync.Mutex
-	entries map[string]*list.Element
-	lru     *list.List
-	size    int
+	root          *os.Root
+	assets        map[string]string
+	mu            sync.Mutex
+	entries       map[string]*list.Element
+	lru           *list.List
+	size          int
+	largeEtags    map[string]*list.Element
+	largeEtagsLRU *list.List
 	// Bound cold-read buffers and hashing work. Saturation falls back to streaming disk.
-	reads  chan struct{}
-	serves chan struct{}
+	reads        chan struct{}
+	serves       chan struct{}
+	writeTimeout time.Duration
 }
 
 func newFileCache(root *os.Root, manifest []asset) (*fileCache, error) {
-	c := &fileCache{root: root, assets: map[string]string{}, entries: map[string]*list.Element{}, lru: list.New(), reads: make(chan struct{}, 4), serves: make(chan struct{}, 64)}
+	c := &fileCache{
+		root:          root,
+		assets:        map[string]string{},
+		entries:       map[string]*list.Element{},
+		lru:           list.New(),
+		largeEtags:    map[string]*list.Element{},
+		largeEtagsLRU: list.New(),
+		reads:         make(chan struct{}, 4),
+		serves:        make(chan struct{}, 64),
+		writeTimeout:  defaultAssetWriteTimeout,
+	}
 	for _, a := range manifest {
 		if a.Prerender || (a.Status != 0 && a.Status != 200) {
 			continue
@@ -108,6 +131,82 @@ func (c *fileCache) put(f *cachedFile) {
 	c.size += len(f.data)
 }
 
+func (c *fileCache) getLargeEtag(id string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.largeEtags[id]; e != nil {
+		c.largeEtagsLRU.MoveToFront(e)
+		return e.Value.(*cachedEtag).etag
+	}
+	return ""
+}
+
+func (c *fileCache) putLargeEtag(id, etag string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.largeEtags[id] != nil {
+		return
+	}
+	for c.largeEtagsLRU.Len() >= maxEntries {
+		e := c.largeEtagsLRU.Back()
+		delete(c.largeEtags, e.Value.(*cachedEtag).id)
+		c.largeEtagsLRU.Remove(e)
+	}
+	c.largeEtags[id] = c.largeEtagsLRU.PushFront(&cachedEtag{id: id, etag: etag})
+}
+
+// progressDeadlineWriter scopes per-write progress deadlines strictly to static asset
+// serves so slowloris readers cannot wedge c.serves slots, without setting a server-wide
+// WriteTimeout that would break SSE streams or WebSockets. Intentionally omits
+// io.ReaderFrom so large transfers write in bounded chunks and refresh the deadline on
+// forward progress.
+type progressDeadlineWriter struct {
+	http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+func (w *progressDeadlineWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *progressDeadlineWriter) setDeadline() {
+	if w.timeout > 0 {
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
+	}
+}
+
+func (w *progressDeadlineWriter) WriteHeader(status int) {
+	// ServeContent can turn a successful handoff into a 412 or 416 after
+	// Node has supplied the asset's freshness policy. Preserve Content-Range
+	// for 416, but never advertise the asset's lifetime on the error.
+	if status >= 400 {
+		clearErrorHeaders(w.Header())
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.setDeadline()
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *progressDeadlineWriter) Write(p []byte) (int, error) {
+	if w.timeout <= 0 || len(p) == 0 {
+		return w.ResponseWriter.Write(p)
+	}
+	const chunkSize = 32 * 1024
+	total := 0
+	for len(p) > 0 {
+		n := min(len(p), chunkSize)
+		w.setDeadline()
+		written, err := w.ResponseWriter.Write(p[:n])
+		total += written
+		if err != nil {
+			return total, err
+		}
+		p = p[n:]
+	}
+	return total, nil
+}
+
 func (c *fileCache) serve(w http.ResponseWriter, r *http.Request, id string) {
 	// Slow clients can retain evicted byte slices. Bound those references and open files
 	// as well as the LRU itself; otherwise cache eviction does not bound resident memory.
@@ -115,30 +214,50 @@ func (c *fileCache) serve(w http.ResponseWriter, r *http.Request, id string) {
 	case c.serves <- struct{}{}:
 		defer func() { <-c.serves }()
 	default:
-		w.Header().Del("Content-Length")
+		clearErrorHeaders(w.Header())
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "Asset capacity exhausted", http.StatusServiceUnavailable)
 		return
 	}
+	rc := http.NewResponseController(w)
+	target := &progressDeadlineWriter{ResponseWriter: w, rc: rc, timeout: c.writeTimeout}
+	if c.writeTimeout > 0 {
+		defer func() {
+			target.setDeadline()
+			_ = rc.Flush()
+			// Clear the write deadline before returning so subsequent keep-alive
+			// requests on this connection (SSE, WebSockets) do not inherit it.
+			_ = rc.SetWriteDeadline(time.Time{})
+		}()
+	}
 	name, ok := c.assets[id]
 	if !ok {
-		assetError(w)
+		assetError(target)
 		return
 	}
 	if hit := c.get(id); hit != nil {
-		serveContent(w, r, bytes.NewReader(hit.data), hit.etag)
+		serveContent(target, r, bytes.NewReader(hit.data), hit.etag)
 		return
 	}
 	f, err := c.root.Open(name)
 	if err != nil {
-		assetError(w)
+		assetError(target)
 		return
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		assetError(w)
+		assetError(target)
 		return
+	}
+	if info.Size() > maxFileBytes {
+		// Immutable build assets >1 MiB are streamed from disk, so cache their computed
+		// ETag separately to avoid re-hashing on every HEAD/If-None-Match/Range request
+		// or dropping validators when c.reads is saturated.
+		if etag := c.getLargeEtag(id); etag != "" {
+			serveContent(target, r, f, etag)
+			return
+		}
 	}
 	select {
 	case c.reads <- struct{}{}:
@@ -161,22 +280,23 @@ func (c *fileCache) serve(w http.ResponseWriter, r *http.Request, id string) {
 			etag := `"` + base64.RawURLEncoding.EncodeToString(h.Sum(nil)) + `"`
 			if data != nil {
 				c.put(&cachedFile{id: id, data: data, etag: etag})
-				serveContent(w, r, bytes.NewReader(data), etag)
+				serveContent(target, r, bytes.NewReader(data), etag)
 				return
 			}
+			c.putLargeEtag(id, etag)
 			if _, err = f.Seek(0, io.SeekStart); err == nil {
-				serveContent(w, r, f, etag)
+				serveContent(target, r, f, etag)
 				return
 			}
 		}
 		// A failed cache fill is a disk miss, never a skipped authorization decision.
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
-			assetError(w)
+			assetError(target)
 			return
 		}
 	default:
 	}
-	serveContent(w, r, f, "")
+	serveContent(target, r, f, "")
 }
 
 func serveContent(w http.ResponseWriter, r *http.Request, content io.ReadSeeker, etag string) {
@@ -189,11 +309,44 @@ func serveContent(w http.ResponseWriter, r *http.Request, content io.ReadSeeker,
 	http.ServeContent(w, r, "", time.Time{}, content)
 }
 
+func clearErrorHeaders(h http.Header) {
+	h.Del("Content-Length")
+	h.Del("Content-Encoding")
+	h.Del("Cache-Tag")
+	h.Del("X-Next-Cache-Tags")
+	h.Del("ETag")
+}
+
 func assetError(w http.ResponseWriter) {
-	w.Header().Del("Content-Length")
-	w.Header().Del("ETag")
+	clearErrorHeaders(w.Header())
 	w.Header().Set("Cache-Control", "no-store")
 	http.Error(w, "Asset unavailable", http.StatusBadGateway)
+}
+
+func proxyError(w http.ResponseWriter, r *http.Request, err error) {
+	if !errors.Is(err, context.Canceled) || r.Context().Err() == nil {
+		log.Printf("middle cache upstream error method=%q path=%q: %v", r.Method, r.URL.Path, err)
+	}
+	clearErrorHeaders(w.Header())
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "Bad Gateway", http.StatusBadGateway)
+}
+
+// Keep Go's upstream idle timeout strictly below Node's keepAliveTimeout (default 75s,
+// configurable via ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS) so the sidecar closes idle
+// loopback sockets first instead of racing Node's close and surfacing intermittent 502s.
+func upstreamIdleConnTimeout(env string) time.Duration {
+	keepAlive := defaultUpstreamKeepAlive
+	if ms, err := strconv.ParseInt(strings.TrimSpace(env), 10, 64); err == nil && ms > 0 && ms <= 86_400_000 {
+		keepAlive = time.Duration(ms) * time.Millisecond
+	}
+	if keepAlive > upstreamIdleConnMargin+5*time.Second {
+		return keepAlive - upstreamIdleConnMargin
+	}
+	if d := keepAlive / 2; d > 0 {
+		return d
+	}
+	return time.Millisecond
 }
 
 // Intercept only an empty, pool-authorized response. All other responses retain Go's
@@ -229,6 +382,10 @@ func (w *assetWriter) Write(b []byte) (int, error) {
 }
 
 func proxyHandler(cache *fileCache, target *url.URL) http.Handler {
+	return newProxyHandler(cache, target, upstreamIdleConnTimeout(os.Getenv("ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS")))
+}
+
+func newProxyHandler(cache *fileCache, target *url.URL, idleConnTimeout time.Duration) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.Out.URL.Scheme = target.Scheme
@@ -244,11 +401,16 @@ func proxyHandler(cache *fileCache, target *url.URL) http.Handler {
 			p.Out.Header.Del(assetHeader)
 			p.Out.Header.Set(requestHeader, "1")
 		},
-		Transport:     &http.Transport{Proxy: nil, DisableCompression: true, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second},
+		Transport:     &http.Transport{Proxy: nil, DisableCompression: true, MaxIdleConnsPerHost: 64, IdleConnTimeout: idleConnTimeout},
 		FlushInterval: -1,
-		ErrorHandler:  func(w http.ResponseWriter, _ *http.Request, _ error) { assetError(w) },
+		ErrorHandler:  proxyError,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Scheme != "" || !strings.HasPrefix(r.RequestURI, "/") {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
 		proxy.ServeHTTP(&assetWriter{ResponseWriter: w, request: r, cache: cache}, r)
 	})
 }

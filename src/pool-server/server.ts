@@ -14,6 +14,8 @@ import {
   type DispatchProofRejectionReason,
 } from "../routing-common.js";
 import { guardStreamErrors } from "./dispatch.js";
+import { filterWriteHeadHeadersArg, writeHeadHeaderValue } from "./http-headers.js";
+export { filterWriteHeadHeadersArg };
 import {
   MIDDLE_CACHE_ASSET_HEADER,
   MIDDLE_CACHE_REQUEST_HEADER,
@@ -357,7 +359,9 @@ export function applyRequestTrustBoundary(
   // Attach the no-op socket-error guard at the single per-request choke point: every
   // downstream write (the index.ts static/public/image fast paths, dispatch, and the
   // 500 fallback in createPoolServer) is then safe from a mid-response client disconnect
-  // crashing the process with an unhandled 'error' event.
+  // crashing the process with an unhandled 'error' event. Guard `req` too so a client
+  // abort while streaming into a proxy never turns into an uncaught stream error.
+  guardStreamErrors(req);
   guardStreamErrors(res);
 }
 
@@ -382,6 +386,7 @@ function isInternalResponseHeader(name: string): boolean {
   const lower = name.toLowerCase();
   if (PUBLIC_MIDDLEWARE_RESPONSE_HEADERS.has(lower)) return false;
   return (
+    lower === "x-next-cache-tags" ||
     lower === MIDDLE_CACHE_ASSET_HEADER ||
     lower === MIDDLE_CACHE_REQUEST_HEADER ||
     INTERNAL_RESPONSE_HEADERS.includes(lower) ||
@@ -392,35 +397,7 @@ function isInternalResponseHeader(name: string): boolean {
 
 // Filter banned names out of the headers argument passed to writeHead. Node accepts
 // THREE shapes there: an object map, an array of [name, value] tuples, AND a flat
-// array [name1, value1, name2, value2] (the request.rawHeaders layout). A tuple-only
-// filter silently fails on the flat form — `String(entry[0])` is the first CHARACTER
-// of the header name, so nothing matches and banned headers sail through to the
-// client (verified leak: writeHead(200, ["x-middleware-rewrite", …])). Shared by the
-// internal-header strip below and index.ts's forced cache-policy wrapper.
-export function filterWriteHeadHeadersArg(
-  headersArg: unknown,
-  isBanned: (name: string) => boolean,
-): unknown {
-  if (Array.isArray(headersArg)) {
-    if (headersArg.length > 0 && !Array.isArray(headersArg[0])) {
-      // Flat form: even offsets are names, odd offsets are values — filter pairwise.
-      const filtered: unknown[] = [];
-      for (let i = 0; i + 1 < headersArg.length; i += 2) {
-        if (!isBanned(String(headersArg[i]))) filtered.push(headersArg[i], headersArg[i + 1]);
-      }
-      return filtered;
-    }
-    return headersArg.filter((entry) => !isBanned(String((entry as [unknown])[0])));
-  }
-  if (headersArg && typeof headersArg === "object") {
-    for (const key of Object.keys(headersArg)) {
-      if (isBanned(key)) {
-        delete (headersArg as Record<string, unknown>)[key];
-      }
-    }
-  }
-  return headersArg;
-}
+// filterWriteHeadHeadersArg is imported from ./http-headers.js and re-exported above.
 
 export interface PoolServerOptions {
   onRequest: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
@@ -532,28 +509,6 @@ interface DrainMetrics {
 function isEventStreamContentType(value: unknown): boolean {
   const contentType = Array.isArray(value) ? value.join(",") : String(value ?? "");
   return /^\s*text\/event-stream(?:\s*;|\s*$)/i.test(contentType);
-}
-
-/** Read one header from any of Node's writeHead header argument shapes. */
-function writeHeadHeaderValue(args: unknown[], wantedName: string): unknown {
-  const headers = args[typeof args[0] === "string" ? 1 : 0];
-  if (Array.isArray(headers)) {
-    if (headers.length > 0 && Array.isArray(headers[0])) {
-      const tuple = (headers as Array<[unknown, unknown]>).find(
-        ([name]) => String(name).toLowerCase() === wantedName,
-      );
-      return tuple?.[1];
-    }
-    for (let index = 0; index + 1 < headers.length; index += 2) {
-      if (String(headers[index]).toLowerCase() === wantedName) return headers[index + 1];
-    }
-    return undefined;
-  }
-  if (headers && typeof headers === "object") {
-    const key = Object.keys(headers).find((name) => name.toLowerCase() === wantedName);
-    return key === undefined ? undefined : (headers as Record<string, unknown>)[key];
-  }
-  return undefined;
 }
 
 function delay(ms: number): Promise<void> {
@@ -784,6 +739,10 @@ export function createPoolServer(options: PoolServerOptions) {
         trustInternalHeaders,
         proofHeaderNames,
       });
+      // Strip private middle-cache sidecar handoff headers on WebSocket upgrades too (HTTP
+      // requests strip these in acceptMiddleCacheRequest; upgrades never hand off to sidecar).
+      delete req.headers[MIDDLE_CACHE_REQUEST_HEADER];
+      delete req.headers[MIDDLE_CACHE_ASSET_HEADER];
       const socketState: { ownership: "handshake" | "local" | "tunnel"; serverSignalled: boolean } =
         { ownership: "handshake", serverSignalled: false };
       upgradedSockets.set(socket, socketState);
@@ -825,9 +784,13 @@ export function createPoolServer(options: PoolServerOptions) {
   // keep its upstream idle timeout STRICTLY below this. headersTimeout must exceed
   // keepAliveTimeout or Node still reaps a kept-alive socket that is merely waiting for the
   // next request line.
-  const keepAliveEnv = Number(process.env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS);
+  // Strict positive decimal integer ms (<= 24h) so Node and Go middle-cache parse identically.
+  const keepAliveRaw = process.env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS?.trim() ?? "";
+  const keepAliveEnv = /^[1-9]\d*$/.test(keepAliveRaw) ? Number(keepAliveRaw) : NaN;
   const keepAliveTimeout =
-    Number.isFinite(keepAliveEnv) && keepAliveEnv > 0 ? keepAliveEnv : 75_000;
+    Number.isSafeInteger(keepAliveEnv) && keepAliveEnv > 0 && keepAliveEnv <= 86_400_000
+      ? keepAliveEnv
+      : 75_000;
   server.keepAliveTimeout = keepAliveTimeout;
   server.headersTimeout = keepAliveTimeout + 1_000;
 

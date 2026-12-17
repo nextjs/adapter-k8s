@@ -10,7 +10,12 @@
 // `networking.gke.io/certmap` annotation; everywhere else a listener references a Kubernetes
 // Secret (cert-manager on generic, and the cloud controllers on AKS/EKS can be pointed at their
 // own certificate stores by annotation in later phases).
-import { assertSafeReleaseName, assertSafeHostname } from "./utils.js";
+import {
+  assertSafeHostname,
+  assertSafeKubernetesObjectName,
+  assertSafeReleaseName,
+  assertSafeSecretName,
+} from "./utils.js";
 import type { HostConfig } from "../../types.js";
 
 export function renderGenericGateway({
@@ -34,21 +39,11 @@ export function renderGenericGateway({
   // Sanitized at the point of consumption, as gateway.ts does: hostnames are spliced into
   // double-quoted YAML scalars.
   for (const host of hosts) assertSafeHostname(host.hostname);
-  // The class name reaches a YAML scalar; keep it to the Kubernetes name charset.
-  if (!/^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/.test(gatewayClassName)) {
-    throw new Error(
-      `Invalid gatewayClassName ${JSON.stringify(gatewayClassName)} — expected a lowercase ` +
-        `Kubernetes resource name (e.g. "eg").`,
-    );
-  }
+  // The class name reaches a YAML scalar; validate as a Kubernetes object name.
+  assertSafeKubernetesObjectName(gatewayClassName, "gatewayClassName");
 
-  // Reaches a bare YAML scalar, so it is charset-checked at the point of consumption — a
-  // newline-bearing value would otherwise inject arbitrary chart YAML.
-  if (tlsSecretName !== undefined && !/^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/.test(tlsSecretName)) {
-    throw new Error(
-      `Invalid tlsSecretName ${JSON.stringify(tlsSecretName)} — expected a Kubernetes Secret name.`,
-    );
-  }
+  // Reaches a YAML scalar; validate as a Kubernetes Secret name at the point of consumption.
+  if (tlsSecretName !== undefined) assertSafeSecretName(tlsSecretName);
 
   const wantsTls = hosts.some((h) => h.tls?.enabled);
   const emitHttps = wantsTls && !!tlsSecretName;
@@ -91,7 +86,7 @@ export function renderGenericGateway({
         mode: Terminate
         certificateRefs:
           - kind: Secret
-            name: ${tlsSecretName}
+            name: "${tlsSecretName}"
       allowedRoutes:
         namespaces:
           from: Same`;
@@ -104,7 +99,7 @@ metadata:
   labels:
     app.kubernetes.io/name: "${releaseName}"
 spec:
-  gatewayClassName: ${gatewayClassName}
+  gatewayClassName: "${gatewayClassName}"
   listeners:
 ${listeners}
 `;

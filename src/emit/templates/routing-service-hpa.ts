@@ -1,4 +1,9 @@
-import { assertSafeReleaseName, assertSafeReplicaCount, assertSafeTargetCPU } from "./utils.js";
+import {
+  assertSafeReleaseName,
+  assertSafeReplicaCount,
+  assertSafeTargetCPU,
+  routingServiceResourceNames,
+} from "./utils.js";
 
 export function renderRoutingServiceHPA({
   releaseName,
@@ -25,15 +30,16 @@ export function renderRoutingServiceHPA({
         `routingService.scaling.max (${maxReplicas}): the API server rejects such an HPA.`,
     );
   }
+  const routingNames = routingServiceResourceNames(releaseName);
   return `apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: ${releaseName}-routing-service-hpa
+  name: ${routingNames.hpa}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: ${releaseName}-routing-service
+    name: ${routingNames.deployment}
   minReplicas: ${minReplicas}
   maxReplicas: ${maxReplicas}
   metrics:

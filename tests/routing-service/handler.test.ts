@@ -4,7 +4,11 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { signRetention } from "../../src/retention.js";
-import { createRequestHandler } from "../../src/routing-service/handler.js";
+import {
+  createRequestHandler,
+  getBoundTraceHeaders,
+  releaseRoutingResponse,
+} from "../../src/routing-service/handler.js";
 import { createProcessHandler, plainResponseToProto } from "../../src/routing-service/server.js";
 import {
   ProcessingRequestSchema,
@@ -73,6 +77,7 @@ function makeHeaders(path: string): HeaderValue[] {
     { key: ":scheme", value: "https" },
     { key: ":authority", value: "app.example.com" },
     { key: "host", value: "app.example.com" },
+    { key: "x-forwarded-proto", value: "https" },
   ];
 }
 
@@ -87,7 +92,11 @@ function poolViewOf(
   mutation: { setHeaders?: { header: { key?: string; value?: string } }[] },
   wireHeaders: Record<string, string> = {},
 ): Record<string, string> {
-  const atPool: Record<string, string> = { host: "app.example.com", ...wireHeaders };
+  const atPool: Record<string, string> = {
+    host: "app.example.com",
+    "x-forwarded-proto": "https",
+    ...wireHeaders,
+  };
   for (const h of mutation.setHeaders ?? []) {
     if ((INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(h.header.key!)) {
       atPool[h.header.key!] = h.header.value!;
@@ -262,8 +271,9 @@ describe("createRequestHandler", () => {
     const setHeaders = response.immediateResponse!.headers!.setHeaders!;
     const loc = setHeaders.find((h) => h.header.key === "location");
     expect(loc!.header.value).toBe("/login");
-    // `next start` pairs a 308 with `Refresh: 0;url=<location>` (router-server.ts).
-    expect(setHeaders.find((h) => h.header.key === "Refresh")!.header.value).toBe("0;url=/login");
+    // `next start` pairs a 308 with `Refresh: 0;url=<location>` (router-server.ts);
+    // HTTP/2 requires lowercase header names on ext_proc immediateResponse.
+    expect(setHeaders.find((h) => h.header.key === "refresh")!.header.value).toBe("0;url=/login");
   });
 
   it("hands an authenticated external-rewrite terminal to the pool instead of re-resolving", async () => {
@@ -358,6 +368,139 @@ describe("createRequestHandler", () => {
 describe("createRequestHandler middleware invocation (Fix A)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("preserves observed skew through a missing projection", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dispatch-build-"));
+    const file = path.join(dir, "committed-build");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const manifest = makeManifest({
+        middleware: { filePath: "proxy.js", runtime: "nodejs", matchers: [] },
+      });
+      const handler = createRequestHandler(
+        manifest,
+        { default: vi.fn() },
+        { committedBuildFile: file, deploymentBuildId: "green" },
+      );
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      writeFileSync(file, "blue");
+      const response = await handler(makeHeaders("/about"));
+      const mutation = response.requestHeaders!.response!.headerMutation!;
+      expect(mutation.setHeaders ?? []).toEqual([]);
+      expect(mutation.removeHeaders).toEqual(
+        expect.arrayContaining([
+          ...INTERNAL_DISPATCH_HEADERS,
+          INTERNAL_SECRET_HEADER,
+          INTERNAL_DISPATCH_PROOF_HEADER,
+        ]),
+      );
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      rmSync(file);
+      vi.setSystemTime(Date.now() + 1000);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      writeFileSync(file, "green");
+      vi.setSystemTime(Date.now() + 1000);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers the whole decision on version skew and recovers native routing after projection refresh", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "dispatch-build-"));
+    const file = path.join(dir, "committed-build");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const manifest = makeManifest({
+        middleware: { filePath: "proxy.js", runtime: "nodejs", matchers: [] },
+      });
+      const handler = createRequestHandler(
+        manifest,
+        { default: vi.fn() },
+        { committedBuildFile: file },
+      );
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      writeFileSync(file, "blue");
+      const response = await handler(makeHeaders("/about"));
+      const mutation = response.requestHeaders!.response!.headerMutation!;
+      expect(mutation.setHeaders ?? []).toEqual([]);
+      expect(mutation.removeHeaders).toEqual(
+        expect.arrayContaining([
+          ...INTERNAL_DISPATCH_HEADERS,
+          INTERNAL_SECRET_HEADER,
+          INTERNAL_DISPATCH_PROOF_HEADER,
+        ]),
+      );
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      for (const value of [manifest.buildId, "", "wrong\nid", "a".repeat(129), null]) {
+        if (value === null) rmSync(file);
+        else writeFileSync(file, value);
+        vi.setSystemTime(Date.now() + 1000);
+        await handler(makeHeaders("/about"));
+      }
+      expect(resolveRoutes).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers redirects even when the incoming revision removed middleware", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "removed-middleware-"));
+    try {
+      const file = path.join(dir, "committed-build");
+      writeFileSync(file, "blue");
+      const handler = createRequestHandler(makeManifest(), null, { committedBuildFile: file });
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        resolvedHeaders: new Headers({ location: "/green" }),
+        statusCode: 307,
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      const response = await handler(makeHeaders("/about"));
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      expect(response.requestHeaders!.response!.headerMutation!.setHeaders ?? []).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers during an upgrade from legacy state until a valid build is projected", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "legacy-build-"));
+    const file = path.join(dir, "committed-build");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const manifest = makeManifest({
+        middleware: { filePath: "proxy.js", runtime: "nodejs", matchers: [] },
+      });
+      const handler = createRequestHandler(
+        manifest,
+        { default: vi.fn() },
+        { committedBuildFile: file, initialBuildMismatch: true },
+      );
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      writeFileSync(file, manifest.buildId);
+      vi.setSystemTime(Date.now() + 1000);
+      await handler(makeHeaders("/about"));
+      expect(resolveRoutes).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("delegates edge middleware to the pool without stamping a trusted skip", async () => {
@@ -730,10 +873,7 @@ describe("createRequestHandler internal-header hygiene & forwarding", () => {
       invocationTarget: { pathname: "/about", query: {} },
     } as any);
 
-    const response = await handler([
-      ...makeHeaders("/about"),
-      { key: "x-forwarded-proto", value: "https" },
-    ] as HeaderValue[]);
+    const response = await handler(makeHeaders("/about"));
     const mutation = response.requestHeaders!.response!.headerMutation!;
     const proof = mutation.setHeaders!.find((h) => h.header.key === "x-internal-dispatch-proof")!
       .header.value!;
@@ -1726,7 +1866,7 @@ describe("rewrite invocation transport (x-invoke-path / x-invoke-query)", () => 
     expect(removeHeaders).toContain("x-invoke-query");
   });
 
-  it("does not stamp an invocation target for RSC requests (client reconciles via headers)", async () => {
+  it("does not stamp an invocation path for static RSC targets (client reconciles via headers)", async () => {
     const manifest = rewriteManifest();
     const handler = createRequestHandler(manifest, null);
     vi.mocked(resolveRoutes).mockResolvedValue({
@@ -1813,7 +1953,7 @@ describe("RSC redirects keep the real 3xx (next start parity)", () => {
     const setHeaders = response.immediateResponse!.headers!.setHeaders!;
     expect(setHeaders.find((h) => h.header.key === "x-nextjs-redirect")).toBeUndefined();
     expect(setHeaders.find((h) => h.header.key === "location")!.header.value).toBe("/new");
-    expect(setHeaders.find((h) => h.header.key === "Refresh")!.header.value).toBe("0;url=/new");
+    expect(setHeaders.find((h) => h.header.key === "refresh")!.header.value).toBe("0;url=/new");
   });
 
   it("treats a non-RSC redirect identically (no RSC special-case remains)", async () => {
@@ -2276,5 +2416,628 @@ describe("N40b: pool header-budget guard", () => {
     expect(parsed["x-authenticated-user"]).toBe("alice");
     expect(parsed).not.toHaveProperty("x-user-id");
     expect(await statusForBlock(upstreamBlock(client, response))).toBe(200);
+  });
+});
+
+describe("PR 0b: CDN alternate headers, empty middleware request headers, and // open redirects", () => {
+  it("neutralizes Expires and CDN-Cache-Control on middleware immediate responses", async () => {
+    const mwResponse = new Response("secret", {
+      status: 200,
+      headers: {
+        Expires: "Wed, 21 Oct 2035 07:28:00 GMT",
+        "CDN-Cache-Control": "public, max-age=600",
+      },
+    });
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({ response: mwResponse, waitUntil: Promise.resolve() }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ response: mwResponse } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule);
+    const res = await handler(makeHeaders("/secret"));
+    const headers = res.immediateResponse!.headers!.setHeaders!;
+    const byKey = (k: string) =>
+      headers.find((h) => h.header.key.toLowerCase() === k)?.header.value;
+    expect(byKey("expires")).toBeUndefined();
+    expect(byKey("cdn-cache-control")).toBeUndefined();
+    expect(byKey("cache-control")).toBe("no-cache");
+  });
+
+  it("emits x-mw-request-headers: '{}' when middleware clears all request headers", async () => {
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(null, {
+          status: 200,
+          headers: {
+            "x-middleware-next": "1",
+            "x-middleware-override-headers": "",
+          },
+        }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockImplementation((_resp, reqHeaders) => {
+      for (const key of Array.from(reqHeaders.keys())) reqHeaders.delete(key);
+      return {} as any;
+    });
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule);
+    const res = await handler(makeHeaders("/about"));
+    const setHeaders = res.requestHeaders!.response!.headerMutation!.setHeaders!;
+    const mwReq = setHeaders.find((h) => h.header.key === "x-mw-request-headers")?.header.value;
+    expect(mwReq).toBe("{}");
+  });
+
+  it("does not relativize same-origin redirect whose pathname starts with // (open redirect guard)", async () => {
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      redirect: { url: new URL("https://example.com//evil.com"), status: 307 },
+    } as any);
+
+    const handler = createRequestHandler(makeManifest(), null);
+    const res = await handler([
+      { key: ":method", value: "GET" },
+      { key: ":path", value: "/go" },
+      { key: ":authority", value: "example.com" },
+      { key: ":scheme", value: "https" },
+    ]);
+    const headers = res.immediateResponse!.headers!.setHeaders!;
+    const location = headers.find((h) => h.header.key.toLowerCase() === "location")?.header.value;
+    expect(location).toBe("https://example.com//evil.com");
+  });
+
+  it("coalesces duplicate singleton request headers (first wins) and decodes non-UTF8 wire bytes as latin1", async () => {
+    let seenHeaders: Headers | undefined;
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      seenHeaders = params.headers;
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+
+    const handler = createRequestHandler(makeManifest(), null);
+    const res = await handler([
+      ...makeHeaders("/about"),
+      { key: "authorization", value: "Bearer first" },
+      { key: "authorization", value: "Bearer second" },
+      { key: "cookie", value: "a=1" },
+      { key: "cookie", value: "b=2" },
+      { key: "x-raw", rawValue: Buffer.from([0x61, 0xff, 0x62]) },
+    ]);
+
+    expect(res.requestHeaders).toBeDefined();
+    expect(seenHeaders?.get("authorization")).toBe("Bearer first");
+    expect(seenHeaders?.get("cookie")).toBe("a=1; b=2");
+    expect(seenHeaders?.get("x-raw")).toBe("a\xffb");
+  });
+
+  it("strips internal x-middleware-* (keeping x-middleware-skip) and HTTP/2 hop-by-hop headers from immediate responses", async () => {
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response("ok", {
+          status: 200,
+          headers: {
+            "x-middleware-next": "1",
+            "x-middleware-override-headers": "x-foo",
+            "x-middleware-request-x-foo": "bar",
+            "x-middleware-skip": "1",
+            connection: "keep-alive, x-hop-custom",
+            "keep-alive": "timeout=5",
+            "transfer-encoding": "chunked",
+            "x-hop-custom": "drop-me",
+            "x-safe": "keep-me",
+          },
+        }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule);
+    const res = await handler(makeHeaders("/secret"));
+    const keys = res.immediateResponse!.headers!.setHeaders!.map((h) => h.header.key);
+    expect(keys).toContain("x-safe");
+    expect(keys).toContain("x-middleware-skip");
+    expect(keys).not.toContain("x-middleware-next");
+    expect(keys).not.toContain("x-middleware-override-headers");
+    expect(keys).not.toContain("x-middleware-request-x-foo");
+    expect(keys).not.toContain("connection");
+    expect(keys).not.toContain("keep-alive");
+    expect(keys).not.toContain("transfer-encoding");
+    expect(keys).not.toContain("x-hop-custom");
+  });
+
+  it("merges pass-1 resolvedHeaders across an i18n trailing-slash retry", async () => {
+    let call = 0;
+    vi.mocked(resolveRoutes).mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        const firstHeaders = new Headers({ "x-from-pass1": "yes" });
+        firstHeaders.append("set-cookie", "p1=1; Path=/");
+        return {
+          redirect: { url: new URL("https://app.example.com/en/"), status: 308 },
+          resolvedHeaders: firstHeaders,
+        } as any;
+      }
+      const secondHeaders = new Headers({ "x-from-pass2": "yes" });
+      secondHeaders.append("set-cookie", "p2=2; Path=/");
+      return {
+        resolvedPathname: "/",
+        invocationTarget: { pathname: "/", query: {} },
+        resolvedHeaders: secondHeaders,
+      } as any;
+    });
+
+    const manifest = makeManifest({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+    });
+    const handler = createRequestHandler(manifest, null);
+    const res = await handler(makeHeaders("/"));
+    expect(call).toBe(2);
+    const setHeaders = res.requestHeaders!.response!.headerMutation!.setHeaders!;
+    const resolvedRaw = setHeaders.find((h) => h.header.key === "x-resolved-headers")?.header.value;
+    expect(resolvedRaw).toBeDefined();
+    const parsed = JSON.parse(resolvedRaw!);
+    expect(parsed["x-from-pass1"]).toBe("yes");
+    expect(parsed["x-from-pass2"]).toBe("yes");
+    expect(parsed["set-cookie"]).toEqual(["p1=1; Path=/", "p2=2; Path=/"]);
+  });
+
+  it("does not buffer the GET representation for a middleware HEAD response", async () => {
+    const response = new Response("", { headers: { "content-length": "5242880" } });
+    const middleware = {
+      default: vi.fn().mockResolvedValue({ response, waitUntil: Promise.resolve() }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+    const handler = createRequestHandler(makeManifest(), middleware, {
+      maxImmediateBodyBytes: 100,
+    });
+    const res = await handler(
+      makeHeaders("/big").map((h) => (h.key === ":method" ? { ...h, value: "HEAD" } : h)),
+    );
+    expect(res.immediateResponse?.status?.code).toBe(200);
+    expect(res.immediateResponse?.body).toHaveLength(0);
+    expect(response.bodyUsed).toBe(true);
+  });
+
+  it("caps oversized streaming middleware immediate response bodies with 502 and cancels the stream", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(64));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(stream, { status: 200 }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+    });
+    const res = await handler(makeHeaders("/big"));
+    expect(res.immediateResponse!.status!.code).toBe(502);
+    expect(cancelled).toBe(true);
+  });
+
+  it("cancels a stalled middleware response body stream when shedSignal aborts", async () => {
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(stalled, { status: 200 }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, { timeoutMs: 30 });
+    await expect(handler(makeHeaders("/stalled"))).rejects.toThrow();
+    expect(cancelled).toBe(true);
+  });
+
+  it("enforces the process-wide immediate body budget with 503", async () => {
+    let releaseFirst!: () => void;
+    const firstStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(80));
+      },
+      pull(controller) {
+        return new Promise<void>((resolve) => {
+          releaseFirst = () => {
+            controller.close();
+            resolve();
+          };
+        });
+      },
+    });
+    const secondStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(40));
+        controller.close();
+      },
+    });
+    let call = 0;
+    const middlewareModule = {
+      default: vi.fn().mockImplementation(async () => {
+        call += 1;
+        return {
+          response: new Response(call === 1 ? firstStream : secondStream, { status: 200 }),
+          waitUntil: Promise.resolve(),
+        };
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+    });
+    const firstPromise = handler(makeHeaders("/first"));
+    // Let first request read its 80-byte chunk and block in pull().
+    await new Promise((r) => setTimeout(r, 10));
+    const secondRes = await handler(makeHeaders("/second"));
+    expect(secondRes.immediateResponse!.status!.code).toBe(503);
+
+    releaseFirst();
+    const firstRes = await firstPromise;
+    expect(firstRes.immediateResponse!.status!.code).toBe(200);
+    expect((firstRes.immediateResponse!.body as Uint8Array).byteLength).toBe(80);
+  });
+
+  it("releases body budget promptly on overflow even when stream cancel() never resolves", async () => {
+    let call = 0;
+    const middlewareModule = {
+      default: vi.fn().mockImplementation(async () => {
+        call += 1;
+        if (call === 1) {
+          let chunks = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              chunks += 1;
+              controller.enqueue(new Uint8Array(chunks === 1 ? 80 : 40));
+            },
+            cancel() {
+              return new Promise(() => {});
+            },
+          });
+          return { response: new Response(stream, { status: 200 }), waitUntil: Promise.resolve() };
+        }
+        return {
+          response: new Response(new Uint8Array(80), { status: 200 }),
+          waitUntil: Promise.resolve(),
+        };
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+    });
+    const first = await handler(makeHeaders("/overflow"));
+    expect(first.immediateResponse!.status!.code).toBe(502);
+
+    // Budget was released despite the never-resolving cancel(), so the next 80-byte body succeeds.
+    const second = await handler(makeHeaders("/ok"));
+    expect(second.immediateResponse!.status!.code).toBe(200);
+    expect((second.immediateResponse!.body as Uint8Array).byteLength).toBe(80);
+  });
+
+  it("holds body budget until releaseRoutingResponse when releaseManagedByServer is enabled", async () => {
+    const middlewareModule = {
+      default: vi.fn().mockImplementation(async () => ({
+        response: new Response(new Uint8Array(80), { status: 200 }),
+        waitUntil: Promise.resolve(),
+      })),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+
+    const handler = createRequestHandler(makeManifest(), middlewareModule, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+      releaseManagedByServer: true,
+    });
+    const first = await handler(makeHeaders("/one"));
+    expect(first.immediateResponse!.status!.code).toBe(200);
+
+    // While first is still awaiting transport handoff, the 80-byte reservation blocks another 80-byte body.
+    const second = await handler(makeHeaders("/two"));
+    expect(second.immediateResponse!.status!.code).toBe(503);
+
+    // Once server transport finishes yielding and releases `first`, budget is available again.
+    releaseRoutingResponse(first);
+    const third = await handler(makeHeaders("/three"));
+    expect(third.immediateResponse!.status!.code).toBe(200);
+    releaseRoutingResponse(third);
+  });
+
+  it("validates :scheme and x-forwarded-proto with shared normalization and skips proof on tier divergence (CWE-345)", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const handler = createRequestHandler(makeManifest(), null);
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: {} },
+    } as any);
+
+    const base = [
+      { key: ":path", value: "/about" },
+      { key: ":method", value: "GET" },
+      { key: ":authority", value: "app.example.com" },
+      { key: "host", value: "app.example.com" },
+    ];
+
+    // :scheme=http behind a TLS-terminating outer LB setting x-forwarded-proto=https:
+    // both routing-service and pool-server derive "https", so the request succeeds and mints a valid proof.
+    const outerTlsLb = await handler([
+      ...base,
+      { key: ":scheme", value: "http" },
+      { key: "x-forwarded-proto", value: "https" },
+    ]);
+    expect(outerTlsLb.immediateResponse).toBeUndefined();
+    const outerTlsMutation = outerTlsLb.requestHeaders!.response!.headerMutation!;
+    const outerTlsProof = outerTlsMutation.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    expect(
+      verifyAsPool(outerTlsProof, {
+        target: "/about",
+        headers: poolViewOf(outerTlsMutation, { "x-forwarded-proto": "https" }),
+      }),
+    ).toBe(true);
+
+    // Invalid :scheme value
+    const invalidScheme = await handler([
+      ...base,
+      { key: ":scheme", value: "javascript" },
+      { key: "x-forwarded-proto", value: "https" },
+    ]);
+    expect(invalidScheme.immediateResponse?.status?.code).toBe(400);
+
+    // Invalid x-forwarded-proto value
+    const invalidProto = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "ftp" },
+    ]);
+    expect(invalidProto.immediateResponse?.status?.code).toBe(400);
+
+    // Empty x-forwarded-proto value
+    const emptyProto = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "" },
+    ]);
+    expect(emptyProto.immediateResponse?.status?.code).toBe(400);
+
+    // :scheme=https with absent x-forwarded-proto: pool derives "http", so no proof may be minted
+    vi.mocked(resolveRoutes).mockClear();
+    const missingProto = await handler([...base, { key: ":scheme", value: "https" }]);
+    expect(resolveRoutes).not.toHaveBeenCalled();
+    const missingMutation = missingProto.requestHeaders?.response?.headerMutation;
+    expect(missingMutation?.setHeaders ?? []).toEqual([]);
+    expect(missingMutation?.removeHeaders).toContain(INTERNAL_DISPATCH_PROOF_HEADER);
+
+    // Consistent comma-joined / duplicate x-forwarded-proto normalizes identically to pool
+    const duplicateProto = await handler([
+      ...base,
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-proto", value: "HTTPS" },
+      { key: "x-forwarded-proto", value: "http" },
+    ]);
+    const dupMutation = duplicateProto.requestHeaders!.response!.headerMutation!;
+    const dupProof = dupMutation.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    const atPool = poolViewOf(dupMutation, { "x-forwarded-proto": "HTTPS, http" });
+    expect(verifyAsPool(dupProof, { target: "/about", headers: atPool })).toBe(true);
+  });
+
+  it("binds traceparent and tracestate matcher headers into the dispatch proof (CWE-345)", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const manifest = makeManifest({
+      middleware: {
+        filePath: "mw.js",
+        matchers: [
+          {
+            regexp: "^/about$",
+            has: [
+              { type: "header", key: "traceparent", value: "00-1111.*" },
+              { type: "header", key: "tracestate", value: "tenant=a" },
+            ],
+          },
+        ],
+      },
+    });
+    const proofNames = buildProofHeaderNames(manifest);
+    expect(proofNames).toContain("traceparent");
+    expect(proofNames).toContain("tracestate");
+
+    const middlewareModule = {
+      default: vi.fn().mockResolvedValue({
+        response: new Response(null, { status: 200, headers: { "x-middleware-next": "1" } }),
+        waitUntil: Promise.resolve(),
+      }),
+      middleware: vi.fn(),
+    };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({} as any);
+
+    const handler = createRequestHandler(manifest, middlewareModule);
+
+    // 1. skip-nomatch verdict under traceparent B cannot transplant to traceparent A
+    const skipRes = await handler([
+      ...makeHeaders("/about"),
+      { key: "traceparent", value: "00-2222-3333-01" },
+      { key: "tracestate", value: "tenant=b" },
+    ]);
+    expect(getBoundTraceHeaders(skipRes)).toEqual(new Set(["traceparent", "tracestate"]));
+    const skipMut = skipRes.requestHeaders!.response!.headerMutation!;
+    const skipProof = skipMut.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    expect(skipMut.setHeaders!.find((h) => h.header.key === "x-mw-evaluated")!.header.value).toBe(
+      "skip-nomatch",
+    );
+    const skipView = poolViewOf(skipMut, {
+      traceparent: "00-2222-3333-01",
+      tracestate: "tenant=b",
+    });
+    expect(
+      verifyAsPool(skipProof, {
+        target: "/about",
+        headers: skipView,
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(true);
+    expect(
+      verifyAsPool(skipProof, {
+        target: "/about",
+        headers: { ...skipView, traceparent: "00-1111-3333-01" },
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(false);
+    expect(
+      verifyAsPool(skipProof, {
+        target: "/about",
+        headers: { ...skipView, tracestate: "tenant=a" },
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(false);
+
+    // 2. ran verdict also rejects mutated traceparent/tracestate
+    const ranRes = await handler([
+      ...makeHeaders("/about"),
+      { key: "traceparent", value: "00-1111-3333-01" },
+      { key: "tracestate", value: "tenant=a" },
+    ]);
+    const ranMut = ranRes.requestHeaders!.response!.headerMutation!;
+    const ranProof = ranMut.setHeaders!.find(
+      (h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER,
+    )!.header.value!;
+    expect(ranMut.setHeaders!.find((h) => h.header.key === "x-mw-evaluated")!.header.value).toBe(
+      "ran",
+    );
+    const ranView = poolViewOf(ranMut, {
+      traceparent: "00-1111-3333-01",
+      tracestate: "tenant=a",
+    });
+    expect(
+      verifyAsPool(ranProof, { target: "/about", headers: ranView, proofHeaderNames: proofNames }),
+    ).toBe(true);
+    expect(
+      verifyAsPool(ranProof, {
+        target: "/about",
+        headers: { ...ranView, traceparent: "00-9999-3333-01" },
+        proofHeaderNames: proofNames,
+      }),
+    ).toBe(false);
   });
 });

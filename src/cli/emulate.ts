@@ -5,13 +5,23 @@
 //
 // Usage: npx adapter-k8s emulate [--skip-build] [--port 8080]
 
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { outputDirName } from "./infrastructure-validation.js";
-import { execCapture, execOrThrow } from "./exec.js";
+import { outputDirName, validatedVariant } from "./infrastructure-validation.js";
+import { EXEC_TIMEOUTS, execCapture, execOrThrow, spawnStreaming } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { resolveContainerCli, CONTAINER_CLI_CANDIDATES } from "./container-runtime.js";
 import { COMPRESSION_ENVOY_IMAGE } from "../emit/envoy-compression.js";
@@ -136,10 +146,15 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
   ${CYAN}Pool Server${RESET}       :3000 ${DIM}(handler invocation)${RESET}
 `);
 
+  const tempDirs: string[] = [];
+
   // --- 1. Build if needed ---
   if (!skipBuild) {
     console.log(`${DIM}[build]${RESET} Running next build...`);
-    await execOrThrow("npx", ["next", "build"], { cwd: projectDir });
+    await execOrThrow("npx", ["next", "build"], {
+      cwd: projectDir,
+      timeoutMs: EXEC_TIMEOUTS.build,
+    });
   }
 
   const outputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
@@ -175,30 +190,37 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
   let valkeyUrl: string | undefined;
   if (cacheEnabled) {
     const dockerCheck = containerCli
-      ? await execCapture(containerCli, ["version", "--format", "ok"]).catch(() => null)
+      ? await execCapture(containerCli, ["version", "--format", "ok"], {
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        }).catch(() => null)
       : null;
     if (containerCli && dockerCheck && dockerCheck.exitCode === 0) {
       console.log(`${DIM}[valkey]${RESET} Starting on :${valkeyPort} (docker)...`);
-      await execCapture(containerCli, ["rm", "-f", valkeyContainerName]).catch(() => null);
-      const run = await execCapture(containerCli, [
-        "run",
-        "-d",
-        "--rm",
-        "--name",
-        valkeyContainerName,
-        "-p",
-        `127.0.0.1:${valkeyPort}:6379`,
-        EMULATE_VALKEY_IMAGE,
-      ]);
+      await execCapture(containerCli, ["rm", "-f", valkeyContainerName], {
+        timeoutMs: EXEC_TIMEOUTS.kubectl,
+      }).catch(() => null);
+      const run = await execCapture(
+        containerCli,
+        [
+          "run",
+          "-d",
+          "--rm",
+          "--name",
+          valkeyContainerName,
+          "-p",
+          `127.0.0.1:${valkeyPort}:6379`,
+          EMULATE_VALKEY_IMAGE,
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.cloudOperation },
+      );
       if (run.exitCode === 0) {
         // Readiness: PING until PONG (image pull + boot can take a few seconds).
         for (let i = 0; i < 30; i++) {
-          const ping = await execCapture(containerCli, [
-            "exec",
-            valkeyContainerName,
-            "valkey-cli",
-            "ping",
-          ]).catch(() => null);
+          const ping = await execCapture(
+            containerCli,
+            ["exec", valkeyContainerName, "valkey-cli", "ping"],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          ).catch(() => null);
           if (ping && ping.exitCode === 0 && ping.stdout.trim() === "PONG") {
             valkeyUrl = `redis://127.0.0.1:${valkeyPort}`;
             break;
@@ -222,10 +244,15 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     }
   }
 
-  // --- 2. Copy configs (always refresh from build output) ---
-  const configDir = path.join(projectDir, "config");
+  // --- 2. Stage configs under .k8s-adapter/emulate-config (variant-scoped, gitignored; never pollute projectDir/config) ---
+  const variant = validatedVariant();
+  const configDir = path.join(
+    projectDir,
+    ".k8s-adapter",
+    variant ? `emulate-config.${variant}` : "emulate-config",
+  );
   {
-    const { mkdirSync, copyFileSync } = await import("node:fs");
+    rmSync(configDir, { recursive: true, force: true });
     mkdirSync(configDir, { recursive: true });
     // Copy manifests from build output
     const manifest = path.join(outputDir, "routing-manifest.json");
@@ -234,7 +261,6 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     if (existsSync(staticAssets))
       copyFileSync(staticAssets, path.join(configDir, "static-assets.json"));
     // Copy pool manifests
-    const { readdirSync } = await import("node:fs");
     for (const f of readdirSync(outputDir)) {
       if (f.startsWith("pool-manifest-")) {
         copyFileSync(path.join(outputDir, f), path.join(configDir, f));
@@ -260,7 +286,7 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
 
   // --- 3. Start Pool Server ---
   console.log(`${DIM}[pool-server]${RESET} Starting on :3000...`);
-  const poolServer = spawn("node", [path.join(distDir, "pool-server.cjs")], {
+  const poolServer = spawnStreaming("node", [path.join(distDir, "pool-server.cjs")], {
     cwd: projectDir,
     env: {
       ...process.env,
@@ -274,16 +300,15 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
       ...(valkeyUrl ? { VALKEY_URL: valkeyUrl } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
+    onError: (err) => {
+      console.error(
+        `${RED}Failed to start pool server: ${sanitizeForTerminal(err.message)}${RESET}`,
+      );
+      cleanup(children, [envoyContainerName, valkeyContainerName], containerCli, tempDirs);
+      process.exit(1);
+    },
   });
   children.push(poolServer);
-
-  // A spawn "error" event (e.g. ENOENT on the interpreter) with no listener crashes
-  // the process with a bare stack — fail cleanly instead.
-  poolServer.on("error", (err) => {
-    console.error(`${RED}Failed to start pool server: ${err.message}${RESET}`);
-    cleanup(children, [envoyContainerName, valkeyContainerName], containerCli);
-    process.exit(1);
-  });
 
   poolServer.stdout?.on("data", (d) => {
     for (const raw of d.toString().split("\n").filter(Boolean)) {
@@ -306,7 +331,7 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
 
   // --- 4. Start Routing Service ---
   console.log(`${DIM}[routing-service]${RESET} Starting on :8443...`);
-  const routingService = spawn("node", [path.join(distDir, "routing-service.cjs")], {
+  const routingService = spawnStreaming("node", [path.join(distDir, "routing-service.cjs")], {
     cwd: projectDir,
     env: {
       ...process.env,
@@ -322,14 +347,15 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
       INTERNAL_HEADER_SECRET: internalSecret,
     },
     stdio: ["ignore", "pipe", "pipe"],
+    onError: (err) => {
+      console.error(
+        `${RED}Failed to start routing service: ${sanitizeForTerminal(err.message)}${RESET}`,
+      );
+      cleanup(children, [envoyContainerName, valkeyContainerName], containerCli, tempDirs);
+      process.exit(1);
+    },
   });
   children.push(routingService);
-
-  routingService.on("error", (err) => {
-    console.error(`${RED}Failed to start routing service: ${err.message}${RESET}`);
-    cleanup(children, [envoyContainerName, valkeyContainerName], containerCli);
-    process.exit(1);
-  });
 
   routingService.stdout?.on("data", (d) => {
     for (const raw of d.toString().split("\n").filter(Boolean)) {
@@ -354,6 +380,9 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
   const envoyYamlSource = resolveEmulateEnvoyConfig(distDir);
 
   const envoyYaml = renderEnvoyConfigForPort(envoyYamlSource, port, compressionEnabled);
+  if (envoyYaml !== envoyYamlSource) {
+    tempDirs.push(path.dirname(envoyYaml));
+  }
 
   let envoyChild: ChildProcess | null = null;
 
@@ -362,14 +391,16 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     // Check for local envoy or docker
     // Check for Envoy PROXY binary (not `envoy` the SSH agent manager)
     // The real Envoy proxy responds to `--version` with "envoy version:"
-    const envoyCheck = await execCapture("envoy", ["--version"]).catch(() => null);
+    const envoyCheck = await execCapture("envoy", ["--version"], {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    }).catch(() => null);
     const isEnvoyProxy =
       envoyCheck &&
       envoyCheck.exitCode === 0 &&
       (envoyCheck.stdout + envoyCheck.stderr).includes("version:");
     if (isEnvoyProxy) {
       console.log(`${DIM}[envoy]${RESET} Starting on :${port} (local binary)...`);
-      envoyChild = spawn("envoy", ["-c", envoyYaml, "--log-level", "warn"], {
+      envoyChild = spawnStreaming("envoy", ["-c", envoyYaml, "--log-level", "warn"], {
         stdio: ["ignore", "pipe", "pipe"],
       });
     } else if (!containerCli) {
@@ -382,7 +413,7 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
       );
     } else {
       console.log(`${DIM}[envoy]${RESET} Starting on :${port} (${containerCli})...`);
-      envoyChild = spawn(
+      envoyChild = spawnStreaming(
         containerCli,
         [
           "run",
@@ -455,13 +486,18 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     ready = true;
     for (const p of ports) {
       const ok = await new Promise<boolean>((resolve) => {
-        const s = require("net").createConnection(p, "127.0.0.1");
-        s.on("connect", () => {
+        const s = createConnection(p, "127.0.0.1");
+        let settled = false;
+        const finish = (value: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           s.destroy();
-          resolve(true);
-        });
-        s.on("error", () => resolve(false));
-        setTimeout(() => resolve(false), 300);
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(false), 300);
+        s.on("connect", () => finish(true));
+        s.on("error", () => finish(false));
       });
       if (!ok) {
         ready = false;
@@ -473,12 +509,12 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     // Check for crashes — Envoy failing is non-fatal, pool/routing crashing is fatal
     if (poolServer.exitCode !== null) {
       console.error(`${RED}Pool server crashed. Check logs above.${RESET}`);
-      cleanup(children, [envoyContainerName, valkeyContainerName], containerCli);
+      cleanup(children, [envoyContainerName, valkeyContainerName], containerCli, tempDirs);
       process.exit(1);
     }
     if (routingService.exitCode !== null) {
       console.error(`${RED}Routing service crashed. Check logs above.${RESET}`);
-      cleanup(children, [envoyContainerName, valkeyContainerName], containerCli);
+      cleanup(children, [envoyContainerName, valkeyContainerName], containerCli, tempDirs);
       process.exit(1);
     }
     if (envoyChild && envoyChild.exitCode !== null) {
@@ -499,7 +535,7 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
       `${RED}Timed out after 30s waiting for services on port(s): ${ports.join(", ")}. ` +
         `Check the logs above.${RESET}`,
     );
-    cleanup(children, [envoyContainerName, valkeyContainerName], containerCli);
+    cleanup(children, [envoyContainerName, valkeyContainerName], containerCli, tempDirs);
     process.exit(1);
   }
 
@@ -519,7 +555,7 @@ ${GREEN}${BOLD}Ready!${RESET}
   // --- 7. Keep alive + cleanup ---
   const shutdown = () => {
     console.log(`\n${DIM}Shutting down...${RESET}`);
-    cleanup(children, [envoyContainerName, valkeyContainerName], containerCli);
+    cleanup(children, [envoyContainerName, valkeyContainerName], containerCli, tempDirs);
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
@@ -537,14 +573,25 @@ ${GREEN}${BOLD}Ready!${RESET}
   await new Promise(() => {});
 }
 
-function cleanup(children: ChildProcess[], containerNames: string[], containerCli: string | null) {
+function cleanup(
+  children: ChildProcess[],
+  containerNames: string[],
+  containerCli: string | null,
+  tempDirs: string[] = [],
+) {
   for (const child of children) {
     child.kill("SIGTERM");
+  }
+  for (const dir of tempDirs) {
+    rmSync(dir, { recursive: true, force: true });
   }
   // Kill the containers (envoy, valkey) if running. Ignore a spawn error here — no runtime
   // may be installed at all (envoy may have run as a local binary and the cache fallback
   // needs no container), and an unhandled "error" event during cleanup would mask the real
   // failure.
   if (!containerCli) return;
-  spawn(containerCli, ["rm", "-f", ...containerNames], { stdio: "ignore" }).on("error", () => {});
+  spawnStreaming(containerCli, ["rm", "-f", ...containerNames], {
+    stdio: "ignore",
+    onError: () => {},
+  });
 }

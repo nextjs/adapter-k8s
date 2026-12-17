@@ -9,6 +9,7 @@ import { runEmit } from "./emit.js";
 import { runDestroy } from "./destroy.js";
 import { runDoctor } from "./doctor.js";
 import { runDescribe } from "./describe.js";
+import { warmupLabelPattern } from "../cutover/service-selector.js";
 import { runRollback } from "./rollback.js";
 import { runTail } from "./tail.js";
 import { runEmulate } from "./emulate.js";
@@ -42,6 +43,7 @@ const BOOLEAN_FLAGS = new Set([
 // Value flags REQUIRE a value — a missing value is a hard error, never a silent `true`
 // (a `--project-id` that parsed as boolean would later crash deep inside init).
 const VALUE_FLAGS = new Set([
+  "resume-warmup",
   "project-id",
   "region",
   "host",
@@ -126,6 +128,18 @@ export function parseArgs(argv: string[]): {
     return { command: "help", flags };
   }
 
+  const resume = flags["resume-warmup"];
+  if (
+    resume !== undefined &&
+    (command !== "rollback" ||
+      flags["dry-run"] ||
+      typeof resume !== "string" ||
+      !warmupLabelPattern.test(resume))
+  ) {
+    throw new Error(
+      "--resume-warmup requires rollback and the exact adapter-k8s.io/warm-… label from the interrupted Service",
+    );
+  }
   // Validate --port at the boundary: parseInt("abc", 10) is NaN, which would otherwise
   // flow into emulate's Envoy listener config and readiness probe silently.
   if (flags["port"] !== undefined) {
@@ -181,6 +195,7 @@ Options:
   --release-name <name>    Helm release name (default: verified build/infra metadata, then directory)
   --namespace <name>       Kubernetes namespace (init; default: persisted value or default)
   --standard               Provision a GKE Standard cluster instead of Autopilot (init)
+  --resume-warmup <label>  Resume an interrupted single-pool GKE rollback after stopping the prior CLI
   --skip-build             Skip next build (deploy, emulate)
   --skip-push              Skip docker build + push (deploy)
   --skip-cleanup           Keep outgoing capacity and superseded resources after cutover
@@ -226,6 +241,47 @@ Options:
 Flags may be given as --flag value or --flag=value. Boolean flags (e.g. --dry-run)
 never take a value.
   `);
+}
+
+export function validateEmitCliFlags(
+  command: string,
+  flags: Record<string, string | boolean>,
+): {
+  secrets: "external" | "inline" | "sops" | undefined;
+  sopsConfig: string | undefined;
+  cutover: "none" | "job" | undefined;
+  cutoverImage: string | undefined;
+} {
+  if (flags["dry-run"] === true) {
+    throw new Error(
+      `Flag --dry-run is not supported with ${command === "emit" ? "emit" : "deploy --render-only"}. ` +
+        `Use --skip-build and/or --skip-push to skip build or push steps.`,
+    );
+  }
+  const secrets = flags["secrets"] as string | undefined;
+  if (
+    secrets !== undefined &&
+    secrets !== "external" &&
+    secrets !== "inline" &&
+    secrets !== "sops"
+  ) {
+    throw new Error(
+      `Flag --secrets must be "external", "sops" or "inline" (got ${JSON.stringify(secrets)})`,
+    );
+  }
+  const sopsConfig = flags["sops-config"] as string | undefined;
+  if (sopsConfig !== undefined && secrets !== "sops") {
+    throw new Error(`Flag --sops-config only applies with --secrets sops`);
+  }
+  const cutover = flags["cutover"] as string | undefined;
+  if (cutover !== undefined && cutover !== "none" && cutover !== "job") {
+    throw new Error(`Flag --cutover must be "none" or "job" (got ${JSON.stringify(cutover)})`);
+  }
+  const cutoverImage = flags["cutover-image"] as string | undefined;
+  if (cutoverImage !== undefined && cutover !== "job") {
+    throw new Error(`Flag --cutover-image only applies with --cutover job`);
+  }
+  return { secrets, sopsConfig, cutover, cutoverImage };
 }
 
 async function main(): Promise<void> {
@@ -350,31 +406,7 @@ async function main(): Promise<void> {
       // `deploy --render-only` is the documented alias for `emit` (GitOps PR1, §4.2):
       // both run the pipeline-safe steps and write the bundle, never touching a cluster.
       if (command === "emit" || flags["render-only"] === true) {
-        const secrets = flags["secrets"] as string | undefined;
-        if (
-          secrets !== undefined &&
-          secrets !== "external" &&
-          secrets !== "inline" &&
-          secrets !== "sops"
-        ) {
-          throw new Error(
-            `Flag --secrets must be "external", "sops" or "inline" (got ${JSON.stringify(secrets)})`,
-          );
-        }
-        const sopsConfig = flags["sops-config"] as string | undefined;
-        if (sopsConfig !== undefined && secrets !== "sops") {
-          throw new Error(`Flag --sops-config only applies with --secrets sops`);
-        }
-        const cutover = flags["cutover"] as string | undefined;
-        if (cutover !== undefined && cutover !== "none" && cutover !== "job") {
-          throw new Error(
-            `Flag --cutover must be "none" or "job" (got ${JSON.stringify(cutover)})`,
-          );
-        }
-        const cutoverImage = flags["cutover-image"] as string | undefined;
-        if (cutoverImage !== undefined && cutover !== "job") {
-          throw new Error(`Flag --cutover-image only applies with --cutover job`);
-        }
+        const { secrets, sopsConfig, cutover, cutoverImage } = validateEmitCliFlags(command, flags);
         await runEmit({
           projectDir,
           releaseName,
@@ -423,6 +455,7 @@ async function main(): Promise<void> {
 
     case "rollback": {
       await runRollback({
+        resumeLabel: flags["resume-warmup"] as string | undefined,
         projectDir,
         releaseName,
         skipCleanup: flags["skip-cleanup"] === true,

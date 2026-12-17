@@ -192,6 +192,18 @@ export interface K8sAdapterConfig {
     /** Node/subnet range(s) the strict posture admits for kubelet probes (S22). */
     nodeCidrs?: string[];
   };
+  /**
+   * SSRF address policy for HTTP `external-rewrite` proxying (middleware / `next.config` rewrites
+   * targeting external URLs). Cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`),
+   * unspecified (`0.0.0.0/8`, `::`), and loopback (`127.0.0.0/8`, `::1`) are always blocked by
+   * default. RFC1918 / CGNAT / IPv6 ULA private backends are allowed by default so cluster-internal
+   * services work; set `blockPrivateAddresses: true` to restrict external rewrites to public IPs.
+   */
+  externalRewrites?: {
+    blockPrivateAddresses?: boolean;
+    /** Explicit opt-in for local dev/testing against loopback mock upstreams (default: false). */
+    allowLoopback?: boolean;
+  };
   /** Build-time Kubernetes composition. Legacy `provider` blocks are translated into this. */
   target?: KubernetesTargetDefinition;
   /**
@@ -370,6 +382,11 @@ export interface RoutingManifest {
    * must not resume, so it cannot select this behavior safely.
    */
   pprCapableRoutes?: Record<string, { rootParams: string[]; allowQuery?: string[] }>;
+  /** Build-configured SSRF policy for HTTP `external-rewrite` proxying. */
+  externalRewrites?: {
+    blockPrivateAddresses?: boolean;
+    allowLoopback?: boolean;
+  };
   nextVersion: string;
 }
 

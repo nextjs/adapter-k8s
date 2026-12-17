@@ -1,3 +1,4 @@
+import type { RouteKind } from "next/dist/server/route-kind.js";
 // tests/pool-server/handler-loader.test.ts
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
@@ -184,6 +185,36 @@ describe("resolveRouteHandlerExport", () => {
 });
 
 describe("createHandlerLoader", () => {
+  it("uses the installed Next key for two owners sharing a URL and keeps legacy root keys", async () => {
+    const { getRouteCacheKey } = await import("next/dist/server/lib/route-cache-key.js");
+    // RouteKind is an ambient const enum in Next’s declarations.
+    const owners = [
+      { kind: "APP_PAGE" as RouteKind.APP_PAGE, sourceRoute: "/(one)/page" },
+      { kind: "APP_PAGE" as RouteKind.APP_PAGE, sourceRoute: "/(two)/page" },
+      { kind: "PAGES" as RouteKind.PAGES, sourceRoute: "/[slug]" },
+    ];
+    const outputs = Object.fromEntries(
+      ["a", "b", "c", "legacy"].map((id) => [
+        id,
+        { id, pathname: "/", filePath: id, runtime: "nodejs", type: "APP_PAGE" },
+      ]),
+    );
+    const loader = createHandlerLoader(
+      {
+        buildId: "test123",
+        poolName: "ssr",
+        outputs,
+      } as unknown as import("../../src/types.js").PoolManifest,
+      async (id) => ({ default: { routeModule: { cacheOwner: owners["abc".indexOf(id)] } } }),
+    );
+    for (const [idx, id] of ["a", "b", "c"].entries()) {
+      for (const pathname of ["/", "/index", "/posts/hello"]) {
+        expect(await loader.storedKey(id, pathname)).toBe(getRouteCacheKey(pathname, owners[idx]!));
+      }
+    }
+    expect(await loader.storedKey("legacy", "/")).toBe("/index");
+  });
+
   it("imports one module for its HTTP and WebSocket entrypoints", async () => {
     const handler = () => {};
     const upgradeHandler = () => {};
@@ -282,7 +313,7 @@ describe("createHandlerLoader", () => {
       }
     }
     const routeModule = {
-      getResponseCache: () => {
+      getResponseCache: (_req?: unknown) => {
         throw new Error("original latch should have been replaced");
       },
     };
@@ -322,7 +353,7 @@ describe("createHandlerLoader", () => {
         return generator({ forceStaticRender: false });
       }
     }
-    const routeModule = { getResponseCache: () => undefined };
+    const routeModule = { getResponseCache: (_req?: unknown) => undefined };
     const loader = createHandlerLoader(
       {
         buildId: "test123",
@@ -388,7 +419,7 @@ describe("createHandlerLoader", () => {
 
   it("refuses a ResponseCache runtime without the required revalidation seam", async () => {
     class IncompatibleResponseCache {}
-    const routeModule = { getResponseCache: () => undefined };
+    const routeModule = { getResponseCache: (_req?: unknown) => undefined };
     const loader = createHandlerLoader(
       {
         buildId: "test123",
@@ -411,7 +442,7 @@ describe("createHandlerLoader", () => {
         return null;
       }
     }
-    const routeModule = { getResponseCache: () => undefined };
+    const routeModule = { getResponseCache: (_req?: unknown) => undefined };
     const handler = () => undefined;
     const loadModule = vi.fn().mockResolvedValue({ handler, routeModule });
     const loader = createHandlerLoader(
@@ -435,7 +466,7 @@ describe("createHandlerLoader", () => {
   it("persists normal and prefetch PPR misses through Next's real minimal ResponseCache", async () => {
     const routeModule = {
       cacheOwner: { kind: "APP_PAGE", sourceRoute: "/page" },
-      getResponseCache: () => {
+      getResponseCache: (_req?: unknown) => {
         throw new Error("original latch should have been replaced");
       },
     };

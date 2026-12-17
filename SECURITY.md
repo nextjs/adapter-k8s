@@ -125,6 +125,24 @@ Two rules regardless of provider:
 
 **Residual risk:** the namespace is configurable and defaults to `default`. Without admission restrictions, an actor who can create Pods in the registration Job’s namespace can select its Kubernetes service account and mount that namespace’s Secrets. The deploy identity’s permitted traffic-extension operations apply project-wide, including other releases’ resources. Separate namespaces alone do not narrow that IAM binding.
 
+## In-cluster lifecycle RBAC and admission reservation
+
+Two optional features emit namespace-scoped ServiceAccounts with Kubernetes API access:
+
+- **Previous-build retention cleanup (`<release>-retire-<hash>`)**: grants `deployments/scale` `patch` ONLY via `resourceNames` naming the already-parked standby build's Deployments (never populated during `helm upgrade` while the outgoing build is still live, armed only after cutover + state commit succeeds, and revoked immediately before `rollback` switches traffic back).
+- **GitOps cutover Job (`<release>-cutover-sa`, `--cutover job`)**: scopes `secrets` `get`, `services` `patch`/`delete`, `deployments` `patch`/`delete`, `deployments/scale` `patch`/`update`, `horizontalpodautoscalers` `patch`/`delete`, `configmaps` `update`/`patch`/`delete`, and `batch/jobs` `delete` strictly via `resourceNames` to this release's emit-time object inventory, and omits `pods/exec` unless previous-build retention is enabled.
+
+**Important residual limits of namespace-scoped RBAC:**
+
+1. Setting `automountServiceAccountToken: false` on a ServiceAccount prevents accidental token mounting when a Pod omits the field, **not** intentional selection by a Pod creator (who can specify `automountServiceAccountToken: true`).
+2. When `hasRoutingTier` is true, the in-cluster cutover Role must still hold `deployments` `patch` on `<release>-routing-service` (to revert the routing tier on gate failure), and Kubernetes RBAC does not apply `resourceNames` to `configmaps` `create`. Because a Deployment `patch` can alter that Deployment's pod template, treat `<release>-cutover-sa` as a sensitive release-lifecycle identity.
+
+In shared namespaces where lower-trust principals can create Pods or Jobs, **either** run with `--cutover none` (using external/CLI cutover with no in-cluster cutover ServiceAccount) **or** apply the emitted Kubernetes 1.33+ `ValidatingAdmissionPolicy` (`templates/lifecycle-admission-policy.yaml`, opt-in via `--set admission.reserveLifecycleServiceAccounts=true` with `--set-json admission.allowedCutoverJobCreators='["<gitops-controller-sa>"]'`):
+
+- Restricts `pods` selecting `<release>-retire-<hash>` or `<release>-cutover-sa` strictly to `request.userInfo.username == "system:serviceaccount:kube-system:job-controller"`.
+- Denies all `pods/ephemeralcontainers` attachment on Pods using either lifecycle ServiceAccount.
+- Restricts `batch/v1` `jobs` selecting `<release>-retire-<hash>` strictly to `system:serviceaccount:kube-system:cronjob-controller`, and enforces `allowedCutoverJobCreators` plus exact container image/command/args/env allowlists (blocking `NODE_OPTIONS` and command overrides) on `cutover-sa` Jobs.
+
 ## Other defaults
 
 - **HTTPS redirect**: with TLS enabled, the chart emits an HTTP→HTTPS `RequestRedirect` route so plaintext is never served.

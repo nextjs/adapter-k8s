@@ -6,6 +6,7 @@ import {
   sanitizeK8sName,
   assertSafeBuildId,
   assertSafeImageReference,
+  assertSafeNodeArchitecture,
   assertSafePoolName,
   assertSafeProbePath,
   assertSafeQuantity,
@@ -200,6 +201,7 @@ export function renderDeployment({
   if (imageDigest !== undefined) assertSafeImageDigest(imageDigest);
   if (replicas !== undefined) assertSafeReplicaCount(replicas, "replicas");
   if (providerName !== undefined) assertSafeTelemetryProviderName(providerName);
+  assertSafeNodeArchitecture(nodeArchitecture);
   const normalizedDistDir = normalizeNextDistDir(distDir);
   const cacheMountPath = path.posix.join("/app", normalizedDistDir, "cache");
 
@@ -228,16 +230,17 @@ export function renderDeployment({
     ? `\n            - name: ADAPTER_K8S_PROVIDER_NAME\n              value: ${JSON.stringify(providerName)}`
     : "";
 
-  // User-supplied runtime environment. Rendered AFTER the adapter's own entries: Kubernetes
-  // takes the last occurrence of a duplicated name, so this ordering makes "user config can
-  // never shadow a built-in" a property of the output rather than of validation alone
-  // (validateConfig rejects the collision too — belt and braces, cheap).
+  // User-supplied runtime environment. Both `validateConfig` and `renderUserEnvBlocks` reject
+  // any reserved adapter built-in (including `NEXT_DEPLOYMENT_ID` when configured) so user env
+  // can never shadow a built-in (Kubernetes evaluates duplicate `env:` entries last-wins).
   //
   // Every interpolated string is JSON.stringify'd (env values must be YAML strings, and a
   // bare `1.20` or `yes` would parse as a float/bool and be rejected at apply time) and then
   // escapeHelmActions'd, because chart templates are Go-template-evaluated before the YAML is
   // parsed — see the S5 note in utils.ts.
-  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom);
+  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom, {
+    hasDeploymentId: Boolean(deploymentId),
+  });
 
   // N60. Literal quantities are validated here too: a `.Values`-sourced quantity is
   // already checked in values-yaml.ts, but a direct literal reaches the pod spec here.
@@ -323,6 +326,14 @@ export function renderDeployment({
             - name: ADAPTER_K8S_LISTEN_HOST
               value: "127.0.0.1"`
       : "");
+  const middleCacheKeepAliveEnv =
+    env?.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS !== undefined
+      ? renderUserEnvBlocks(
+          { ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS: env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS },
+          undefined,
+          { hasDeploymentId: Boolean(deploymentId) },
+        ).userEnv
+      : "";
   const middleCacheContainer = middleCache
     ? `        - name: middle-cache
           image: "${imageRef}"
@@ -332,7 +343,7 @@ export function renderDeployment({
             - name: GOMEMLIMIT
               value: "192MiB"
             - name: MIDDLE_CACHE_LISTEN_ADDRESS
-              value: "${compression ? "127.0.0.1:3002" : ":3000"}"
+              value: "${compression ? "127.0.0.1:3002" : ":3000"}"${middleCacheKeepAliveEnv}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -458,6 +469,7 @@ ${podLabels}
 ${pullSecretsBlock}${nodeSelector}      securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
@@ -525,7 +537,7 @@ ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / r
             # and ephemeral: correct (if unshared) degradation, never durable state. It
             # grows without bound in that fallback, hence the sizeLimit below.
             - name: next-cache
-              mountPath: ${JSON.stringify(cacheMountPath)}
+              mountPath: ${escapeHelmActions(JSON.stringify(cacheMountPath))}
           # N71. Probe timings are explicit, not inherited. The HTTP listener only comes up
           # at the END of startPoolServer (after .env loading and awaited instrumentation
           # registration), so everything before listen() is connection-refused: with the

@@ -2,17 +2,20 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -328,5 +331,378 @@ func TestShutdownDrainsInFlightResponse(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUpstreamIdleConnTimeoutAndReuse(t *testing.T) {
+	if got := upstreamIdleConnTimeout(""); got != 60*time.Second {
+		t.Fatalf("default idle timeout = %v, want 60s", got)
+	}
+	if got := upstreamIdleConnTimeout("75000"); got != 60*time.Second {
+		t.Fatalf("75000ms idle timeout = %v, want 60s", got)
+	}
+	if got := upstreamIdleConnTimeout("30000"); got != 15*time.Second {
+		t.Fatalf("30000ms idle timeout = %v, want 15s", got)
+	}
+	if got := upstreamIdleConnTimeout("10000"); got != 5*time.Second {
+		t.Fatalf("10000ms idle timeout = %v, want 5s", got)
+	}
+	if got := upstreamIdleConnTimeout("invalid"); got != 60*time.Second {
+		t.Fatalf("invalid idle timeout = %v, want 60s", got)
+	}
+
+	c, _, _ := fixture(t)
+	var conns atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	upstream.Start()
+	defer upstream.Close()
+
+	target, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(newProxyHandler(c, target, 80*time.Millisecond))
+	defer proxy.Close()
+
+	get := func() {
+		t.Helper()
+		res, err := proxy.Client().Get(proxy.URL + "/ping")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != 200 || string(b) != "ok" {
+			t.Fatalf("unexpected response: %d %q", res.StatusCode, b)
+		}
+	}
+
+	// Back-to-back requests reuse the single idle upstream connection.
+	get()
+	get()
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused upstream conn, got %d", got)
+	}
+	// After exceeding IdleConnTimeout, Go closes the idle socket cleanly and dials a new one.
+	time.Sleep(130 * time.Millisecond)
+	get()
+	if got := conns.Load(); got != 2 {
+		t.Fatalf("expected fresh upstream conn after idle timeout, got %d", got)
+	}
+}
+
+func TestUpstreamProxyErrorLogsAndReturnsBadGateway(t *testing.T) {
+	c, _, _ := fixture(t)
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	target, _ := url.Parse(closed.URL)
+	closed.Close()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	proxy := httptest.NewServer(proxyHandler(c, target))
+	defer proxy.Close()
+
+	res, err := proxy.Client().Get(proxy.URL + "/dynamic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", res.StatusCode)
+	}
+	if !strings.Contains(string(b), "Bad Gateway") || strings.Contains(string(b), "Asset unavailable") {
+		t.Fatalf("body = %q, want Bad Gateway distinct from Asset unavailable", b)
+	}
+	if res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", res.Header.Get("Cache-Control"))
+	}
+	if !strings.Contains(logBuf.String(), "middle cache upstream error") {
+		t.Fatalf("expected upstream error log, got %q", logBuf.String())
+	}
+}
+
+func TestLargeAssetCachesEtagAcrossSaturatedReads(t *testing.T) {
+	dir := t.TempDir()
+	name := "bundle.js"
+	payload := bytes.Repeat([]byte("a"), maxFileBytes+4096)
+	if err := os.WriteFile(filepath.Join(dir, name), payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	c, err := newFileCache(root, []asset{{FilePath: name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(name))
+	id := hex.EncodeToString(sum[:])
+
+	w := httptest.NewRecorder()
+	c.serve(w, httptest.NewRequest("GET", "/bundle.js", nil), id)
+	if w.Code != 200 || w.Body.Len() != len(payload) {
+		t.Fatalf("first GET: %d len=%d", w.Code, w.Body.Len())
+	}
+	etag := w.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing etag for >1 MiB asset")
+	}
+
+	// Saturate c.reads to prove subsequent HEAD / If-None-Match do not re-hash or drop ETag.
+	for range cap(c.reads) {
+		c.reads <- struct{}{}
+	}
+
+	r304 := httptest.NewRequest("GET", "/bundle.js", nil)
+	r304.Header.Set("If-None-Match", etag)
+	w304 := httptest.NewRecorder()
+	c.serve(w304, r304, id)
+	if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 {
+		t.Fatalf("conditional GET under read saturation: %d len=%d", w304.Code, w304.Body.Len())
+	}
+
+	wHead := httptest.NewRecorder()
+	c.serve(wHead, httptest.NewRequest("HEAD", "/bundle.js", nil), id)
+	if wHead.Code != 200 || wHead.Header().Get("ETag") != etag || wHead.Header().Get("Content-Length") != strconv.Itoa(len(payload)) {
+		t.Fatalf("HEAD under read saturation: %d etag=%q len=%q", wHead.Code, wHead.Header().Get("ETag"), wHead.Header().Get("Content-Length"))
+	}
+
+	for i := range maxEntries + 10 {
+		c.putLargeEtag(fmt.Sprintf("large-%d", i), `"e"`)
+	}
+	if c.largeEtagsLRU.Len() != maxEntries {
+		t.Fatalf("largeEtags len = %d, want %d", c.largeEtagsLRU.Len(), maxEntries)
+	}
+}
+
+func TestNonOriginFormUrlsRejected(t *testing.T) {
+	c, _, _ := fixture(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("upstream should not receive non-origin-form request %q", r.RequestURI)
+		w.WriteHeader(200)
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(proxyHandler(c, target))
+	defer proxy.Close()
+
+	addr := strings.TrimPrefix(proxy.URL, "http://")
+	for _, rawReq := range []string{
+		"GET http://evil.example/secret HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+		"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\nConnection: close\r\n\r\n",
+	} {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		fmt.Fprint(conn, rawReq)
+		res, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "GET"})
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("req %q: status = %d, want 400", rawReq, res.StatusCode)
+		}
+		if res.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("req %q: Cache-Control = %q, want no-store", rawReq, res.Header.Get("Cache-Control"))
+		}
+	}
+
+	// Direct handler test for asterisk-form RequestURI (net/http intercepts OPTIONS * before handlers).
+	req := httptest.NewRequest("GET", "/", nil)
+	req.RequestURI = "*"
+	w := httptest.NewRecorder()
+	proxyHandler(c, target).ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("asterisk-form RequestURI: status=%d cache-control=%q", w.Code, w.Header().Get("Cache-Control"))
+	}
+}
+
+func TestErrorAnd503ClearStaleHeaders(t *testing.T) {
+	c, id, _ := fixture(t)
+
+	seedStaleHeaders := func(h http.Header) {
+		h.Set("Content-Encoding", "br")
+		h.Set("Cache-Tag", "page-tag")
+		h.Set("X-Next-Cache-Tags", "internal-tag")
+		h.Set("ETag", `"stale"`)
+		h.Set("Content-Length", "999")
+	}
+	assertCleared := func(t *testing.T, h http.Header) {
+		t.Helper()
+		for _, name := range []string{"Content-Encoding", "Cache-Tag", "X-Next-Cache-Tags", "ETag"} {
+			if got := h.Get(name); got != "" {
+				t.Fatalf("stale header %s was not cleared: %q", name, got)
+			}
+		}
+		if h.Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", h.Get("Cache-Control"))
+		}
+	}
+
+	// 502 assetError
+	w502 := httptest.NewRecorder()
+	seedStaleHeaders(w502.Header())
+	c.serve(w502, httptest.NewRequest("GET", "/", nil), "missing")
+	if w502.Code != http.StatusBadGateway || !strings.Contains(w502.Body.String(), "Asset unavailable") {
+		t.Fatalf("assetError: %d %q", w502.Code, w502.Body.String())
+	}
+	assertCleared(t, w502.Header())
+
+	// 503 capacity exhausted
+	for range cap(c.serves) {
+		c.serves <- struct{}{}
+	}
+	w503 := httptest.NewRecorder()
+	seedStaleHeaders(w503.Header())
+	c.serve(w503, httptest.NewRequest("GET", "/", nil), id)
+	if w503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated serves: %d", w503.Code)
+	}
+	assertCleared(t, w503.Header())
+}
+
+func TestSlowReaderProgressTimeoutReleasesServeSlot(t *testing.T) {
+	dir := t.TempDir()
+	bigName := "big.bin"
+	// 8 MiB exceeds loopback TCP send+recv buffers so a client that stops reading blocks Write.
+	bigPayload := bytes.Repeat([]byte("z"), 8<<20)
+	smallName := "small.txt"
+	if err := os.WriteFile(filepath.Join(dir, bigName), bigPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, smallName), []byte("hi"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	c, err := newFileCache(root, []asset{{FilePath: bigName}, {FilePath: smallName}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.serves = make(chan struct{}, 1)
+	c.writeTimeout = 60 * time.Millisecond
+
+	bigSum := sha256.Sum256([]byte(bigName))
+	bigID := hex.EncodeToString(bigSum[:])
+	smallSum := sha256.Sum256([]byte(smallName))
+	smallID := hex.EncodeToString(smallSum[:])
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/big":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set(assetHeader, bigID)
+			w.Header().Set("Content-Length", "0")
+		case "/small":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set(assetHeader, smallID)
+			w.Header().Set("Content-Length", "0")
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: 1\n\n")
+			w.(http.Flusher).Flush()
+			// Exceed c.writeTimeout (60ms) to verify the cleared deadline does not kill SSE.
+			time.Sleep(150 * time.Millisecond)
+			fmt.Fprint(w, "data: 2\n\n")
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	proxy := httptest.NewServer(proxyHandler(c, target))
+	defer proxy.Close()
+
+	// Stalled raw TCP reader requests /big and never reads, holding the sole c.serves slot.
+	addr := strings.TrimPrefix(proxy.URL, "http://")
+	stalled, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stalled.Close()
+	fmt.Fprintf(stalled, "GET /big HTTP/1.1\r\nHost: %s\r\n\r\n", addr)
+
+	// Wait until the progress write deadline aborts the stalled serve and frees the slot.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		res, err := proxy.Client().Get(proxy.URL + "/small")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode == 200 && string(body) == "hi" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stalled reader wedged c.serves slot (last status %d)", res.StatusCode)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify keep-alive connection reuse from /small (asset) -> /sse (streaming > writeTimeout).
+	keepAliveClient := &http.Client{
+		Transport: &http.Transport{MaxIdleConnsPerHost: 1, MaxConnsPerHost: 1},
+		Timeout:   3 * time.Second,
+	}
+	res1, err := keepAliveClient.Get(proxy.URL + "/small")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(res1.Body)
+	res1.Body.Close()
+
+	res2, err := keepAliveClient.Get(proxy.URL + "/sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseBody, err := io.ReadAll(res2.Body)
+	res2.Body.Close()
+	if err != nil || !strings.Contains(string(sseBody), "data: 2") {
+		t.Fatalf("SSE after asset on same keep-alive conn failed: err=%v body=%q", err, sseBody)
+	}
+}
+
+func TestAssetErrorsDoNotInheritFreshness(t *testing.T) {
+	c, id, _ := fixture(t)
+	for _, tc := range []struct {
+		header, value string
+		status        int
+	}{
+		{"If-Match", `"old"`, 412}, {"Range", "bytes=55-99", 416},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/asset", nil)
+			r.Header.Set(tc.header, tc.value)
+			w := httptest.NewRecorder()
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			w.Header().Set("Cache-Tag", "build-current")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"current"`)
+			w.Header().Set("Vary", "Accept-Encoding")
+			c.serve(w, r, id)
+			h := w.Result().Header
+			if w.Code != tc.status || h.Get("Cache-Control") != "no-store" || h.Get("Cache-Tag") != "" || h.Get("ETag") != "" || h.Get("Content-Encoding") != "" || h.Get("Vary") != "Accept-Encoding" {
+				t.Fatalf("unexpected error policy %d %v", w.Code, h)
+			}
+			if tc.status == 416 && h.Get("Content-Range") != "bytes */11" {
+				t.Fatalf("missing unsatisfied range: %v", h)
+			}
+		})
 	}
 }

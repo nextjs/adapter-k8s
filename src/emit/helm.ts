@@ -1,6 +1,6 @@
 // src/emit/helm.ts
 import { createHash } from "node:crypto";
-import { sanitizeK8sName } from "./templates/utils.js";
+import { resolveK8sNamespace, sanitizeK8sName } from "./templates/utils.js";
 import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../types.js";
 import { renderChartYaml } from "./templates/chart-yaml.js";
 import { renderInternalSecret } from "./templates/internal-secret.js";
@@ -8,6 +8,7 @@ import { renderValkeySecret } from "./templates/valkey-secret.js";
 import { renderValuesYaml } from "./templates/values-yaml.js";
 import { renderDeployment } from "./templates/deployment.js";
 import { renderRetentionCleanup } from "./templates/retention-cleanup.js";
+import { renderLifecycleServiceAccountAdmission } from "./templates/service-account-admission.js";
 import { renderService, renderActiveService, renderOriginService } from "./templates/service.js";
 import { renderHPA } from "./templates/hpa.js";
 import {
@@ -17,7 +18,6 @@ import {
 import { renderRoutingServiceDeployment } from "./templates/routing-service-deployment.js";
 import { renderRoutingServiceService } from "./templates/routing-service-service.js";
 import { renderRoutingServiceHPA } from "./templates/routing-service-hpa.js";
-import { routeExtDocumentDigest } from "./templates/route-ext-configmap.js";
 import { renderNetworkPolicies } from "./templates/network-policy.js";
 import { resolveProvider } from "../providers/index.js";
 import { gkeProvider } from "../providers/gke.js";
@@ -51,7 +51,7 @@ export const SECRET_CHART_FILES: ReadonlySet<string> = new Set([
  * assertCacheKeyClassification — a new file is a loud build failure, not a silent downgrade.
  */
 export function assertSecretChartFilesComplete(files: Record<string, string>): void {
-  const declaresSecret = (body: string): boolean => /^kind: Secret$/m.test(body);
+  const declaresSecret = (body: string): boolean => /^kind:\s*["']?Secret["']?\s*$/m.test(body);
   for (const [name, body] of Object.entries(files)) {
     if (!name.startsWith("templates/")) continue;
     if (declaresSecret(body) && !SECRET_CHART_FILES.has(name)) {
@@ -82,6 +82,7 @@ export function generateHelmChart({
   imageRegistry,
   routingManifest,
   releaseName = "nextjs",
+  namespace,
   extensionChainJson,
   routingFailOpen,
   infrastructure,
@@ -98,6 +99,7 @@ export function generateHelmChart({
   imageRegistry: string;
   routingManifest: RoutingManifest;
   releaseName?: string;
+  namespace?: string;
   extensionChainJson?: string;
   /** Mirrors the GCP callout failOpen to the server (ROUTING_FAIL_OPEN) for a consistent policy. */
   routingFailOpen?: boolean;
@@ -310,6 +312,18 @@ export function generateHelmChart({
       ...(imageDigests?.[defaultPool] ? { imageDigest: imageDigests[defaultPool]! } : {}),
       ...(pullSecrets ? { pullSecrets } : {}),
     });
+    const retentionRepo =
+      config.containerStrategy === "shared-image" ? "nextjs-app" : `nextjs-app-${defaultPool}`;
+    const retentionImage = imageDigests?.[defaultPool]
+      ? `${imageRegistry}/${retentionRepo}@${imageDigests[defaultPool]!}`
+      : undefined;
+    files["templates/lifecycle-admission-policy.yaml"] = renderLifecycleServiceAccountAdmission({
+      releaseName,
+      namespace: resolveK8sNamespace(namespace ?? compiledTarget?.plan.metadata.namespace),
+      reserveRetentionCleanup: true,
+      ...(retentionImage ? { retentionImage } : {}),
+      helmGated: true,
+    });
   }
   for (const poolName of pools.keys()) {
     // Per-pool env merges OVER the shared map, and per-pool envFrom is appended AFTER the
@@ -432,7 +446,6 @@ export function generateHelmChart({
           ...(executorProjectId ? { executorProjectId } : {}),
           ...(registration?.kind === "gcp-traffic-extension-v1" ? { registration } : {}),
           extensionChainJson,
-          routeExtDocumentDigest,
           routingFailOpen,
           ...(config.routingService?.requestTimeoutMs !== undefined
             ? { requestTimeoutMs: config.routingService.requestTimeoutMs }

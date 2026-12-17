@@ -246,9 +246,10 @@ for (const policyScope of ["listener", "route"] as const) {
       });
 
       async function request(pathname: string, poolHeader?: string) {
-        const response = await fetch(`http://127.0.0.1:${envoyPort}${pathname}`, {
-          headers: poolHeader ? { "x-upstream-pool": poolHeader } : undefined,
-        });
+        const response = await fetch(
+          `http://127.0.0.1:${envoyPort}${pathname}`,
+          poolHeader ? { headers: { "x-upstream-pool": poolHeader } } : undefined,
+        );
         expect(response.status).toBe(200);
         return (await response.json()) as { backend: string; poolHeader: string | null };
       }
@@ -282,7 +283,7 @@ for (const policyScope of ["listener", "route"] as const) {
         await routingServer?.stop();
         for (const poolHeader of [undefined, "blue"]) {
           const response = await fetch(`http://127.0.0.1:${envoyPort}/unavailable`, {
-            headers: poolHeader ? { "x-upstream-pool": poolHeader } : undefined,
+            ...(poolHeader ? { headers: { "x-upstream-pool": poolHeader } } : {}),
             signal: AbortSignal.timeout(5_000),
           });
           await response.arrayBuffer();

@@ -311,14 +311,11 @@ describe("the build-derived covered names (matcherProofHeaderNames / buildProofH
     ).toEqual(["x-real-one"]);
   });
 
-  it("excludes the W3C trace headers, which the routing tier overwrites AFTER minting the proof", () => {
-    // A5-X3. These are the one covered-set entry a matcher can pull in on its own — they are in
-    // neither INTERNAL_DISPATCH_HEADERS nor PROOF_COVERED_CONTEXT_HEADERS. An OTel-enabled
-    // routing tier injects them with OVERWRITE_IF_EXISTS_OR_ADD after handler() has already
-    // signed the request (routing-service/server.ts injectTraceHeaders), so binding them would
-    // compare the edge's pre-injection bytes against the pool's post-injection value and fail
-    // EVERY proof for that build — silently: trusted dispatch permanently off, middleware run
-    // twice per request, nothing logged.
+  it("binds W3C trace headers when a middleware matcher gates on them (preventing verdict transplantation)", () => {
+    // When a middleware matcher explicitly checks `traceparent` or `tracestate`, the proof MUST
+    // cover them so a verdict minted under one trace state cannot be replayed onto another at the
+    // pool. routing-service/server.ts preserves proof-bound trace headers instead of overwriting
+    // them after signing so OTel propagation never breaks valid proofs (A5-X3).
     expect(
       matcherProofHeaderNames([
         {
@@ -329,8 +326,7 @@ describe("the build-derived covered names (matcherProofHeaderNames / buildProofH
           ],
         },
       ]),
-    ).toEqual([]);
-    // Not a blanket ban on the surrounding matcher: real names alongside them still bind.
+    ).toEqual(["traceparent", "tracestate"]);
     expect(
       matcherProofHeaderNames([
         {
@@ -341,14 +337,14 @@ describe("the build-derived covered names (matcherProofHeaderNames / buildProofH
           ],
         },
       ]),
-    ).toEqual(["cookie"]);
+    ).toEqual(["cookie", "traceparent"]);
     expect(
       buildProofHeaderNames({
         middleware: {
           matchers: [{ regexp: "^/a$", has: [{ type: "header", key: "tracestate" }] }],
         },
       }),
-    ).toEqual([]);
+    ).toEqual(["tracestate"]);
   });
 });
 

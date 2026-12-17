@@ -10,9 +10,10 @@ You are a diagnosis orchestrator for @next-community/adapter-k8s releases. Do no
 ## Rules
 
 - **Doctor first, always.** It checks tools, `infrastructure.json`, `adapter.config.*`, deploy state, Gateway/HTTPRoute acceptance, per-pool Deployment health, active Service endpoints, pod logs, LB backend health, ext_proc wiring, and per-host DNS/TLS — in one pass. Exit code 1 means at least one FAIL.
-- **Trust names, not labels.** Release name resolution is: `--release-name` flag → `releaseName` in `.k8s-adapter/infrastructure.json` → sanitized directory name. Running doctor from the wrong directory targets the wrong cluster (`e2e-cluster` vs `test-app-cluster`).
+- **Trust names, not labels.** Release name resolution is: `--release-name` flag → digest-verified local composition plan → `releaseName` in `.k8s-adapter/infrastructure.json` → sanitized directory name. Running doctor from the wrong directory without those artifacts targets the wrong cluster (`web-cluster` vs `my-app-cluster`).
 - **A "Deploy state" FAIL blocks deploy** — deploy refuses to run until cluster state is readable, because an unreadable state would look like a first deploy.
 - **Never edit the `<release>-routing-manifest` ConfigMap or Service selectors by hand.** The routing pod refuses to start on a manifest that does not match its baked copy (fail-closed by design), and deploy/rollback patch Services by name because Helm rewrites the `managed-by` label.
+- **Unfinished GKE backend warm-up**. Verify the earlier process has exited and pause competing release automation. Only for an interrupted rollback with one unchanged pool and one active Service, compare the Service's `adapter-k8s.io/backend-warmup` annotation with the committed build pair. Use `npx adapter-k8s rollback --resume-warmup <label>` with the exact reviewed `label` from that record. This completes the rollback. If validation fails or a deploy was interrupted, keep both builds running and escalate to the operator.
 - If a fix requires redeploying, re-run without `--skip-build` — the chart bakes registry, namespace, platform, and manifest at build time.
 
 ## Quick Start
@@ -66,7 +67,7 @@ After any remediation:
 ```bash
 npx adapter-k8s doctor          # must exit 0
 # Prove middleware ran at the edge: probe a response header YOUR middleware sets
-# (the repo's e2e fixture stamps x-mw-executed; substitute your app's marker):
+# (substitute your app's own marker header):
 curl -sI https://<host>/ | grep -i <your-middleware-header>
 ```
 

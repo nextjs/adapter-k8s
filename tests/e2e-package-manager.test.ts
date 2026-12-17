@@ -1,5 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { packageManagerFamily, prepareFixturePackage } from "../scripts/e2e-package-manager.mjs";
+
+interface FixturePackageJson {
+  packageManager?: string;
+  scripts?: Record<string, string>;
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+}
+
+const moduleUrl = new URL("../scripts/e2e-package-manager.mjs", import.meta.url).href;
+const { packageManagerFamily, prepareFixturePackage } = (await import(moduleUrl)) as {
+  packageManagerFamily: (packageJson: FixturePackageJson) => "npm" | "pnpm" | "auto";
+  prepareFixturePackage: (
+    packageJson: FixturePackageJson,
+    adapterPackageName: string,
+    adapterTarball: string,
+  ) => {
+    scripts: Record<string, string>;
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  };
+};
 
 describe("E2E fixture package-manager selection", () => {
   it("honors an explicit npm declaration even when pnpm is installed", () => {

@@ -89,9 +89,12 @@ export const genericProvider: ProviderAdapter = {
       "templates/envoy-extension-policy.yaml": renderEnvoyExtensionPolicy({
         releaseName,
         // Mirror the routing server's own policy: the filter and the server must not disagree
-        // about whether a failed callout blocks the request.
+        // about whether a failed callout blocks the request. requestTimeoutMs: 0 disables the
+        // server's handler deadline, so leave Envoy's messageTimeout at its default (positive).
         ...(routingFailOpen !== undefined ? { failOpen: routingFailOpen } : {}),
-        ...(requestTimeoutMs !== undefined ? { messageTimeoutMs: requestTimeoutMs } : {}),
+        ...(requestTimeoutMs !== undefined && requestTimeoutMs > 0
+          ? { messageTimeoutMs: requestTimeoutMs }
+          : {}),
         // Attaches to the HTTPRoute emitted above, so the callout covers exactly the traffic
         // this release serves rather than everything the shared Gateway carries. The name comes
         // from the emitter — a hand-written copy drifted once already and failed silently.
@@ -157,24 +160,11 @@ export const genericProvider: ProviderAdapter = {
             "gateway.envoyproxy.io/owning-gateway-namespace": RELEASE_NAMESPACE_EXPR,
           },
         },
-        {
-          // MERGED proxies (EnvoyProxy `mergeGateways` — how Phase-2 lanes share one data
-          // plane) are owned by the GatewayCLASS: their pods carry ONLY
-          // `owning-gatewayclass: <class>`, never the per-gateway pair above, so without this
-          // peer a netpol-enforcing CNI refuses every proxy→pool and proxy→ext_proc
-          // connection (measured on k3d: pods Ready, Envoy connection-refused, fail-closed
-          // 500s). TENANCY TRADE, stated plainly: the merged proxy serves every release on
-          // the class, so admitting it admits the SHARED data plane to this release's
-          // ext_proc port — the caller boundary widens to "the class's data plane".
-          // That is inherent to choosing merged gateways; per-release proxy identity does
-          // not exist there. Non-merged deployments are unaffected: peers are OR'd and their
-          // proxies match the stricter peer above.
-          namespace: generic?.gatewayNamespace ?? "envoy-gateway-system",
-          labels: {
-            "app.kubernetes.io/name": "envoy",
-            "gateway.envoyproxy.io/owning-gatewayclass": generic?.gateway?.className ?? "eg",
-          },
-        },
+        // Do NOT admit class-wide `owning-gatewayclass` proxies unconditionally on legacy
+        // `provider.generic`: that widens ext_proc access to every shared proxy on the class
+        // even for single-gateway deployments. Merged-gateway deployments must explicitly opt
+        // into class-wide proxy admission via `defineTarget(...)` with
+        // `envoyGatewayIngressSources({ gatewayClasses: [...] })`.
       ],
     };
   },

@@ -299,6 +299,26 @@ describe("isAlreadyPromoted — the cheap-idempotent short-circuit (§4.3)", () 
       }),
     ).toBe(true);
   });
+
+  it("checks the portable <release>-origin Service when hasPortableOrigin is true", async () => {
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) =>
+      args[2] === "my-app-origin" ? selector(PREV) : selector(BUILD),
+    );
+    expect(
+      await isAlreadyPromoted({
+        ...opts({ buildId: BUILD, previousBuildId: PREV }, ["ssr"]),
+        hasPortableOrigin: true,
+      }),
+    ).toBe(false);
+
+    vi.mocked(execCapture).mockResolvedValue(selector(BUILD));
+    expect(
+      await isAlreadyPromoted({
+        ...opts({ buildId: BUILD, previousBuildId: PREV }, ["ssr"]),
+        hasPortableOrigin: true,
+      }),
+    ).toBe(true);
+  });
 });
 
 describe("readPreviousReplicas — N64's live read, re-hosted in the Job", () => {

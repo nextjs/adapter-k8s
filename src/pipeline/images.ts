@@ -9,7 +9,11 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, rmSync } from "node:fs";
 import type { GcloudCommand } from "../cli/init.js";
 import type { RegistryAuthentication } from "../composition-plan/index.js";
-import { assertSafePoolName as assertSafePoolNameCharset } from "../emit/templates/utils.js";
+import {
+  assertSafeBuildId,
+  assertSafeImageRegistry,
+  assertSafePoolName as assertSafePoolNameCharset,
+} from "../emit/templates/utils.js";
 import { parseTargetPlatform, targetPlatform, type TargetPlatform } from "../target-platform.js";
 import {
   parsePoolImageLayout,
@@ -78,6 +82,9 @@ export function refreshFetchCacheStaging(
         `project-relative path inside the project (S20). Re-run the build.`,
     );
   }
+  for (const pool of metadata.pools) {
+    assertSafePoolName(pool);
+  }
   const poolImageLayout = parsePoolImageLayout(metadata.poolImageLayout);
   if (poolImageLayout === SHARED_POOL_IMAGE_LAYOUT) {
     // An older CLI does not understand the layout: it refreshes every pool delta, then the
@@ -120,6 +127,11 @@ export function refreshFetchCacheStaging(
 
 export function buildDockerCommands(options: DockerCommandOptions): GcloudCommand[] {
   const { pools, buildId, registry, outputDir, containerStrategy } = options;
+  assertSafeBuildId(buildId);
+  assertSafeImageRegistry(registry);
+  for (const pool of pools) {
+    assertSafePoolName(pool);
+  }
   const cli = options.containerCli ?? "docker";
   // S24: pin the build architecture. Without it a host-native build on Apple Silicon
   // produces arm64 images that fail with `exec format error` on GKE's x86 nodes — and only
@@ -268,6 +280,13 @@ export function assertSafePoolName(poolName: string): void {
       `Invalid pool name "routing-service" in build-metadata.json: reserved for the routing ` +
         `tier (<release>-routing-service). Rename the pool (check the adapter's route ` +
         `classification config) and rebuild.`,
+    );
+  }
+  if (poolName === "origin") {
+    throw new Error(
+      `Invalid pool name "origin" in build-metadata.json: reserved for the portable entrypoint ` +
+        `(<release>-origin). Rename the pool (check the adapter's route classification config) ` +
+        `and rebuild.`,
     );
   }
 }

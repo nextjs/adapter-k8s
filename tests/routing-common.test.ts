@@ -25,9 +25,12 @@ import { describe, it, expect, vi } from "vitest";
 import {
   assertValidRoutingManifest,
   collapseSlashesRedirect,
+  enforceSharedCachePolicyHeaders,
+  filterInternalQuery,
   fitsPoolHeaderBudget,
   grantsSharedCacheFreshness,
   headerBlockBytes,
+  middlewareMayCoverPath,
   POOL_HEADER_BUDGET_RESERVE_BYTES,
   POOL_MAX_HEADER_BYTES,
   middlewareAuthoredRedirect,
@@ -45,6 +48,7 @@ import {
   queryFromUrl,
   resolveOutputPathname,
   rscParentCandidates,
+  sanitizeRouteMatches,
   stripAddedLocale,
   stripBasePath,
   templateOutputCandidates,
@@ -428,6 +432,14 @@ describe("stripBasePath", () => {
 });
 
 describe("templateOutputCandidates", () => {
+  it("ranks literal segments before dynamic siblings even with an empty catch-all tail", () => {
+    expect(templateOutputCandidates("/optional", ["/[slug]", "/optional/[[...parts]]"])[0]).toBe(
+      "/optional/[[...parts]]",
+    );
+    expect(templateOutputCandidates("/shop/item", ["/[slug]/item", "/shop/[...parts]"])[0]).toBe(
+      "/shop/[...parts]",
+    );
+  });
   const ids = ["/blog/[slug]", "/docs/[...parts]", "/opt/[[...rest]]", "/static", "/a/[b]/c"];
 
   it("matches dynamic segments", () => {
@@ -1090,5 +1102,124 @@ describe("serializeHeaderMap ↔ the pool's parseResolvedHeaders wire contract (
       cookies: h.getSetCookie(),
     });
     expect(norm(back)).toEqual(norm(original));
+  });
+});
+
+describe("shared-cache freshness & i18n middleware coverage (PR 0b)", () => {
+  it("does not let malformed s-maxage shadow a positive max-age (RFC 9111 §5.2.2.10)", () => {
+    expect(grantsSharedCacheFreshness("max-age=3600, s-maxage=invalid")).toBe(true);
+    expect(grantsSharedCacheFreshness("max-age=3600, s-maxage=-1")).toBe(true);
+    expect(grantsSharedCacheFreshness("max-age=3600, s-maxage=10s")).toBe(true);
+    // Valid s-maxage=0 still overrides max-age=3600 for shared caches.
+    expect(grantsSharedCacheFreshness("max-age=3600, s-maxage=0")).toBe(false);
+  });
+
+  it("neutralizes Expires, CDN-Cache-Control, and Surrogate-Control in enforceSharedCachePolicyHeaders", () => {
+    const expiresOnly = enforceSharedCachePolicyHeaders(
+      { Expires: "Wed, 21 Oct 2035 07:28:00 GMT", "x-ok": "1" },
+      "no-cache",
+    );
+    expect(expiresOnly.Expires).toBeUndefined();
+    expect(expiresOnly["cache-control"]).toBe("no-cache");
+    expect(expiresOnly["x-ok"]).toBe("1");
+
+    const cdnFresh = enforceSharedCachePolicyHeaders(
+      {
+        "CDN-Cache-Control": "public, max-age=600",
+        "Surrogate-Control": "max-age=300",
+      },
+      "no-store",
+    );
+    expect(cdnFresh["CDN-Cache-Control"]).toBeUndefined();
+    expect(cdnFresh["Surrogate-Control"]).toBeUndefined();
+    expect(cdnFresh["cache-control"]).toBe("no-store");
+
+    // Restrictive CDN-Cache-Control is preserved when it grants no shared freshness.
+    const cdnRestrictive = enforceSharedCachePolicyHeaders(
+      { "CDN-Cache-Control": "no-store" },
+      "no-cache",
+    );
+    expect(cdnRestrictive["CDN-Cache-Control"]).toBe("no-store");
+    expect(cdnRestrictive["cache-control"]).toBeUndefined();
+  });
+
+  it("matches unprefixed default-locale paths against i18n-compiled Next.js matchers", () => {
+    // Shape emitted by Next's getMiddlewareMatchers() for `matcher: ["/admin/:path*", "/"]`
+    // when i18n.locales is configured and locale !== false.
+    const matchers = [
+      {
+        regexp: "^(?:/((?!_next/)[^/.]{1,}))/admin(?:/((?:[^/]+?)(?:/(?:[^/]+?))*))?(?:/)?$",
+        originalSource: "/admin/:path*",
+      },
+      {
+        regexp: "^(?:/((?!_next/)[^/.]{1,}))(?:/)?$",
+        originalSource: "/",
+      },
+    ];
+    const i18n = { locales: ["en", "fr"], defaultLocale: "en" };
+
+    expect(middlewareMayCoverPath(matchers, new URL("https://example.com/admin"), { i18n })).toBe(
+      true,
+    );
+    expect(
+      middlewareMayCoverPath(matchers, new URL("https://example.com/admin/settings"), { i18n }),
+    ).toBe(true);
+    expect(middlewareMayCoverPath(matchers, new URL("https://example.com/"), { i18n })).toBe(true);
+    expect(
+      middlewareMayCoverPath(matchers, new URL("https://example.com/public/page"), { i18n }),
+    ).toBe(false);
+    // /_next/ and /api/ are never locale-prefixed by @next/routing.
+    expect(
+      middlewareMayCoverPath(matchers, new URL("https://example.com/_next/static/app.js"), {
+        i18n,
+      }),
+    ).toBe(false);
+    expect(
+      middlewareMayCoverPath(matchers, new URL("https://example.com/api/other"), { i18n }),
+    ).toBe(false);
+
+    // Works with basePath too.
+    const baseMatchers = [
+      {
+        regexp: "^/docs(?:/((?!_next/)[^/.]{1,}))/admin(?:/)?$",
+        originalSource: "/admin",
+      },
+    ];
+    expect(
+      middlewareMayCoverPath(baseMatchers, new URL("https://example.com/docs/admin"), {
+        i18n,
+        basePath: "/docs",
+      }),
+    ).toBe(true);
+  });
+
+  it("rejects trailing slashes and backslashes in parseRequestUrl hostHeader", () => {
+    expect(() => parseRequestUrl("/path", "example.com/")).toThrow(/malformed Host/);
+    expect(() => parseRequestUrl("/path", "example.com\\")).toThrow(/malformed Host/);
+    expect(() => parseRequestUrl("/path", "example.com/foo")).toThrow(/malformed Host/);
+    expect(parseRequestUrl("/path", "example.com").href).toBe("http://example.com/path");
+  });
+
+  it("uses null-prototype objects for query and route-match accumulators", () => {
+    const query = queryFromUrl(
+      new URL("https://example.com/?toString=1&__proto__=2&constructor=3"),
+    );
+    expect(Object.getPrototypeOf(query)).toBeNull();
+    expect(query.toString).toBe("1");
+    expect(query["__proto__"]).toBe("2");
+    expect(query.constructor).toBe("3");
+
+    const filtered = filterInternalQuery(query);
+    expect(Object.getPrototypeOf(filtered)).toBeNull();
+    expect(filtered!.toString).toBe("1");
+    expect(filtered!["__proto__"]).toBe("2");
+
+    const rawMatches: Record<string, string> = Object.create(null);
+    rawMatches["__proto__"] = "evil";
+    rawMatches.slug = "ok";
+    const sanitized = sanitizeRouteMatches(rawMatches);
+    expect(Object.getPrototypeOf(sanitized)).toBeNull();
+    expect(sanitized!["__proto__"]).toBe("evil");
+    expect(sanitized!.slug).toBe("ok");
   });
 });

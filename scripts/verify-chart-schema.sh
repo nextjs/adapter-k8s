@@ -53,7 +53,7 @@ verify_sha() {
 }
 
 helm_archive="${tool_dir}/helm.tar.gz"
-curl --fail --location --silent --show-error \
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 --retry 3 --retry-all-errors --fail --location --silent --show-error \
   "https://get.helm.sh/helm-v${HELM_VERSION}-${platform}.tar.gz" \
   --output "${helm_archive}"
 verify_sha "${helm_sha}" "${helm_archive}"
@@ -61,7 +61,7 @@ tar -xzf "${helm_archive}" -C "${tool_dir}"
 helm_bin="${tool_dir}/${platform}/helm"
 
 kubeconform_archive="${tool_dir}/kubeconform.tar.gz"
-curl --fail --location --silent --show-error \
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 60 --retry 3 --retry-all-errors --fail --location --silent --show-error \
   "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-${platform}.tar.gz" \
   --output "${kubeconform_archive}"
 verify_sha "${kubeconform_sha}" "${kubeconform_archive}"

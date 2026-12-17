@@ -81,7 +81,9 @@ describe("locale-prefixed strict-dynamic 404 (fallback:false)", () => {
       poolName: "ssr",
       buildId: "test123",
       staticAssets: [],
-      localHandlerInvoker,
+      localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+        Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+      >,
       strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
       prerenderedPaths: new Set(["/blog/generated"]),
       buildIdForData: "test123",
@@ -182,7 +184,9 @@ describe("ISR seed freshness anchored to build time", () => {
           revalidate: 60,
         },
       ],
-      localHandlerInvoker,
+      localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+        Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+      >,
       ...(builtAt ? { builtAt } : {}),
     });
   }
@@ -342,7 +346,9 @@ describe("mergeResponseHeaders", () => {
   });
 
   it("keeps a lone set-cookie source intact", () => {
-    const merged = mergeResponseHeaders(undefined, { "set-cookie": "a=1; Path=/" });
+    const merged = mergeResponseHeaders(undefined, {
+      "set-cookie": "a=1; Path=/",
+    } as unknown as IncomingMessage["headers"]);
     expect(merged["set-cookie"]).toBe("a=1; Path=/");
   });
 });
@@ -482,7 +488,7 @@ describe("generated WebSocket fallback response headers", () => {
       "x-response-layer": "handler",
     });
 
-    const headers = new Headers(written as HeadersInit);
+    const headers = new Headers(written as ConstructorParameters<typeof Headers>[0]);
     expect(headers.get("connection")).toBe("close");
     expect(headers.get("content-length")).toBe("51");
     expect(headers.get("upgrade")).toBe("websocket");
@@ -669,7 +675,9 @@ describe("prerender seed bypass requires a VERIFIED preview credential", () => {
           revalidate: 3600,
         },
       ],
-      localHandlerInvoker,
+      localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+        Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+      >,
       builtAt: new Date().toISOString(),
     });
   }
@@ -815,7 +823,9 @@ describe("PPR document detection uses the configured RSC header", () => {
       staticAssets: [],
       rscConfig: { header: "x-custom-rsc", suffix: ".rsc" },
       pprRoutes: { "/ppr": { postponedState: "state", fallbackFilePath: "shell.html" } },
-      localHandlerInvoker,
+      localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+        Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+      >,
     });
   }
 

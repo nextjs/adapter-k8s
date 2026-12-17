@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { stateFileName } from "./infrastructure-validation.js";
+import { validateScaling, type PoolScaling } from "./build-policy.js";
 import { execCapture, execCaptureStdin } from "./exec.js";
 import { BUILD_ID_RE, resolveK8sNamespace } from "../emit/templates/utils.js";
 import { DIGEST_RE } from "../pipeline/digests.js";
@@ -63,6 +64,10 @@ export interface AdapterState {
    * builds still in play.
    */
   cdnTags?: Record<string, string>;
+  /** The installed CDN filter and purge opt-out survive rollback pointer swaps. */
+  cdnInvalidationEnabled?: boolean;
+  /** Generated scaling policy of each retained build, including pools removed since. */
+  poolScaling?: Record<string, PoolScaling>;
   /**
    * N30: build ids whose routing manifest could NOT be retained at the deploy that
    * rolled away from them (`--allow-unretained-manifest`). A rollback to one of these
@@ -185,6 +190,22 @@ function isAdapterState(value: unknown): value is AdapterState {
   const v = value as Record<string, unknown>;
   if (typeof v.buildId !== "string" || v.buildId === "") return false;
   if (!(v.previousBuildId === null || typeof v.previousBuildId === "string")) return false;
+  if (v.cdnInvalidationEnabled !== undefined && typeof v.cdnInvalidationEnabled !== "boolean")
+    return false;
+  if (v.poolScaling !== undefined) {
+    if (!v.poolScaling || typeof v.poolScaling !== "object" || Array.isArray(v.poolScaling))
+      return false;
+    const topologies = (value as AdapterState).poolTopologies;
+    for (const [build, scaling] of Object.entries(v.poolScaling)) {
+      const pools = topologies?.[build];
+      if (!BUILD_ID_RE.test(build) || !Array.isArray(pools) || !pools.length) return false;
+      try {
+        validateScaling(scaling, pools);
+      } catch {
+        return false;
+      }
+    }
+  }
   // The state ConfigMap is operator-mutable. Validate its digest/build-id schema here,
   // independently of recovery's workload-history authorization. Malformed state remains
   // unknown, never a first deploy (N20).
@@ -233,7 +254,7 @@ function readLocalState(projectDir: string): AdapterState | null {
   if (!isAdapterState(parsed)) {
     throw new LocalStateReadError(
       `Local deploy state ${filePath} is missing a string "buildId" / "previousBuildId", ` +
-        `or carries a malformed "routingImageDigests" — refusing to treat it as "no deploys ` +
+        `or carries malformed routingImageDigests, poolScaling or CDN policy — refusing to treat it as "no deploys ` +
         `yet". Fix or delete the file.`,
     );
   }
@@ -563,7 +584,7 @@ function parseStateConfigMap(
       resourceVersion,
       error:
         `ConfigMap ${cmName}'s state.json is missing a string "buildId" / "previousBuildId", ` +
-        `or carries a malformed "routingImageDigests"`,
+        `or carries malformed routingImageDigests, poolScaling or CDN policy`,
     };
   }
   return { state, resourceVersion };
@@ -663,7 +684,9 @@ async function writeClusterState(
       // winner's state and orphaning its build.
       ...(resourceVersion ? { resourceVersion } : {}),
     },
-    data: { "state.json": JSON.stringify(state) },
+    // Project only the id to opt-in routing pods. It must change in the same
+    // resourceVersion-guarded write as the committed generation.
+    data: { "state.json": JSON.stringify(state), "committed-build": state.buildId },
   });
 
   // replace (update, precondition) when it exists; create (fails AlreadyExists if a

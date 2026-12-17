@@ -7,6 +7,9 @@ import {
   __resetEtagCacheForTests,
   ifNoneMatchMatches,
   staticAssetEtag,
+  readSmallAsset,
+  getCachedStaticAssetEtag,
+  STATIC_STREAM_THRESHOLD_BYTES,
   staticAssetEtagForFileAsync,
 } from "../../src/pool-server/http-cache.js";
 
@@ -69,5 +72,36 @@ describe("staticAssetEtagForFileAsync", () => {
     expect(results.filter((etag) => etag === null)).toHaveLength(1);
     expect(results.filter((etag) => etag !== null)).toHaveLength(maxPending);
     expect(__etagHashStatsForTests()).toMatchObject({ active: 0, queued: 0, pending: 0 });
+  });
+});
+
+describe("small disk reads", () => {
+  it("shares the inclusive threshold read, retaining only its ETag after completion", async () => {
+    tempDir = mkdtempSync(path.join(os.tmpdir(), "small-asset-"));
+    const file = path.join(tempDir, "chunk.js");
+    const content = Buffer.alloc(STATIC_STREAM_THRESHOLD_BYTES, 3);
+    writeFileSync(file, content);
+    const stat = statSync(file);
+    const first = readSmallAsset(file, stat);
+    expect(first).toBeDefined();
+    expect(readSmallAsset(file, stat)).toBe(first);
+    expect((await first)!.equals(content)).toBe(true);
+    expect(getCachedStaticAssetEtag(file, stat)).toBe(staticAssetEtag(content));
+    expect(readSmallAsset(file, { size: stat.size + 1, mtimeMs: stat.mtimeMs })).toBeUndefined();
+    rmSync(file);
+    await expect(readSmallAsset(file, stat)).rejects.toMatchObject({ code: "ENOENT" });
+    writeFileSync(file, content);
+    expect((await readSmallAsset(file, stat))!.equals(content)).toBe(true);
+  });
+
+  it("sheds distinct reads to streaming while still joining an admitted file", async () => {
+    tempDir = mkdtempSync(path.join(os.tmpdir(), "small-fanout-"));
+    const files = Array.from({ length: 5 }, (_, i) => path.join(tempDir!, String(i)));
+    for (const f of files) writeFileSync(f, "x");
+    const reads = files.map((f) => readSmallAsset(f, statSync(f)));
+    expect(reads.filter(Boolean)).toHaveLength(4);
+    expect(readSmallAsset(files[0]!, statSync(files[0]!))).toBe(reads[0]);
+    await Promise.all(reads);
+    expect((await readSmallAsset(files[4]!, statSync(files[4]!)))?.toString()).toBe("x");
   });
 });

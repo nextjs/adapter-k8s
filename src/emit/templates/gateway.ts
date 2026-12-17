@@ -5,6 +5,7 @@ import {
   assertSafeReleaseName,
   assertSafePathname,
   assertSafeHostname,
+  assertSafeKubernetesObjectName,
   assertSafePoolName,
 } from "./utils.js";
 
@@ -131,6 +132,10 @@ export function renderHTTPRoute({
   assertSafeReleaseName(releaseName);
   for (const host of hosts) assertSafeHostname(host.hostname);
   for (const poolName of pools.keys()) assertSafePoolName(poolName);
+  if (cdnFilterName !== undefined) assertSafeKubernetesObjectName(cdnFilterName, "cdnFilterName");
+  for (const assignedPool of Object.values(routingManifest.poolAssignments)) {
+    assertSafePoolName(assignedPool);
+  }
 
   // GKE allows one ExtensionRef filter per rule; attaching the same filter from every
   // rule is fine (the limit is per rule, not per filter). The name is already sanitized

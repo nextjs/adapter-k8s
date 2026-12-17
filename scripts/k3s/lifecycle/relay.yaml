@@ -1,0 +1,37 @@
+# Each kubelet sees the same disposable registry on its own loopback.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: relay }
+spec:
+  selector: { matchLabels: { app: relay } }
+  template:
+    metadata:
+      labels: { app: relay }
+    spec:
+      terminationGracePeriodSeconds: 3
+      automountServiceAccountToken: false
+      nodeSelector: { kubernetes.io/arch: amd64, kubernetes.io/os: linux }
+      containers:
+        - name: relay
+          image: node:22-alpine
+          command: ["node", "-e"]
+          args:
+            - |
+              const net = require("node:net");
+              net.createServer(client => {
+                const upstream = net.connect(5000,"registry");
+                client.on("error",()=>upstream.destroy());
+                upstream.on("error",()=>client.destroy());
+                client.pipe(upstream).pipe(client);
+              }).listen(5000);
+          ports: [{ containerPort: 5000, hostPort: PORT_NUMBER, hostIP: "127.0.0.1" }]
+          readinessProbe:
+            tcpSocket: { port: 5000 }
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { cpu: "1", memory: 256Mi }

@@ -113,7 +113,9 @@ function openEventStream(port: number, lastEventId?: string) {
             if (line.startsWith("id:")) id = line.slice(3).trimStart();
             if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
           }
-          if (data.length > 0) events.push({ id, data: data.join("\n") });
+          if (data.length > 0) {
+            events.push({ ...(id !== undefined ? { id } : {}), data: data.join("\n") });
+          }
           boundary = pending.indexOf("\n\n");
         }
       });
@@ -161,7 +163,7 @@ function openWebSocket(port: number) {
     );
   });
   socket.on("data", (chunk) => {
-    received = Buffer.concat([received, chunk]);
+    received = Buffer.concat([received, Buffer.from(chunk)]);
     if (!upgraded) {
       const boundary = received.indexOf("\r\n\r\n");
       if (boundary === -1) return;

@@ -166,8 +166,11 @@ describe("renderRoutingServiceDeployment — review findings", () => {
     // cluster type, and the old 256Mi request was silently rewritten by GKE.
     const yaml = renderRoutingServiceDeployment(base);
     expect(yaml).toMatch(
-      /resources:\n\s+requests:\n\s+cpu: "500m"\n\s+memory: "512Mi"\n\s+limits:\n\s+cpu: "500m"\n\s+memory: "512Mi"/,
+      /resources:\n\s+requests:\n\s+cpu: "500m"\n\s+memory: "512Mi"\n\s+ephemeral-storage: "64Mi"\n\s+limits:\n\s+cpu: "500m"\n\s+memory: "512Mi"\n\s+ephemeral-storage: "128Mi"/,
     );
+    expect(yaml).toContain("runAsGroup: 1000");
+    expect(yaml).toMatch(/mountPath: \/config\n\s+readOnly: true/);
+    expect(yaml).toContain("unhealthyPodEvictionPolicy: AlwaysAllow");
     // memory:CPU must stay within 1:1 .. 1:6.5 GiB-per-vCPU — 0.5 vCPU + 0.5 GiB is 1:1.
     expect(yaml).not.toContain('memory: "256Mi"');
     // The stale claim is gone.
@@ -278,6 +281,36 @@ describe("renderRoutingServiceDeployment — review findings", () => {
       /Invalid Secret name/,
     );
   });
+
+  it("pins BAKED_CONFIG_DIR explicitly in pod env and rejects reserved or malformed user env names at consumption", () => {
+    const yaml = renderRoutingServiceDeployment(base);
+    expect(yaml).toMatch(/- name: BAKED_CONFIG_DIR\n\s+value: \/app\/config/);
+
+    expect(() =>
+      renderRoutingServiceDeployment({ ...base, env: { ROUTING_FAIL_OPEN: "true" } }),
+    ).toThrow(/reserved/);
+    expect(() =>
+      renderRoutingServiceDeployment({ ...base, env: { BAKED_CONFIG_DIR: "/config" } }),
+    ).toThrow(/reserved/);
+    expect(() =>
+      renderRoutingServiceDeployment({
+        ...base,
+        env: { "BAD\n            - name: X": "1" },
+      }),
+    ).toThrow(/Invalid environment variable name/);
+
+    // NEXT_DEPLOYMENT_ID is allowed when deploymentId is unset, rejected when configured.
+    expect(() =>
+      renderRoutingServiceDeployment({ ...base, env: { NEXT_DEPLOYMENT_ID: "custom" } }),
+    ).not.toThrow();
+    expect(() =>
+      renderRoutingServiceDeployment({
+        ...base,
+        deploymentId: "dpl_1",
+        env: { NEXT_DEPLOYMENT_ID: "custom" },
+      }),
+    ).toThrow(/reserved/);
+  });
 });
 
 describe("renderRoutingServiceService — provider annotations", () => {
@@ -314,4 +347,14 @@ describe("renderRoutingServiceService — provider annotations", () => {
       }),
     ).toThrow(/annotation value/i);
   });
+});
+
+it("projects only the optional committed build id by default", () => {
+  const opts = { releaseName: "app", buildId: "green", imageRegistry: "reg" };
+  const yaml = renderRoutingServiceDeployment(opts);
+  expect(yaml).toContain("app-adapter-state");
+  expect(yaml).toContain("optional: true");
+  expect(yaml).toContain("key: committed-build");
+  expect(yaml).not.toContain("state.json");
+  expect(yaml).not.toContain("subPath:");
 });

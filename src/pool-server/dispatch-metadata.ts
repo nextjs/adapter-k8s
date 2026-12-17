@@ -51,7 +51,7 @@ export function parseDispatchRouteMatches(
   const parsed = parseJsonObject(raw);
   if (!parsed.ok) return invalid();
   if (parsed.value === undefined) return absent();
-  const record: Record<string, string> = {};
+  const record: Record<string, string> = Object.create(null);
   for (const [key, item] of Object.entries(parsed.value)) {
     if (typeof item !== "string") return invalid();
     record[key] = item;
@@ -65,7 +65,7 @@ export function parseDispatchInvocationQuery(
   const parsed = parseJsonObject(raw);
   if (!parsed.ok) return invalid();
   if (parsed.value === undefined) return absent();
-  const query: Record<string, string | string[]> = {};
+  const query: Record<string, string | string[]> = Object.create(null);
   for (const [key, item] of Object.entries(parsed.value)) {
     if (typeof item === "string") query[key] = item;
     else if (Array.isArray(item) && item.every((entry) => typeof entry === "string")) {

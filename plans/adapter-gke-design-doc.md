@@ -9,6 +9,8 @@
 > live in [targets](../docs/targets.md), [verification](../docs/verification.md), and
 > [SECURITY.md](../SECURITY.md). AWS components are intentionally deferred; the provider-neutral
 > component seams are preparation, not an EKS support promise.
+> See the [edge routing investigation](edge-routing-investigation.md) for the current
+> Cloud CDN processing order and proposed alternatives across GKE, EKS and AKS.
 
 ---
 

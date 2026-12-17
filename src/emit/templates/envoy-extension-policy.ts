@@ -18,7 +18,11 @@
 // gcloud with a Workload-Identity-bound ServiceAccount, and is the credential-bearing entrypoint
 // behind the project-scoped IAM exposure. This is a plain namespaced Kubernetes resource — no
 // cloud IAM, no impersonation surface.
-import { assertSafeReleaseName } from "./utils.js";
+import {
+  assertSafeKubernetesObjectName,
+  assertSafeReleaseName,
+  routingServiceResourceNames,
+} from "./utils.js";
 
 /** Per-request callout budget. Kept under the routing service's own handler budget. */
 const DEFAULT_MESSAGE_TIMEOUT_MS = 4000;
@@ -41,6 +45,22 @@ export function renderEnvoyExtensionPolicy({
   messageTimeoutMs?: number;
 }): string {
   assertSafeReleaseName(releaseName);
+  assertSafeKubernetesObjectName(routeName, "routeName");
+  if (typeof failOpen !== "boolean") {
+    throw new Error(
+      `Invalid EnvoyExtensionPolicy failOpen ${JSON.stringify(failOpen)}: expected boolean.`,
+    );
+  }
+  if (
+    typeof messageTimeoutMs !== "number" ||
+    !Number.isFinite(messageTimeoutMs) ||
+    messageTimeoutMs <= 0
+  ) {
+    throw new Error(
+      `Invalid EnvoyExtensionPolicy messageTimeoutMs ${JSON.stringify(messageTimeoutMs)}: expected a positive finite number.`,
+    );
+  }
+  const routingNames = routingServiceResourceNames(releaseName);
 
   // Seconds, because the CRD takes a Gateway API Duration and whole seconds keep the rendered
   // value unambiguous.
@@ -49,7 +69,7 @@ export function renderEnvoyExtensionPolicy({
   return `apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy
 metadata:
-  name: ${releaseName}-routing-extproc
+  name: ${routingNames.envoyExtensionPolicy}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service
@@ -60,7 +80,7 @@ spec:
       name: ${routeName}
   extProc:
     - backendRefs:
-        - name: ${releaseName}-routing-service
+        - name: ${routingNames.service}
           port: 8443
       # Request HEADERS ONLY. The GXLB traffic extension never buffers bodies and the routing
       # service is built for that contract — body-reading middleware cannot run at the edge on

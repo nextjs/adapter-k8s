@@ -38,6 +38,8 @@ export interface TargetBuildContext {
   pools: readonly string[];
   defaultPool: string;
   failurePolicy: "open" | "closed";
+  /** Optional routing-service request timeout budget (ms) from adapter config. */
+  routingRequestTimeoutMs?: number;
   cache?: "none" | "external" | ManagedCacheRequest;
   infrastructure?: {
     projectId?: string;

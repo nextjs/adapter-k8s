@@ -1,4 +1,5 @@
 // src/manifest.ts
+import { nextCacheTags } from "./next-cache-tags.js";
 import path from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import type {
@@ -11,6 +12,8 @@ import {
   mapRouteGraphRoutes,
   PREVIEW_MODE_ID_PLACEHOLDER,
   unsafeConditionPattern,
+  stripBasePath,
+  unsafeSourceRegexPattern,
   type RouteHasCondition,
 } from "./routing-common.js";
 import { assertSafePathname } from "./emit/templates/utils.js";
@@ -44,6 +47,15 @@ interface MiddlewareMatcherBuild {
  * *narrower* middleware coverage, i.e. potentially a skipped auth check.
  */
 function assertSafeMatcherConditions(m: MiddlewareMatcherBuild): void {
+  const unsafeSource = unsafeSourceRegexPattern(m.sourceRegex);
+  if (unsafeSource) {
+    throw new Error(
+      `Middleware matcher ${JSON.stringify(m.source)} has an unsafe sourceRegex ` +
+        `${JSON.stringify(m.sourceRegex)} — ${unsafeSource}. Middleware sourceRegexes run ` +
+        `synchronously on every public request pathname in both the routing service and pool ` +
+        `servers; rewrite the matcher without nested repetition or ambiguous alternation.`,
+    );
+  }
   for (const field of ["has", "missing"] as const) {
     for (const cond of m[field] ?? []) {
       if (cond.value === undefined) continue; // presence-only, never compiled
@@ -60,6 +72,80 @@ function assertSafeMatcherConditions(m: MiddlewareMatcherBuild): void {
           `is \`a+\`; replace repeated alternatives with a character class or another linear ` +
           `expression).`,
       );
+    }
+  }
+}
+
+const ROUTE_GRAPH_CONDITION_BUCKETS = [
+  "beforeMiddleware",
+  "beforeFiles",
+  "afterFiles",
+  "dynamicRoutes",
+  "onMatch",
+  "fallback",
+] as const;
+
+/**
+ * Fail-closed ReDoS check for every `routeGraph.<bucket>[i].sourceRegex` evaluated synchronously
+ * against attacker-controlled request pathnames by `@next/routing` and runtime route matching.
+ */
+function assertSafeRouteGraphSources(
+  routing: BuildCompleteContext["routing"],
+  caseSensitive: boolean,
+): void {
+  for (const bucket of ROUTE_GRAPH_CONDITION_BUCKETS) {
+    const routes = routing[bucket] as Array<{ source?: string; sourceRegex?: string }> | undefined;
+    if (!Array.isArray(routes)) continue;
+    const bucketCaseInsensitive = !caseSensitive && bucket !== "dynamicRoutes";
+    for (let i = 0; i < routes.length; i++) {
+      const route = routes[i];
+      if (!route || typeof route.sourceRegex !== "string") continue;
+      const unsafe = unsafeSourceRegexPattern(route.sourceRegex, {
+        caseInsensitive: bucketCaseInsensitive,
+      });
+      if (!unsafe) continue;
+      throw new Error(
+        `Route rule in routeGraph.${bucket}[${i}]` +
+          `${route.source ? ` (${JSON.stringify(route.source)})` : ""} has an unsafe sourceRegex ` +
+          `${JSON.stringify(route.sourceRegex)} — ${unsafe}. Route sourceRegexes run ` +
+          `synchronously against public request pathnames in both routing and pool tiers; ` +
+          `rewrite the route pattern without nested repetition or ambiguous alternation.`,
+      );
+    }
+  }
+}
+
+/**
+ * Advisory ReDoS check for `next.config` rewrites/redirects/headers `has`/`missing` conditions.
+ * Unlike middleware matchers (which throw because degrading silently narrows auth coverage),
+ * `routeGraph` conditions are evaluated inside `@next/routing` and valid `next start` apps may
+ * carry complex patterns — warn so authors see the hazard without breaking builds.
+ */
+function warnUnsafeRouteGraphConditions(routing: BuildCompleteContext["routing"]): void {
+  for (const bucket of ROUTE_GRAPH_CONDITION_BUCKETS) {
+    const routes = routing[bucket] as
+      | Array<{
+          sourceRegex?: string;
+          has?: RouteHasCondition[];
+          missing?: RouteHasCondition[];
+        }>
+      | undefined;
+    if (!Array.isArray(routes)) continue;
+    for (const route of routes) {
+      for (const field of ["has", "missing"] as const) {
+        for (const cond of route[field] ?? []) {
+          if (cond.value === undefined) continue;
+          const unsafe = unsafeConditionPattern(cond.value);
+          if (!unsafe) continue;
+          console.warn(
+            `[adapter-k8s] Route rule in routeGraph.${bucket} (${JSON.stringify(route.sourceRegex ?? "")}) ` +
+              `has a potentially backtracking ${field}.${cond.type} condition` +
+              `${cond.key ? ` on ${JSON.stringify(cond.key)}` : ""}: ` +
+              `${JSON.stringify(cond.value)} — ${unsafe}. Consider rewriting it without nested ` +
+              `quantifiers or repeated alternation to avoid per-request ReDoS.`,
+          );
+        }
+      }
     }
   }
 }
@@ -253,13 +339,40 @@ export function collectOutputPathnames(outputs: AdapterOutputs): string[] {
 // routes with a flagless RegExp. Keep the resolver globally sensitive, and encode the default
 // insensitive policy only on custom-route sources. Node 24 is the emitted/runtime floor because
 // it is the first supported runtime with scoped regexp modifiers.
+/** True only when the ENTIRE pattern is wrapped in a single outermost `(?i:...)` group. */
+function isWrappedCaseInsensitive(pattern: string): boolean {
+  if (!pattern.startsWith("(?i:")) return false;
+  let depth = 0;
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return i === pattern.length - 1;
+    }
+  }
+  return false;
+}
+
 function customRouteSources<T extends { sourceRegex: string }>(
   routes: T[],
   caseSensitive: boolean,
 ): T[] {
   if (caseSensitive) return routes;
   return routes.map((route) =>
-    route.sourceRegex && !route.sourceRegex.startsWith("(?i")
+    route.sourceRegex && !isWrappedCaseInsensitive(route.sourceRegex)
       ? { ...route, sourceRegex: `(?i:${route.sourceRegex})` }
       : route,
   );
@@ -330,6 +443,7 @@ export function buildRoutingManifest({
   trailingSlash,
   caseSensitive = false,
   requestLogging,
+  externalRewrites,
   nextVersion,
   projectDir,
   distDir,
@@ -343,6 +457,7 @@ export function buildRoutingManifest({
   trailingSlash: boolean;
   caseSensitive?: boolean;
   requestLogging?: boolean;
+  externalRewrites?: RoutingManifest["externalRewrites"];
   nextVersion: string;
   projectDir: string;
   /**
@@ -355,7 +470,6 @@ export function buildRoutingManifest({
   const distDirRelative = normalizeNextDistDir(
     path.relative(projectDir, resolvedDistDir).split(path.sep).join(path.posix.sep) || ".",
   );
-  const previewIdentity = readPreviewIdentity(resolvedDistDir);
   // Build pool assignments: pathname → pool name.
   // Also track output id → pool so prerenders can inherit their parent's pool.
   const poolAssignments: Record<string, string> = {};
@@ -392,6 +506,19 @@ export function buildRoutingManifest({
         ? routeExecutionTimeoutByOutputId[parentOutputId]
         : undefined;
       if (parentTimeout !== undefined) routeExecutionTimeouts[prerender.pathname] = parentTimeout;
+    }
+  }
+
+  // Pages Router keys its root page as "/index", while collectOutputPathnames adds
+  // "/" as the public alias. Inherit "/index"'s pool before falling back to defaultPool
+  // so multi-pool configs that assign "/index" to a non-default pool don't misroute "/".
+  if (!poolAssignments["/"] && poolAssignments["/index"]) {
+    poolAssignments["/"] = poolAssignments["/index"];
+    if (
+      routeExecutionTimeouts["/"] === undefined &&
+      routeExecutionTimeouts["/index"] !== undefined
+    ) {
+      routeExecutionTimeouts["/"] = routeExecutionTimeouts["/index"];
     }
   }
 
@@ -434,7 +561,8 @@ export function buildRoutingManifest({
     // prerender-manifest `dynamicRoutes` members, i.e. route TEMPLATES: an earlier revision keyed
     // this by every PARTIALLY_STATIC output, which pulled in the concrete generateStaticParams
     // prerenders (`/without-io/foo`) and `/_global-error` and flipped them non-minimal.
-    const rootParams = dynamicRouteRootParams.get(prerender.pathname);
+    // Adapter outputs include basePath, prerender-manifest dynamicRoutes are app-relative.
+    const rootParams = dynamicRouteRootParams.get(stripBasePath(prerender.pathname, basePath));
     if (config.renderingMode === "PARTIALLY_STATIC" && rootParams !== undefined) {
       // Shell-BEARING templates are handled via pprRoutes/handlerPprInfo and are deliberately
       // DISJOINT from this map, so keep the existing `fallback: null` restriction.
@@ -456,19 +584,7 @@ export function buildRoutingManifest({
       // `_N_T_/…` implicit path tags). The pool checks them against the shared Valkey manifest
       // to decide resume-vs-blocking-render. Not `x-nextjs-stale-time` — that's client-router
       // stale time, not server expiry.
-      const rawTags = fb.initialHeaders?.["x-next-cache-tags"];
-      const tags =
-        typeof rawTags === "string"
-          ? rawTags
-              .split(",")
-              .map((t) => t.trim())
-              .filter(Boolean)
-          : Array.isArray(rawTags)
-            ? rawTags
-                .flatMap((t) => t.split(","))
-                .map((t) => t.trim())
-                .filter(Boolean)
-            : undefined;
+      const tags = nextCacheTags(fb.initialHeaders);
       pprRoutes[prerender.pathname] = {
         postponedState: fb.postponedState,
         fallbackFilePath: path.relative(projectDir, fb.filePath),
@@ -482,7 +598,7 @@ export function buildRoutingManifest({
         ...(typeof (fb as { initialStatus?: unknown }).initialStatus === "number"
           ? { initialStatus: (fb as { initialStatus: number }).initialStatus }
           : {}),
-        ...(tags && tags.length > 0 ? { tags } : {}),
+        ...(tags.length > 0 ? { tags } : {}),
         ...(typeof fb.initialRevalidate === "number" ? { revalidate: fb.initialRevalidate } : {}),
         ...(typeof fb.initialExpiration === "number" ? { expire: fb.initialExpiration } : {}),
         // The build's statement of which params PARTITION the platform
@@ -502,12 +618,19 @@ export function buildRoutingManifest({
   // without them @next/routing fell through and every rewrite-to-public-file 404'd
   // (full-run v4: custom-routes-catchall, i18n-ignore-rewrite-source-locale).
   const pathnames = [
-    ...new Set([...collectOutputPathnames(outputs), ...collectPublicPathnames(projectDir)]),
+    ...new Set([
+      ...collectOutputPathnames(outputs),
+      ...collectPublicPathnames(projectDir).map((name) => basePath + name),
+    ]),
   ].sort();
   for (const pathname of pathnames) {
     assertSafePathname(pathname);
   }
 
+  assertSafeRouteGraphSources(routing, caseSensitive);
+  warnUnsafeRouteGraphConditions(routing);
+
+  const previewIdentity = readPreviewIdentity(resolvedDistDir);
   const manifest: RoutingManifest = {
     // rsc is inside routeGraph per design doc §5.3
     routeGraph: {
@@ -562,6 +685,7 @@ export function buildRoutingManifest({
     pprCapableRoutes: Object.fromEntries(
       Object.entries(pprCapableRoutes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     ),
+    ...(externalRewrites ? { externalRewrites } : {}),
     nextVersion,
   };
   // Next also writes the id into the ROUTE GRAPH: `fallback: false` dynamic routes carry

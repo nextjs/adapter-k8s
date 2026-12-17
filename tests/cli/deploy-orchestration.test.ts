@@ -37,7 +37,12 @@ import {
 import { invalidateCdnBuildTag } from "../../src/cli/cdn-invalidate.js";
 import { retainLiveRoutingManifest, revertRoutingServiceToBuild } from "../../src/cutover/edge.js";
 import { runDomainChecks } from "../../src/cli/doctor.js";
-import { provisionMemorystore } from "../../src/cli/provision-cache.js";
+import {
+  CACHE_OWNER_LABEL_KEY,
+  cacheInstanceName,
+  cacheOwnerFingerprint,
+  provisionMemorystore,
+} from "../../src/cli/provision-cache.js";
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { routingManifestSnapshotName } from "../../src/emit/templates/routing-manifest-configmap.js";
 import { compositionPlanConfigMapName } from "../../src/emit/templates/composition-plan-configmap.js";
@@ -57,8 +62,15 @@ import { compileTarget, defineTarget, gkeCluster, manualExposure } from "../../s
 const PROJECT = "/proj";
 const RELEASE = "rel";
 // Retained routing-manifest snapshot names (hashed — derive, never hardcode).
+function mockStateCommit(events: string[]) {
+  vi.mocked(writeState).mockImplementation(async (_dir, { basedOnGeneration, ...state }) => {
+    events.push("writeState");
+    vi.mocked(readState).mockResolvedValue({ ...state, generation: (basedOnGeneration ?? 0) + 1 });
+  });
+}
+
 const SNAP_PREV = routingManifestSnapshotName(RELEASE, "buildm");
-const SNAP_STALE = routingManifestSnapshotName(RELEASE, "oldx");
+const SNAP_STALE = routingManifestSnapshotName(RELEASE, "buildm0");
 const REGISTRY = "us-central1-docker.pkg.dev/my-project/nextjs";
 const infraPath = path.join(PROJECT, ".k8s-adapter", "infrastructure.json");
 const metaPath = path.join(PROJECT, ".k8s-adapter", "output", "build-metadata.json");
@@ -153,6 +165,7 @@ const HELM_3_UPGRADE_HELP = `
 interface InfraFixture {
   projectId?: string;
   region?: string;
+  clusterName?: string;
   containerRegistry?: string;
   cacheRegion?: string;
   cacheProjectId?: string;
@@ -346,6 +359,7 @@ function happyCluster(
     // A2-repair: `.spec.replicas` the D2 probe reads off the ROUTING Deployment — its own
     // HPA's number, which is what D2's rollout budget is derived from.
     routingReplicas?: number;
+    routingVersion?: string;
     podReplicas?: number;
     readyPerPool?: Record<string, number>;
     // N67: the chart-rendered HPA the new build's Deployment is bound to. `null` simulates
@@ -380,6 +394,8 @@ function happyCluster(
     if (_cmd === "helm" && args[0] === "upgrade" && args.includes("--help")) {
       return ok(HELM_4_UPGRADE_HELP);
     }
+    if (j.includes("{.status.updatedReplicas}"))
+      return ok((overrides.routingVersion ?? "buildn") + "|4|4|2|2|2|2|2");
     // N87 (before the generic `secret` branch below, which answers the cache-Secret delete).
     if (args[0] === "get" && args[1] === "secret" && args.includes("--ignore-not-found")) {
       if (overrides.legacySecretProbeFails) {
@@ -702,7 +718,15 @@ function happyCluster(
     }
     if (args.includes("deployments")) {
       // New-build discovery has a version= label; the cleanup list does not.
-      if (j.includes("version=")) return ok("rel-ssr-buildn\nrel-routing-service\n");
+      if (j.includes("version=")) {
+        const nameMatch = /app\.kubernetes\.io\/name=([^,\s]+)/.exec(j);
+        const versionMatch = /app\.kubernetes\.io\/version=([^,\s]+)/.exec(j);
+        const rel = nameMatch?.[1] ?? RELEASE;
+        const version = versionMatch?.[1] ?? "buildn";
+        return ok(
+          `${fixturePools.map((pool) => sanitizeK8sName(`${rel}-${pool}-${version}`)).join("\n")}\n${rel}-routing-service\n`,
+        );
+      }
       return ok("rel-ssr-buildn\nrel-ssr-buildm\nrel-routing-service\n");
     }
     if (args.includes("jobs")) return ok("");
@@ -772,7 +796,24 @@ function happyCompositionCluster(
         };
       }
     }
-    if (cmd === "gcloud" && args.includes("delete") && args.includes("rel-cache")) {
+    if (cmd === "gcloud" && args.includes("describe") && args.includes("--format=json(labels)")) {
+      const owner = cacheOwnerFingerprint({
+        projectId: "my-project",
+        clusterName: `${RELEASE}-cluster`,
+        namespace: "default",
+        releaseName: RELEASE,
+      });
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: owner } }),
+        stderr: "",
+      };
+    }
+    if (
+      cmd === "gcloud" &&
+      args.includes("delete") &&
+      args.some((arg) => arg.startsWith(`${RELEASE}-cache`))
+    ) {
       events.push("cache-delete");
     }
     return cluster(cmd, args);
@@ -797,9 +838,7 @@ describe("runDeploy — orchestration", () => {
       previousBuildId: "buildm0",
       poolTopologies: { buildm: ["ssr"], buildm0: ["ssr"] },
     } as never);
-    vi.mocked(writeState).mockImplementation((async () => {
-      events.push("writeState");
-    }) as never);
+    mockStateCommit(events);
     vi.mocked(invalidateCdnBuildTag).mockImplementation((async () => {
       events.push("cdn-invalidate");
     }) as never);
@@ -887,6 +926,7 @@ describe("runDeploy — orchestration", () => {
         previousBuildId: "buildm",
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         cdnTags: { buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         // The build just installed serves /readyz, so the NEXT deploy may flip the load
         // balancer's HealthCheckPolicy to readiness without stranding it.
         readinessPathSupported: true,
@@ -1292,7 +1332,7 @@ describe("runDeploy — guards and teardown", () => {
       previousBuildId: "buildm0",
       poolTopologies: { buildm: ["ssr"], buildm0: ["ssr"] },
     } as never);
-    vi.mocked(writeState).mockResolvedValue(undefined as never);
+    mockStateCommit(events);
     vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined);
     vi.mocked(retainLiveRoutingManifest).mockResolvedValue({
       status: "no-routing-tier",
@@ -1399,6 +1439,7 @@ describe("runDeploy — guards and teardown", () => {
     setupFs({
       infra: {
         ...BASE_INFRA,
+        clusterName: "test-cluster",
         cacheRegion: "us-central1",
         cacheProjectId: "my-project",
       },
@@ -1415,7 +1456,7 @@ describe("runDeploy — guards and teardown", () => {
     expect(vi.mocked(provisionMemorystore)).toHaveBeenCalled();
   });
 
-  it("prunes routing-manifest snapshots that belong to neither the current nor previous build", async () => {
+  it("prunes the displaced rollback build’s routing-manifest snapshot", async () => {
     vi.mocked(execCapture).mockImplementation(happyCluster(events) as never);
 
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
@@ -1485,14 +1526,13 @@ describe("runDeploy — guards and teardown", () => {
     vi.mocked(execOrThrow).mockImplementation(async (cmd, args) => {
       if (cmd === "helm") events.push("helm");
       if (args.includes("get-credentials")) events.push("get-credentials");
-      return { exitCode: 0, stdout: "", stderr: "" };
     });
     vi.mocked(provisionMemorystore).mockImplementation(async () => {
       events.push("provision-cache");
       return { host: "10.0.0.1", port: 6379 };
     });
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: {
         buildId: "buildn",
         pools: ["ssr"],
@@ -1536,7 +1576,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("uses a custom namespace for Helm, cluster state, and routing retention", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: { buildId: "buildn", pools: ["ssr"], cacheEnabled: false, namespace: "prod" },
     });
     vi.mocked(execCapture).mockImplementation(happyCluster(events) as never);
@@ -1565,7 +1605,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("refuses build output emitted for a different namespace", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: {
         buildId: "buildn",
         pools: ["ssr"],
@@ -1582,7 +1622,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("treats legacy build output with no namespace as default", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: { buildId: "buildn", pools: ["ssr"], cacheEnabled: false },
     });
 
@@ -1594,7 +1634,7 @@ describe("runDeploy — guards and teardown", () => {
 
   it("rejects malformed namespace metadata instead of bypassing the fingerprint", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: { buildId: "buildn", pools: ["ssr"], cacheEnabled: false, namespace: 123 },
     });
 
@@ -1617,6 +1657,7 @@ describe("runDeploy — guards and teardown", () => {
         previousBuildId: "buildm",
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         cdnTags: { buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         // The build just installed serves /readyz, so the NEXT deploy may flip the load
         // balancer's HealthCheckPolicy to readiness without stranding it.
         readinessPathSupported: true,
@@ -1661,6 +1702,7 @@ describe("runDeploy — guards and teardown", () => {
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         // Carried verbatim + the new build's own recording; buildm0 pruned (out of play).
         cdnTags: { buildm: recordedPrev, buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         readinessPathSupported: true,
         // S23: the routing image is now pinned to its digest on every path (the harness's
         // `docker inspect` answers, as a real daemon does after a push), so state records it.
@@ -1691,6 +1733,7 @@ describe("runDeploy — guards and teardown", () => {
     } as never);
     vi.mocked(execCapture).mockImplementation(
       happyCluster(events, {
+        routingVersion: newBuild,
         activeSelectorByPool: {
           [`${longRelease}-ssr`.slice(`${RELEASE}-`.length)]: {
             "app.kubernetes.io/name": longRelease,
@@ -1854,6 +1897,14 @@ describe("runDeploy — guards and teardown", () => {
       projectId: "my-project",
       region: "europe-west1",
       releaseName: RELEASE,
+      clusterName: `${RELEASE}-cluster`,
+      namespace: "default",
+      instanceName: cacheInstanceName(RELEASE, {
+        projectId: "my-project",
+        clusterName: `${RELEASE}-cluster`,
+        namespace: "default",
+        releaseName: RELEASE,
+      }),
       network: "default",
       sizeGb: 5,
       tier: "STANDARD_HA",
@@ -2065,7 +2116,10 @@ describe("runDeploy — guards and teardown", () => {
     const deleteCall = vi
       .mocked(execCapture)
       .mock.calls.find(
-        ([cmd, args]) => cmd === "gcloud" && args.includes("delete") && args.includes("rel-cache"),
+        ([cmd, args]) =>
+          cmd === "gcloud" &&
+          args.includes("delete") &&
+          args.some((arg) => arg.startsWith(`${RELEASE}-cache`)),
       );
     expect(deleteCall?.[1]).toContain("europe-west1");
     expect(deleteCall?.[1]).toContain("my-project");
@@ -2368,9 +2422,7 @@ function standardBeforeEach(events: string[]): void {
     previousBuildId: "buildm0",
     poolTopologies: { buildm: ["ssr"], buildm0: ["ssr"] },
   } as never);
-  vi.mocked(writeState).mockImplementation((async () => {
-    events.push("writeState");
-  }) as never);
+  mockStateCommit(events);
   vi.mocked(invalidateCdnBuildTag).mockImplementation((async () => {
     events.push("cdn-invalidate");
   }) as never);
@@ -2793,7 +2845,8 @@ describe("runDeploy — N29: an unpinnable kubectl context is confirmed, not sil
         runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true }),
       ).rejects.toThrow(/Refusing to deploy against an unpinned kubectl context/);
     } finally {
-      stdin.isTTY = previous;
+      if (previous === undefined) delete stdin.isTTY;
+      else stdin.isTTY = previous;
     }
     expect(events).not.toContain("helm");
     expect(events).not.toContain("get-credentials");
@@ -2912,6 +2965,7 @@ describe("runDeploy — N30: routing-manifest retention failure is fatal by defa
         previousBuildId: "buildm",
         poolTopologies: { buildm: ["ssr"], buildn: ["ssr"] },
         cdnTags: { buildn: cdnTagForBuildId("buildn") },
+        cdnInvalidationEnabled: true,
         // The build just installed serves /readyz, so the NEXT deploy may flip the load
         // balancer's HealthCheckPolicy to readiness without stranding it.
         readinessPathSupported: true,
@@ -3645,6 +3699,7 @@ describe("runDeploy — N67: the new build's HPA must not undo the pre-cutover w
       .at(-1)!;
     expect(restore[1]).toContain("--field-manager=helm");
     expect(JSON.parse(restore[1].at(-1)!)).toEqual({
+      metadata: { annotations: { "adapter-k8s.io/warm-floor": null } },
       spec: { minReplicas: 1, maxReplicas: 10 },
     });
   });
@@ -3948,7 +4003,7 @@ describe("runDeploy — N67: the new build's HPA must not undo the pre-cutover w
 
   it("uses the configured namespace for every warm-up HPA read and patch", async () => {
     setupFs({
-      infra: { ...BASE_INFRA, namespace: "prod" },
+      infra: { ...BASE_INFRA, clusterName: "test-cluster", namespace: "prod" },
       metadata: {
         buildId: "buildn",
         pools: ["ssr"],

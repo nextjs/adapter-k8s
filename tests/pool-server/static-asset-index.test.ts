@@ -3,7 +3,7 @@ import type { StaticAssetEntry } from "../../src/types.js";
 import { createStaticAssetIndex } from "../../src/pool-server/static-asset-index.js";
 
 function asset(pathname: string, filePath: string, prerender = false): StaticAssetEntry {
-  return { pathname, filePath, prerender };
+  return { pathname, filePath, prerender, cacheControl: "" };
 }
 
 // These predicates are the pre-index serving expressions. Keep the manifest scan as the oracle:

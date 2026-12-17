@@ -37,7 +37,6 @@ export interface ProviderExtProcContext extends ProviderChartContext {
   executorProjectId?: string | undefined;
   registration?: Extract<RoutingRegistration, { kind: "gcp-traffic-extension-v1" }> | undefined;
   extensionChainJson?: string | undefined;
-  routeExtDocumentDigest: () => string;
   /**
    * Callout failure policy and budget, so the DATA PLANE agrees with the routing server.
    * These already reach the routing Deployment (ROUTING_FAIL_OPEN / ROUTING_REQUEST_TIMEOUT_MS);

@@ -5,6 +5,7 @@ import {
   assertSafeProjectId,
   assertSafeBuildId,
   renderImagePullSecrets,
+  routingServiceResourceNames,
 } from "./utils.js";
 
 // Single source of truth for the traffic-ext registration Job name. deploy.ts's
@@ -55,6 +56,12 @@ export function renderRouteExtUpdateJob({
   assertSafeBuildId(buildId);
   assertSafeGcpResourceName(extensionName, "traffic extension name");
   assertSafeGcpResourceName(addressName, "global address name");
+  if (documentDigest !== undefined && !/^[a-f0-9]{64}$/.test(documentDigest)) {
+    throw new Error(
+      `Invalid route-extension documentDigest ${JSON.stringify(documentDigest)}: expected a 64-character lowercase hex SHA-256 digest.`,
+    );
+  }
+  const routingServiceName = routingServiceResourceNames(releaseName).service;
   // Registry pull auth — "" when unconfigured, keeping existing charts byte-identical.
   const pullSecretsBlock = renderImagePullSecrets(pullSecrets, "      ");
   // Include buildId in the Job name so each deploy creates a fresh Job
@@ -72,8 +79,27 @@ metadata:
     adapter-k8s.dev/build-id: "${buildId}"
 spec:
   # Sweep finished Jobs so re-registrations don't accumulate in the namespace.
+  # Under cutover.mode: job (GitOps), omit TTL by default (or set routeExt.ttlSecondsAfterFinished: null)
+  # so the reconciler does not re-create and re-run a TTL-swept Job every hour; cutover GC sweeps old Jobs.
+  {{- if and .Values.routeExt (kindIs "map" .Values.routeExt) (hasKey .Values.routeExt "ttlSecondsAfterFinished") }}
+  {{- $ttl := .Values.routeExt.ttlSecondsAfterFinished }}
+  {{- if not (kindIs "invalid" $ttl) }}
+  {{- if not (and (or (kindIs "int" $ttl) (kindIs "int64" $ttl) (kindIs "float64" $ttl)) (eq (float64 (int64 $ttl)) (float64 $ttl)) (ge (int64 $ttl) 0)) }}
+  {{- fail (printf "routeExt.ttlSecondsAfterFinished must be a non-negative integer or null, got %v" $ttl) }}
+  {{- end }}
+  ttlSecondsAfterFinished: {{ int64 $ttl }}
+  {{- end }}
+  {{- else if not (and .Values.cutover (eq .Values.cutover.mode "job")) }}
   ttlSecondsAfterFinished: 3600
+  {{- end }}
+  # Bound total Job wall-clock time across all backoffLimit+1 attempts so a wedged gcloud
+  # call cannot linger indefinitely while leaving ample budget for multi-zone NEG discovery.
+  activeDeadlineSeconds: 2400
   template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: "${releaseName}"
+        app.kubernetes.io/component: route-ext-job
     spec:
       serviceAccountName: ${releaseName}-deploy-sa
 ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image index on amd64 and arm64. Keep
@@ -86,6 +112,7 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
+        runAsGroup: 65534
         fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
@@ -107,7 +134,7 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
             - |
               set -e
               NEG="${releaseName}-routing-neg"
-              BS="${releaseName}-routing-service"
+              BS="${routingServiceName}"
               # Reconcile existing installations too: init skips already-created resources.
               # Keep the legacy TCP check until destroy; never delete an attached check.
               HC="${releaseName}-routing-ready-hc"
@@ -258,8 +285,8 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
               awk -v forwarding_rules="$WORK_DIR/fr_list.yaml" \
                 '/FORWARDING_RULE_PLACEHOLDER/{while((getline l < forwarding_rules)>0) print l; next} {print}' \
                 "$WORK_DIR/route-extension.yaml" > "$WORK_DIR/ext.yaml"
-              EXPECT_SERVICE="projects/${projectId}/global/backendServices/${releaseName}-routing-service"
-              EXPECT_AUTHORITY="${releaseName}-routing-service.{{ .Release.Namespace }}.svc.cluster.local"
+              EXPECT_SERVICE="projects/${projectId}/global/backendServices/${routingServiceName}"
+              EXPECT_AUTHORITY="${routingServiceName}.{{ .Release.Namespace }}.svc.cluster.local"
               GOT_SERVICE=$(sed -n 's/^ *service: *"\\(.*\\)" *$/\\1/p' "$WORK_DIR/ext.yaml")
               GOT_AUTHORITY=$(sed -n 's/^ *authority: *"\\(.*\\)" *$/\\1/p' "$WORK_DIR/ext.yaml")
               if [ "$GOT_SERVICE" != "$EXPECT_SERVICE" ]; then
@@ -299,14 +326,25 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
           volumeMounts:
             - name: config
               mountPath: /config
+              readOnly: true
             - name: tmp
               mountPath: /tmp
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 256Mi
       volumes:
         - name: config
           configMap:
             name: ${releaseName}-route-ext-config
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 128Mi
       restartPolicy: Never
   backoffLimit: 3
 `;

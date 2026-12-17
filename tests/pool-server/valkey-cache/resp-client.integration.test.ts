@@ -39,7 +39,7 @@ describe.skipIf(!dockerAvailable)("RespClient (integration)", () => {
       "valkey/valkey:8-alpine",
     ]);
     const port = Number(
-      docker(["port", containerName, "6379/tcp"]).split("\n")[0].split(":").pop(),
+      docker(["port", containerName, "6379/tcp"]).split("\n")[0]!.split(":").pop(),
     );
     url = `redis://127.0.0.1:${port}`;
     for (let i = 0; i < 60; i++) {
@@ -81,7 +81,7 @@ describe.skipIf(!dockerAvailable)("RespClient (integration)", () => {
       await c.hset("h", "v", payload);
       const got = await c.hgetallBuffer("h");
       expect(Buffer.isBuffer(got.v)).toBe(true);
-      expect(got.v.equals(payload)).toBe(true);
+      expect(got.v!.equals(payload)).toBe(true);
     } finally {
       await c.quit();
     }
@@ -125,7 +125,7 @@ describe.skipIf(!dockerAvailable)("RespClient (integration)", () => {
     const c = createRespClient({ url });
     try {
       await c.multi().hset("t", "m", "meta", "v", "val").expire("t", 123).exec();
-      expect((await c.hgetallBuffer("t")).m.toString()).toBe("meta");
+      expect((await c.hgetallBuffer("t")).m!.toString()).toBe("meta");
       expect(await c.ttl("t")).toBeGreaterThan(100);
     } finally {
       await c.quit();
@@ -163,7 +163,7 @@ describe.skipIf(!dockerAvailable)("RespClient (integration)", () => {
     ]);
     try {
       const authPort = Number(
-        docker(["port", authContainer, "6379/tcp"]).split("\n")[0].split(":").pop(),
+        docker(["port", authContainer, "6379/tcp"]).split("\n")[0]!.split(":").pop(),
       );
       for (let i = 0; i < 60; i++) {
         try {
@@ -213,12 +213,12 @@ describe.skipIf(!dockerAvailable)("RespClient (integration)", () => {
       // RespClient writes → ioredis reads
       await resp.hset("x", "m", "meta-json", "v", bin);
       const ioVal = await io.hgetallBuffer("x");
-      expect(ioVal.m.toString()).toBe("meta-json");
+      expect(ioVal.m!.toString()).toBe("meta-json");
       expect((ioVal.v as Buffer).equals(bin)).toBe(true);
       // ioredis writes → RespClient reads
       await io.set("y", bin);
       const back = await resp.hgetallBuffer("x");
-      expect(back.v.equals(bin)).toBe(true);
+      expect(back.v!.equals(bin)).toBe(true);
       expect(await resp.get("y")).toBe(bin.toString("utf8"));
     } finally {
       await resp.quit();

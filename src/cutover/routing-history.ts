@@ -37,13 +37,14 @@ type KubernetesWorkload = {
 
 /** ConfigMaps describe a rollback request; only workloads authorize the executable image. */
 export async function readTrustedRoutingRevision(options: {
+  releaseName?: string;
   deploymentName: string;
   deploymentUid: string | undefined;
   namespace: string;
   targetBuildId: string;
   live: RoutingRevision & { imageTag: string };
 }): Promise<RoutingRevision> {
-  const { deploymentName, deploymentUid, namespace, targetBuildId, live } = options;
+  const { releaseName, deploymentName, deploymentUid, namespace, targetBuildId, live } = options;
   const refuse = (reason: string): never => {
     throw new Error(
       `Cannot recover routing build ${targetBuildId}: ${reason}. ` +
@@ -52,9 +53,12 @@ export async function readTrustedRoutingRevision(options: {
     );
   };
   if (!deploymentUid) return refuse("the routing Deployment has no UID");
+  const labelSelector = releaseName
+    ? `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=routing-service`
+    : "app.kubernetes.io/component=routing-service";
   const result = await execCapture(
     "kubectl",
-    ["get", "replicasets", "-n", namespace, "-o", "json"],
+    ["get", "replicasets", "-n", namespace, "-l", labelSelector, "-o", "json"],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
   if (result.exitCode !== 0) return refuse("the routing ReplicaSet history could not be read");

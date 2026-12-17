@@ -147,4 +147,10 @@ describe("generateCelExpression with basePath", () => {
     const cel = generateCelExpression({ outputs, dynamicRoutes: [], basePath: "/docs" });
     expect(cel).not.toContain("api-docs");
   });
+
+  it("returns true for multi-pool deployments even without middleware, prerenders, or dynamic routes", () => {
+    const outputs = mockOutputs({});
+    expect(generateCelExpression({ outputs, dynamicRoutes: [], poolCount: 1 })).toBe("false");
+    expect(generateCelExpression({ outputs, dynamicRoutes: [], poolCount: 2 })).toBe("true");
+  });
 });

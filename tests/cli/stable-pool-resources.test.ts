@@ -58,7 +58,7 @@ function stableObject(
       annotations: {
         "meta.helm.sh/release-name": RELEASE,
         "meta.helm.sh/release-namespace": NAMESPACE,
-      },
+      } as Record<string, string>,
     },
     spec:
       kind === "service"

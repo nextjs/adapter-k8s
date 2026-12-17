@@ -24,6 +24,7 @@ import {
 } from "../../src/routing-service/protos/envoy/service/ext_proc/v3/external_processor_pb.js";
 import { HeaderValueOption_HeaderAppendAction } from "../../src/routing-service/protos/envoy/config/core/v3/base_pb.js";
 import type { ProcessingResponse as PlainProcessingResponse } from "../../src/routing-service/ext-proc-types.js";
+import { INTERNAL_DISPATCH_PROOF_HEADER } from "../../src/routing-common.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -153,6 +154,58 @@ describe("createRoutingServer", () => {
     }
   });
 
+  it("aborts pending middleware when a caller cancels a half-closed HTTP/2 stream", async () => {
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let cancelled!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      cancelled = resolve;
+    });
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    server = createRoutingServer({
+      port: 0,
+      host: "127.0.0.1",
+      timeoutMs: 0,
+      handler: async (_, signal) => {
+        signal!.addEventListener("abort", cancelled, { once: true });
+        entered();
+        await pending;
+        return { immediateResponse: { status: { code: 403 }, body: "late" } };
+      },
+    });
+    const { port } = await server.start();
+    const client = http2.connect(`http://127.0.0.1:${port}`);
+    try {
+      const call = client.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+        te: "trailers",
+      });
+      const payload = toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/"));
+      const frame = Buffer.alloc(5 + payload.length);
+      frame.writeUInt32BE(payload.length, 1);
+      frame.set(payload, 5);
+      call.end(frame);
+      await started;
+      call.close(http2.constants.NGHTTP2_CANCEL);
+      await expect(
+        Promise.race([
+          aborted.then(() => true),
+          new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+        ]),
+      ).resolves.toBe(true);
+    } finally {
+      finish();
+      client.destroy();
+    }
+  });
+
   it("tells the caller to reconnect while allowing an in-flight middleware verdict to finish", async () => {
     let entered!: () => void;
     let finish!: () => void;
@@ -187,7 +240,7 @@ describe("createRoutingServer", () => {
     frame.writeUInt32BE(payload.length, 1);
     payload.copy(frame, 5);
     const chunks: Buffer[] = [];
-    call.on("data", (chunk) => chunks.push(chunk));
+    call.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     const ended = eventOnce(call, "end");
     call.end(frame);
     await started;
@@ -401,10 +454,32 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
   it("fails open (CONTINUE) when failOpen is true and the handler throws", async () => {
     const handler = vi.fn().mockRejectedValue(new Error("boom"));
     const proc = createProcessHandler(handler, true);
-    const [response] = await collect(proc(once(makeRequestHeadersCallout("/"))));
+    const callout = create(ProcessingRequestSchema, {
+      request: {
+        case: "requestHeaders",
+        value: {
+          headers: {
+            headers: [
+              { key: ":path", rawValue: enc.encode("/") },
+              { key: "x-upstream-pool", rawValue: enc.encode("spoofed") },
+              {
+                key: "traceparent",
+                rawValue: enc.encode("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+              },
+            ],
+          },
+        },
+      },
+    });
+    const [response] = await collect(proc(once(callout)));
     expect(response!.response.case).toBe("requestHeaders");
     if (response!.response.case !== "requestHeaders") throw new Error("wrong case");
-    expect(response!.response.value.response!.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
+    const common = response!.response.value.response!;
+    expect(common.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
+    expect(common.clearRouteCache).toBe(true);
+    expect(common.headerMutation!.removeHeaders).toContain("x-upstream-pool");
+    expect(common.headerMutation!.removeHeaders).toContain("x-mw-evaluated");
+    expect(common.headerMutation!.removeHeaders).toContain(INTERNAL_DISPATCH_PROOF_HEADER);
   });
 
   it("fails closed (immediate 500) when failOpen is false and the handler throws", async () => {
@@ -485,5 +560,272 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
     expect(resTrRes!.response.case).toBe("responseTrailers");
 
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("closes idle HTTP/2 sessions after idleTimeoutMs without severing active streams", async () => {
+    let finishInFlight!: () => void;
+    const server = createRoutingServer({
+      handler: () =>
+        new Promise((resolve) => {
+          finishInFlight = () =>
+            resolve({
+              requestHeaders: { response: { status: "CONTINUE" } },
+            });
+        }),
+      port: 0,
+      host: "127.0.0.1",
+      idleTimeoutMs: 60,
+    });
+    const { port } = await server.start();
+    try {
+      // 1. An idle session with zero streams closes after idleTimeoutMs.
+      const idleClient = http2.connect(`http://127.0.0.1:${port}`);
+      const idleClosed = eventOnce(idleClient, "close");
+      await idleClosed;
+      expect(idleClient.closed).toBe(true);
+
+      // 2. A session carrying an active stream stays open past idleTimeoutMs.
+      const activeClient = http2.connect(`http://127.0.0.1:${port}`);
+      const req = activeClient.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+      });
+      const payload = toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/slow"));
+      const frame = Buffer.alloc(5 + payload.byteLength);
+      frame[0] = 0;
+      frame.writeUInt32BE(payload.byteLength, 1);
+      frame.set(payload, 5);
+      req.write(frame);
+      req.end();
+
+      // Wait longer than idleTimeoutMs while the handler is still pending.
+      await new Promise((r) => setTimeout(r, 120));
+      expect(activeClient.closed).toBe(false);
+      finishInFlight();
+      const [status] = await eventOnce(req, "response");
+      expect(status[":status"]).toBe(200);
+      req.resume();
+      await eventOnce(req, "end");
+      activeClient.close();
+      await eventOnce(activeClient, "close");
+    } finally {
+      await server.stop({ graceMs: 1000 });
+    }
+  });
+
+  it("closes health server promptly even with an open keep-alive connection", async () => {
+    const health = await startHealthServer(0, () => true, "127.0.0.1");
+    const socket = tcpConnect(health.port, "127.0.0.1");
+    await eventOnce(socket, "connect");
+    socket.write("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
+    await eventOnce(socket, "data");
+    const closed = await Promise.race([
+      health.close().then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 500)),
+    ]);
+    socket.destroy();
+    expect(closed).toBe(true);
+  });
+
+  it("releases deferred handler body reservations only after yield completes or stream closes", async () => {
+    const { createRequestHandler } = await import("../../src/routing-service/handler.js");
+    const manifest = {
+      buildId: "b1",
+      basePath: "",
+      pathnames: ["/"],
+      poolAssignments: { "/": "default" },
+      pprRoutes: {},
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [],
+        afterFiles: [],
+        dynamicRoutes: [],
+        onMatch: [],
+        fallback: [],
+        shouldNormalizeNextData: false,
+      },
+      i18n: null,
+      trailingSlash: false,
+      middleware: { filePath: "mw.js", matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }] },
+      nextVersion: "16.3.8",
+    } as any;
+    const mw = {
+      default: async () => ({
+        response: new Response(new Uint8Array(80), { status: 200 }),
+        waitUntil: Promise.resolve(),
+      }),
+    };
+    const handler = createRequestHandler(manifest, mw, {
+      maxImmediateBodyBytes: 100,
+      maxTotalBodyBytes: 100,
+      releaseManagedByServer: true,
+    });
+    const proc = createProcessHandler(handler, false);
+    const gen1 = proc(once(makeRequestHeadersCallout("/")));
+    // First next() produces the yielded response and pauses at `yield response`.
+    const step1 = await gen1.next();
+    expect(step1.done).toBe(false);
+    expect(step1.value!.response.case).toBe("immediateResponse");
+    if (step1.value!.response.case === "immediateResponse") {
+      expect(step1.value!.response.value.status?.code).toBe(200);
+    }
+
+    // While gen1 is paused at `yield` (transport backpressure), a concurrent request sees budget full (503).
+    const [concurrent] = await collect(proc(once(makeRequestHeadersCallout("/"))));
+    expect(concurrent!.response.case).toBe("immediateResponse");
+    if (concurrent!.response.case === "immediateResponse") {
+      expect(concurrent!.response.value.status?.code).toBe(503);
+    }
+
+    // Advancing/finishing gen1 runs `finally` → releases budget → next request gets 200.
+    await gen1.next();
+    const [afterRelease] = await collect(proc(once(makeRequestHeadersCallout("/"))));
+    expect(afterRelease!.response.case).toBe("immediateResponse");
+    if (afterRelease!.response.case === "immediateResponse") {
+      expect(afterRelease!.response.value.status?.code).toBe(200);
+    }
+  });
+
+  it.each(["timeout", "stream reset"])(
+    "releases late-resolving immediate-body budget after %s",
+    async (cause) => {
+      const { createRequestHandler } = await import("../../src/routing-service/handler.js");
+      const manifest = {
+        buildId: "b1",
+        basePath: "",
+        pathnames: ["/"],
+        poolAssignments: { "/": "default" },
+        pprRoutes: {},
+        routeGraph: {
+          beforeMiddleware: [],
+          beforeFiles: [],
+          afterFiles: [],
+          dynamicRoutes: [],
+          onMatch: [],
+          fallback: [],
+          shouldNormalizeNextData: false,
+        },
+        i18n: null,
+        trailingSlash: false,
+        middleware: {
+          filePath: "mw.js",
+          matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }],
+        },
+        nextVersion: "16.3.8",
+      } as any;
+
+      let releaseLate!: () => void;
+      let callCount = 0;
+      // Deliberately ignore the abort signal on the first call to simulate a non-signal-aware
+      // middleware resolving with an 80-byte immediate body *after* the outer timeout fired.
+      const inner = createRequestHandler(
+        manifest,
+        {
+          default: async () => {
+            callCount++;
+            if (callCount === 1) {
+              await new Promise<void>((r) => {
+                releaseLate = r;
+              });
+            }
+            return {
+              response: new Response(new Uint8Array(80), { status: 200 }),
+              waitUntil: Promise.resolve(),
+            };
+          },
+        },
+        {
+          maxImmediateBodyBytes: 100,
+          maxTotalBodyBytes: 100,
+          releaseManagedByServer: true,
+        },
+      );
+
+      // Wrap `inner` without forwarding the signal on call 1 so the inner body read succeeds late
+      // AFTER `withTimeout` has already rejected — exercising the late-promise cleanup hook.
+      const lateWrapper = (headers: any, signal?: AbortSignal) =>
+        callCount === 0 ? inner(headers) : inner(headers, signal);
+
+      const proc = createProcessHandler(lateWrapper, false, cause === "timeout" ? 20 : 0);
+      const controller = new AbortController();
+      const work = collect(proc(once(makeRequestHeadersCallout("/slow")), controller));
+      if (cause === "stream reset") {
+        await vi.waitFor(() => expect(releaseLate).toBeDefined());
+        controller.abort();
+        expect(await work).toEqual([]);
+      } else {
+        const [timedOut] = await work;
+        expect(timedOut!.response.case).toBe("immediateResponse");
+        if (timedOut!.response.case === "immediateResponse") {
+          expect(timedOut!.response.value.status?.code).toBe(500);
+        }
+      }
+
+      // Now let the discarded late handler finish and reserve 80 bytes; the server's late-result
+      // cleanup hook must release it immediately so the next 80-byte request gets 200 (not 503).
+      releaseLate();
+      await new Promise((r) => setTimeout(r, 25));
+
+      const [nextRes] = await collect(proc(once(makeRequestHeadersCallout("/after"))));
+      expect(nextRes!.response.case).toBe("immediateResponse");
+      if (nextRes!.response.case === "immediateResponse") {
+        expect(nextRes!.response.value.status?.code).toBe(200);
+      }
+    },
+  );
+
+  it("closes silent active HTTP/2 streams at streamFirstMessageTimeoutMs and enforces aggregate limits (CWE-770)", async () => {
+    const server = createRoutingServer({
+      handler: async () => ({
+        requestHeaders: { response: { status: "CONTINUE" } },
+      }),
+      port: 0,
+      host: "127.0.0.1",
+      idleTimeoutMs: 80,
+      streamFirstMessageTimeoutMs: 60,
+      maxConcurrentStreamsTotal: 1,
+      maxSessions: 2,
+      maxConnections: 4,
+    });
+    const { port } = await server.start();
+    try {
+      const client = http2.connect(`http://127.0.0.1:${port}`);
+      await eventOnce(client, "connect");
+
+      // Open a silent active stream (headers only, no data/end) that occupies the 1-stream cap.
+      const silent = client.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+      });
+      silent.on("error", () => {});
+      silent.resume();
+      const silentClosed = new Promise<void>((r) => silent.once("close", r));
+
+      // Wait briefly for the server to register stream #1, then open stream #2 — must be refused.
+      await new Promise((r) => setTimeout(r, 15));
+      const second = client.request({
+        ":method": "POST",
+        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+        "content-type": "application/grpc",
+      });
+      second.on("error", () => {});
+      const secondClosed = new Promise<void>((r) => second.once("close", r));
+      await secondClosed;
+      expect(second.rstCode).toBe(http2.constants.NGHTTP2_REFUSED_STREAM);
+
+      // The silent stream must be closed automatically at streamFirstMessageTimeoutMs.
+      await silentClosed;
+      expect(silent.closed).toBe(true);
+      // Session is still alive immediately after stream cancellation (handshake timer did not kill it).
+      expect(client.closed).toBe(false);
+
+      // Once activeStreams drops back to 0, the idle session timeout reaps the idle session.
+      await eventOnce(client, "close");
+      expect(client.closed).toBe(true);
+    } finally {
+      await server.stop({ graceMs: 1000 });
+    }
   });
 });

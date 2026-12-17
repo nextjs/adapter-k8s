@@ -15,10 +15,15 @@
 // correctness, and are deliberately absent here.
 import { createHash } from "node:crypto";
 import type { RoutingReadiness } from "../../composition-plan/index.js";
+import { legacyInternalSecretName } from "./internal-secret.js";
+import { retentionCleanupServiceAccountName } from "./retention-cleanup.js";
 import {
   assertSafeBuildId,
+  assertSafeKubernetesObjectName,
   assertSafeNamespace,
   assertSafeReleaseName,
+  assertSafeSecretName,
+  assertSafeServiceName,
   escapeHelmActions,
   keepAtBirthAnnotationEntries,
   renderImagePullSecrets,
@@ -38,6 +43,68 @@ export interface CutoverRbacOptions {
   readiness?: readonly RoutingReadiness[];
   hasEnvoyExtensionPolicy?: boolean;
   hasHealthCheckPolicy?: boolean;
+  /**
+   * Exact release-owned dispatch Secret names the Job may read (`get` only, `resourceNames`-bound)
+   * for edge revert and retention verification. Eliminates namespace-wide Secret disclosure.
+   * Defaults to the legacy release-scoped dispatch Secret name when omitted.
+   */
+  knownSecretNames?: readonly string[];
+  /**
+   * Exact stable Service names the Job may `patch` during selector cutover/revert. When provided,
+   * `services` `patch` is split into a `resourceNames`-scoped rule so unrelated namespace Services
+   * cannot be repointed.
+   */
+  stableServiceNames?: readonly string[];
+  /**
+   * Exact versioned Service names (outgoing build) the Job may `delete` during E6 GC.
+   * When provided (including `[]`), eliminates namespace-wide `services` `delete`.
+   */
+  knownDeletableServiceNames?: readonly string[];
+  /**
+   * Whether the release runs a routing-service Deployment (`<release>-routing-service`).
+   * `deployments` `patch` is scoped exclusively to `<release>-routing-service` (plus pool
+   * deployments when `hasRetention: true`) and omitted completely when `hasRoutingTier === false`
+   * and `hasRetention !== true`.
+   */
+  hasRoutingTier?: boolean;
+  /**
+   * Exact pool Deployment names (current + previous build) the Job may `scale` (`deployments/scale`)
+   * or annotate for retention expiry. When provided, eliminates namespace-wide `deployments/scale`.
+   */
+  knownScaleDeploymentNames?: readonly string[];
+  /**
+   * Exact outgoing pool Deployment names the Job may `delete` during E6 GC.
+   * When provided (including `[]`), eliminates namespace-wide `deployments` `delete`.
+   */
+  knownDeletableDeploymentNames?: readonly string[];
+  /**
+   * Exact pool HPA names (current + previous build) the Job may `patch`/`delete`.
+   * When provided, eliminates namespace-wide HPA writes and omits `create` (revert-only).
+   */
+  knownHpaNames?: readonly string[];
+  /**
+   * Exact ConfigMap names (state CM, current/previous routing-manifest snapshots, composition plans)
+   * the Job may `update`/`patch`. Eliminates namespace-wide ConfigMap overwrite.
+   */
+  knownConfigMapNames?: readonly string[];
+  /**
+   * Exact superseded (N-2) ConfigMap names the Job may `delete` during E6 GC.
+   * Separated from `knownConfigMapNames` so `<release>-adapter-state` and N-1 snapshots cannot
+   * be deleted by the cutover Role.
+   */
+  knownDeletableConfigMapNames?: readonly string[];
+  /**
+   * Exact superseded Job names (e.g. previous route-ext Job) the Job may `delete`.
+   * When provided (including `[]`), eliminates namespace-wide `batch/jobs` `delete`.
+   */
+  knownDeletableJobNames?: readonly string[];
+  /**
+   * Enable `pods/exec` ONLY when previous-build retention verification or explicit diagnostic exec
+   * is required. Off by default to avoid granting container exec across namespace pods.
+   */
+  hasRetention?: boolean;
+  /** Explicit opt-in for legacy namespace-wide dispatch-Secret GC (`list`/`delete` on secrets). */
+  allowNamespaceWideSecretGc?: boolean;
 }
 
 const BASE_RBAC_KEYS = new Set([
@@ -54,6 +121,10 @@ const BASE_RBAC_KEYS = new Set([
   "/secrets",
   "policy/poddisruptionbudgets",
 ]);
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function apiGroup(apiVersion: string): string {
   const separator = apiVersion.indexOf("/");
@@ -105,7 +176,7 @@ function readinessAccess(
     }
   }
   return [...rules.values()].sort((a, b) =>
-    `${a.apiGroup}/${a.resource}`.localeCompare(`${b.apiGroup}/${b.resource}`),
+    compareStrings(`${a.apiGroup}/${a.resource}`, `${b.apiGroup}/${b.resource}`),
   );
 }
 
@@ -143,7 +214,7 @@ function renderAdditionalRbacRules(options: CutoverRbacOptions): string {
   }
   const order = ["get", "list", "watch", "create", "update", "patch", "delete"];
   return [...rules.values()]
-    .sort((a, b) => `${a.apiGroup}/${a.resource}`.localeCompare(`${b.apiGroup}/${b.resource}`))
+    .sort((a, b) => compareStrings(`${a.apiGroup}/${a.resource}`, `${b.apiGroup}/${b.resource}`))
     .map(
       (rule) => `  - apiGroups: ${JSON.stringify([rule.apiGroup])}
     resources: ${JSON.stringify([rule.resource])}
@@ -165,9 +236,25 @@ export const EMIT_METADATA_COMPONENT = "emit-metadata";
  * never collide on one Job name (a collision would make the second build's promotion a
  * silent no-op — the completed first Job "is" the cutover).
  */
+const CUTOVER_JOB_FORCE_SUFFIX_LEN = "-force".length; // 6 chars reserved inside 63-char limit
+
 export function cutoverJobName(releaseName: string, buildId: string): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeBuildId(buildId);
   const buildDigest = createHash("sha256").update(buildId).digest("hex").slice(0, 12);
-  return `${releaseName}-cutover-${buildDigest}`;
+  const suffix = `-cutover-${buildDigest}`;
+  // Always reserve 6 chars for the conditional `-force` suffix (`cutover.forcePromotion: true`)
+  // inside Kubernetes' 63-char DNS-1123 name cap: a 40-char releaseName + `-cutover-` + 12 hex
+  // is 61 chars, which would become an invalid 67-char Job name when `-force` is appended.
+  const maxPrefixLen = 63 - CUTOVER_JOB_FORCE_SUFFIX_LEN - suffix.length; // 36 chars
+  if (releaseName.length <= maxPrefixLen) {
+    return `${releaseName}${suffix}`;
+  }
+  // When releaseName exceeds 36 chars, embed a 6-hex digest of the full releaseName so two
+  // releases in the same namespace sharing a 36-char prefix never collide on one Job name.
+  const releaseDigest = createHash("sha256").update(releaseName).digest("hex").slice(0, 6);
+  const prefix = releaseName.slice(0, maxPrefixLen - 7).replace(/-+$/, "");
+  return `${prefix}-${releaseDigest}${suffix}`;
 }
 
 /** Stable ServiceAccount/Role/RoleBinding names — replaced in place by every sync. */
@@ -247,10 +334,12 @@ spec:
         app.kubernetes.io/component: ${CUTOVER_JOB_COMPONENT}
     spec:
       serviceAccountName: ${cutoverServiceAccountName(releaseName)}
+      automountServiceAccountToken: true
       restartPolicy: Never
 ${pullSecretsBlock}      securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
@@ -308,12 +397,261 @@ ${pullSecretsBlock}      securityContext:
  * and cleanup uses the namespaced API directly.
  */
 export function renderCutoverRbac(options: CutoverRbacOptions): string {
-  const { releaseName, namespace } = options;
+  const {
+    releaseName,
+    namespace,
+    knownSecretNames,
+    stableServiceNames,
+    knownDeletableServiceNames,
+    hasRoutingTier = true,
+    knownScaleDeploymentNames,
+    knownDeletableDeploymentNames,
+    knownHpaNames,
+    knownConfigMapNames,
+    knownDeletableConfigMapNames,
+    knownDeletableJobNames,
+    hasRetention = false,
+    allowNamespaceWideSecretGc = false,
+  } = options;
   assertSafeReleaseName(releaseName);
   assertSafeNamespace(namespace);
   const sa = cutoverServiceAccountName(releaseName);
   const role = cutoverRoleName(releaseName);
   const additionalRules = renderAdditionalRbacRules(options);
+
+  const normalizeObjectNames = (
+    names: readonly string[] | undefined,
+    label: string,
+  ): string[] | undefined => {
+    if (names === undefined) return undefined;
+    const sorted = [...new Set(names)].sort(compareStrings);
+    for (const name of sorted) assertSafeKubernetesObjectName(name, label);
+    return sorted;
+  };
+
+  const normalizedSecretNames = [
+    ...new Set(
+      knownSecretNames && knownSecretNames.length > 0
+        ? knownSecretNames
+        : [legacyInternalSecretName(releaseName)],
+    ),
+  ].sort(compareStrings);
+  for (const name of normalizedSecretNames) assertSafeSecretName(name);
+
+  const normalizedServiceNames = stableServiceNames
+    ? [...new Set(stableServiceNames)].sort(compareStrings)
+    : undefined;
+  if (normalizedServiceNames) {
+    for (const name of normalizedServiceNames) assertSafeServiceName(name);
+  }
+  const deletableServiceNames = normalizeObjectNames(
+    knownDeletableServiceNames,
+    "cutover deletable Service",
+  );
+  const scaleDeploymentNames = normalizeObjectNames(
+    knownScaleDeploymentNames,
+    "cutover scale Deployment",
+  );
+  const deletableDeploymentNames = normalizeObjectNames(
+    knownDeletableDeploymentNames,
+    "cutover deletable Deployment",
+  );
+  const hpaNames = normalizeObjectNames(knownHpaNames, "cutover HPA");
+  const configMapNames = normalizeObjectNames(knownConfigMapNames, "cutover ConfigMap");
+  const deletableConfigMapNames = normalizeObjectNames(
+    knownDeletableConfigMapNames,
+    "cutover deletable ConfigMap",
+  );
+  const deletableJobNames = normalizeObjectNames(knownDeletableJobNames, "cutover deletable Job");
+
+  // CWE-266: bind `services` `patch` strictly to the release's known stable Services and
+  // `services` `delete` strictly to the outgoing versioned Services when known.
+  const serviceRuleBlocks: string[] = [];
+  if (normalizedServiceNames !== undefined || deletableServiceNames !== undefined) {
+    serviceRuleBlocks.push(
+      `  # E1/E6 read live Service selectors and release-owned versioned Services.\n` +
+        `  - apiGroups: [""]\n` +
+        `    resources: ["services"]\n` +
+        `    verbs: ${JSON.stringify(deletableServiceNames === undefined ? ["get", "list", "delete"] : ["get", "list"])}`,
+    );
+    if (normalizedServiceNames && normalizedServiceNames.length > 0) {
+      serviceRuleBlocks.push(
+        `  # E1 selector cutover + revert: patch ONLY this release's stable Services by exact name.\n` +
+          `  - apiGroups: [""]\n` +
+          `    resources: ["services"]\n` +
+          `    resourceNames: ${JSON.stringify(normalizedServiceNames)}\n` +
+          `    verbs: ["patch"]`,
+      );
+    }
+    if (deletableServiceNames && deletableServiceNames.length > 0) {
+      serviceRuleBlocks.push(
+        `  # E6 versioned-Service GC: delete ONLY known outgoing versioned Services by exact name.\n` +
+          `  - apiGroups: [""]\n` +
+          `    resources: ["services"]\n` +
+          `    resourceNames: ${JSON.stringify(deletableServiceNames)}\n` +
+          `    verbs: ["delete"]`,
+      );
+    }
+  } else {
+    serviceRuleBlocks.push(
+      `  # E1 selector cutover + revert: read the exact live selectors, patch them by NAME.\n` +
+        `  # E6 deletes superseded builds' versioned Services.\n` +
+        `  - apiGroups: [""]\n` +
+        `    resources: ["services"]\n` +
+        `    verbs: ["get", "list", "patch", "delete"]`,
+    );
+  }
+  const serviceRules = serviceRuleBlocks.join("\n");
+
+  // CWE-266 (H3): NEVER grant namespace-wide `deployments` `patch` (which lets a holder edit any
+  // Deployment's pod template to mount arbitrary Secrets or select arbitrary ServiceAccounts).
+  // Restrict `deployments` `patch` strictly via `resourceNames` to `<release>-routing-service`
+  // (when `hasRoutingTier` is true) plus this release's known pool Deployments when retention
+  // expiry annotations are armed. Restrict `deployments` `delete` via `resourceNames` when known.
+  const routingDeploymentName = sanitizeK8sName(`${releaseName}-routing-service`);
+  const patchableDeploymentNames = [
+    ...new Set([
+      ...(hasRoutingTier ? [routingDeploymentName] : []),
+      ...(hasRetention && scaleDeploymentNames ? scaleDeploymentNames : []),
+    ]),
+  ].sort(compareStrings);
+
+  const deploymentRuleBlocks: string[] = [
+    `  # D1/D2 rollout waits (get/list/watch) and N64 live replica read (get).`,
+    `  - apiGroups: ["apps"]`,
+    `    resources: ["deployments"]`,
+    `    verbs: ${JSON.stringify(deletableDeploymentNames === undefined ? ["get", "list", "watch", "delete"] : ["get", "list", "watch"])}`,
+  ];
+  if (patchableDeploymentNames.length > 0) {
+    deploymentRuleBlocks.push(
+      `  # Edge revert patches ONLY the routing Deployment (plus retention-expiry annotations when enabled).`,
+      `  - apiGroups: ["apps"]`,
+      `    resources: ["deployments"]`,
+      `    resourceNames: ${JSON.stringify(patchableDeploymentNames)}`,
+      `    verbs: ["patch"]`,
+    );
+  }
+  if (deletableDeploymentNames && deletableDeploymentNames.length > 0) {
+    deploymentRuleBlocks.push(
+      `  # E6 deletes ONLY known outgoing pool Deployments by exact name.`,
+      `  - apiGroups: ["apps"]`,
+      `    resources: ["deployments"]`,
+      `    resourceNames: ${JSON.stringify(deletableDeploymentNames)}`,
+      `    verbs: ["delete"]`,
+    );
+  }
+  const deploymentRules = deploymentRuleBlocks.join("\n");
+
+  const deploymentScaleRule =
+    scaleDeploymentNames !== undefined
+      ? scaleDeploymentNames.length > 0
+        ? `  # kubectl scale (D6 pre-cutover capacity match, E5 park-at-zero) scoped by exact name.\n` +
+          `  - apiGroups: ["apps"]\n` +
+          `    resources: ["deployments/scale"]\n` +
+          `    resourceNames: ${JSON.stringify(scaleDeploymentNames)}\n` +
+          `    verbs: ["patch", "update"]`
+        : ""
+      : `  # kubectl scale (D6 pre-cutover capacity match, E5 park-at-zero) hits the scale subresource.\n` +
+        `  - apiGroups: ["apps"]\n` +
+        `    resources: ["deployments/scale"]\n` +
+        `    verbs: ["patch", "update"]`;
+
+  const hpaRule =
+    hpaNames !== undefined
+      ? [
+          `  # D6/E5 read pool HPAs; mutations are scoped to known current/previous pool HPAs.`,
+          `  - apiGroups: ["autoscaling"]`,
+          `    resources: ["horizontalpodautoscalers"]`,
+          `    verbs: ["get", "list"]`,
+          ...(hpaNames.length > 0
+            ? [
+                `  - apiGroups: ["autoscaling"]`,
+                `    resources: ["horizontalpodautoscalers"]`,
+                `    resourceNames: ${JSON.stringify(hpaNames)}`,
+                `    verbs: ["patch", "delete"]`,
+              ]
+            : []),
+        ].join("\n")
+      : `  # D6 warm-up lifts/restores HPA bounds (patch); E5 deletes the outgoing HPA; the\n` +
+        `  # revert path recreates one (create).\n` +
+        `  - apiGroups: ["autoscaling"]\n` +
+        `    resources: ["horizontalpodautoscalers"]\n` +
+        `    verbs: ["get", "list", "create", "patch", "delete"]`;
+
+  const jobRule =
+    deletableJobNames !== undefined
+      ? [
+          `  # D3 waits on the route-ext registration Job.`,
+          `  - apiGroups: ["batch"]`,
+          `    resources: ["jobs"]`,
+          `    verbs: ["get", "list", "watch"]`,
+          ...(deletableJobNames.length > 0
+            ? [
+                `  # E6 GCs ONLY known superseded route-ext Jobs by exact name.`,
+                `  - apiGroups: ["batch"]`,
+                `    resources: ["jobs"]`,
+                `    resourceNames: ${JSON.stringify(deletableJobNames)}`,
+                `    verbs: ["delete"]`,
+              ]
+            : []),
+        ].join("\n")
+      : `  # D3 waits on the route-ext registration Job; E6 GCs superseded route-ext Jobs.\n` +
+        `  - apiGroups: ["batch"]\n` +
+        `    resources: ["jobs"]\n` +
+        `    verbs: ["get", "list", "watch", "delete"]`;
+
+  const configMapRule =
+    configMapNames !== undefined || deletableConfigMapNames !== undefined
+      ? [
+          `  # State ConfigMap creation (first deploy) and read-only snapshot/plan discovery.`,
+          `  - apiGroups: [""]`,
+          `    resources: ["configmaps"]`,
+          `    verbs: ["get", "list", "create"]`,
+          ...(configMapNames && configMapNames.length > 0
+            ? [
+                `  # State/snapshot/plan ConfigMap updates scoped strictly to this release's known names.`,
+                `  - apiGroups: [""]`,
+                `    resources: ["configmaps"]`,
+                `    resourceNames: ${JSON.stringify(configMapNames)}`,
+                `    verbs: ${JSON.stringify(deletableConfigMapNames === undefined ? ["update", "patch", "delete"] : ["update", "patch"])}`,
+              ]
+            : []),
+          ...(deletableConfigMapNames && deletableConfigMapNames.length > 0
+            ? [
+                `  # E6 snapshot/plan/emit-meta ConfigMap GC scoped strictly to superseded (N-2) builds.`,
+                `  - apiGroups: [""]`,
+                `    resources: ["configmaps"]`,
+                `    resourceNames: ${JSON.stringify(deletableConfigMapNames)}`,
+                `    verbs: ["delete"]`,
+              ]
+            : []),
+        ].join("\n")
+      : `  # The state ConfigMap (N20/N21/N23/S19: read + create/replace under resourceVersion\n` +
+        `  # precondition), routing-manifest snapshot retention (get/create/patch via apply +\n` +
+        `  # annotate/label), and E6's snapshot/plan CM pruning (delete).\n` +
+        `  - apiGroups: [""]\n` +
+        `    resources: ["configmaps"]\n` +
+        `    verbs: ["get", "list", "create", "update", "patch", "delete"]`;
+
+  // CWE-266: omit `pods/exec` by default (only retention index verification requires it;
+  // failure-path diagnostics fall back gracefully to `pods/log`).
+  const podExecRule = hasRetention
+    ? `  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]\n`
+    : "";
+
+  // CWE-266: constrain Secret reads strictly to this release's known dispatch Secret names via
+  // `resourceNames` instead of granting namespace-wide Secret `get`/`list`/`delete`.
+  const secretRule = allowNamespaceWideSecretGc
+    ? `  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "delete"]`
+    : `  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ${JSON.stringify(normalizedSecretNames)}
+    verbs: ["get"]`;
+
   return `{{- if eq .Values.cutover.mode "job" }}
 apiVersion: v1
 kind: ServiceAccount
@@ -322,6 +660,11 @@ metadata:
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: ${CUTOVER_JOB_COMPONENT}
+  {{- if and .Values.cutover .Values.cutover.serviceAccount .Values.cutover.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml .Values.cutover.serviceAccount.annotations | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -331,56 +674,33 @@ metadata:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: ${CUTOVER_JOB_COMPONENT}
 rules:
-  # E1 selector cutover + revert: read the exact live selectors, patch them by NAME.
-  # E6 deletes superseded builds' versioned Services.
-  - apiGroups: [""]
-    resources: ["services"]
-    verbs: ["get", "list", "patch", "delete"]
-  # D1/D2 rollout waits (get/list/watch), N64 live replica read (get), edge revert
-  # patches the routing Deployment (patch), E6 deletes superseded builds' Deployments.
-  - apiGroups: ["apps"]
-    resources: ["deployments"]
-    verbs: ["get", "list", "watch", "patch", "delete"]
+${serviceRules}
+${deploymentRules}
   # Recovery authenticates image/Secret pairs against Deployment-owned revision history.
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["list"]
-  # kubectl scale (D6 pre-cutover capacity match, E5 park-at-zero) hits the scale
-  # subresource.
-  - apiGroups: ["apps"]
-    resources: ["deployments/scale"]
-    verbs: ["patch", "update"]
-  # D6 warm-up lifts/restores HPA bounds (patch); E5 deletes the outgoing HPA; the
-  # revert path recreates one (create).
-  - apiGroups: ["autoscaling"]
-    resources: ["horizontalpodautoscalers"]
-    verbs: ["get", "list", "create", "patch", "delete"]
-  # D7 readiness gate lists pods by label and reads their Ready condition; the failure
-  # diagnostics run the in-pod /readyz probe (pods/exec) and read pod logs.
+${deploymentScaleRule ? `${deploymentScaleRule}\n` : ""}${hpaRule}
+  # D7 readiness gate lists pods by label and reads their Ready condition; logs stay read-only.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ${JSON.stringify(options.hasHealthCheckPolicy ? ["get", "list", "patch"] : ["get", "list"])}
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
-  - apiGroups: [""]
+${podExecRule}  - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
-  # D3 waits on the route-ext registration Job; E6 GCs superseded route-ext Jobs.
-  - apiGroups: ["batch"]
-    resources: ["jobs"]
-    verbs: ["get", "list", "watch", "delete"]
-  # The state ConfigMap (N20/N21/N23/S19: read + create/replace under resourceVersion
-  # precondition), routing-manifest snapshot retention (get/create/patch via apply +
-  # annotate/label), and E6's snapshot/plan CM pruning (delete).
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "create", "update", "patch", "delete"]
-  # Edge revert probes the target build's per-build dispatch Secret BY NAME before
-  # moving the secretKeyRef (N87); E6 prunes unreferenced dispatch Secrets.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "list", "delete"]
+${jobRule}
+${configMapRule}
+${
+  hasRetention
+    ? `  # After state commit, reconcile only this release's standby cleanup targets.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles"]
+    resourceNames: ["${retentionCleanupServiceAccountName(releaseName)}"]
+    verbs: ["get", "patch"]
+`
+    : ""
+}  # Edge revert and retention probe ONLY this release's known dispatch Secret(s) by exact name.
+${secretRule}
   # E6's retained stable-resource sweep lists PodDisruptionBudgets by label, reads each
   # to confirm it selects the pool it claims to, and deletes the obsolete ones. Without
   # this rule the sweep is forbidden — non-fatal (it runs after the state commit and is

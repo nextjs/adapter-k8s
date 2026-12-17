@@ -39,6 +39,7 @@ import {
   provisionMemorystore,
   buildDeleteMemorystoreCommand,
   cacheInstanceName,
+  cacheOwnerFingerprint,
 } from "./provision-cache.js";
 import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { MIN_GKE_VERSION_FOR_CDN } from "./gke-version.js";
@@ -60,6 +61,7 @@ import {
   ADAPTER_RELEASE_LABEL,
   assertSafeBuildId,
   assertSafeImageRegistry,
+  assertSafeKubernetesObjectName,
   assertSafeProbePath,
   assertSafeProjectId,
   assertSafeRegion,
@@ -68,6 +70,7 @@ import {
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 import { sanitizeForTerminal } from "./terminal.js";
+import { chartScaling, invalidationRequested } from "./build-policy.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { parsePoolImageLayout } from "../pool-image-layout.js";
 // GitOps PR1: the pipeline-safe steps (A2 fingerprints, A6/A7 image build/push, A8 digest
@@ -530,6 +533,11 @@ export function buildHelmUpgradeArgs(options: {
   helmUpgradeMode?: HelmUpgradeMode;
   /** Explicit on every invocation so --reuse-values cannot retain an earlier enablement. */
   nativePoolRouting?: boolean;
+  /**
+   * Exact retained previous-build Deployment names the retention-cleanup Role may scale to zero
+   * via `resourceNames` (CWE-266). Empty/omitted leaves `deployments/scale` ungranted.
+   */
+  retentionScaleTargets?: string[];
 }): string[] {
   const {
     releaseName,
@@ -546,6 +554,7 @@ export function buildHelmUpgradeArgs(options: {
     imageDigests,
     poolHealthCheckPath,
     helmUpgradeMode = "server-side",
+    retentionScaleTargets,
   } = options;
   const namespace = resolveK8sNamespace(configuredNamespace);
   // H2: these values land in `helm --set` assignments — reject helm metacharacters
@@ -588,6 +597,13 @@ export function buildHelmUpgradeArgs(options: {
     // YAML scalar inside the rendered HealthCheckPolicy.
     assertSafeProbePath(poolHealthCheckPath, "poolHealthCheckPath");
     args.push("--set", `poolHealthCheckPath=${poolHealthCheckPath}`);
+  }
+
+  if (retentionScaleTargets && retentionScaleTargets.length > 0) {
+    for (const target of retentionScaleTargets) {
+      assertSafeKubernetesObjectName(target, "retention scale target");
+    }
+    args.push("--set-json", `retention.scaleTargets=${JSON.stringify(retentionScaleTargets)}`);
   }
 
   // S7: pin every image this deploy pushed to its immutable digest. Validated here for the
@@ -665,12 +681,74 @@ export async function discoverClusterPodCidr({
       region,
       "--project",
       projectId,
-      "--format=value(clusterIpv4Cidr)",
+      "--format=value[separator=|](clusterIpv4Cidr,ipAllocationPolicy.stackType,ipAllocationPolicy.subnetIpv6CidrBlock)",
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  const discovered = cidrResult.exitCode === 0 ? cidrResult.stdout.trim() : "";
-  if (CIDR_LIST_RE.test(discovered)) return discovered;
+  const raw = cidrResult.exitCode === 0 ? cidrResult.stdout.trim() : "";
+  const [ipv4Raw = "", stackTypeRaw = "", ipv6Raw = ""] = raw.split("|");
+  const discoveredIpv4 = ipv4Raw.trim();
+  const stackType = stackTypeRaw.trim();
+  const discoveredIpv6 = ipv6Raw.trim();
+
+  const validIpv4 = CIDR_LIST_RE.test(discoveredIpv4);
+  if (validIpv4 && stackType !== "IPV4_IPV6") {
+    return discoveredIpv4;
+  }
+
+  if (validIpv4 && stackType === "IPV4_IPV6") {
+    const ipv6Cidrs: string[] = [];
+    if (discoveredIpv6) {
+      for (const candidate of discoveredIpv6
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)) {
+        const [addr, prefix, extra] = candidate.split("/");
+        const bits = Number(prefix);
+        if (
+          extra === undefined &&
+          addr &&
+          isIP(addr) === 6 &&
+          Number.isInteger(bits) &&
+          bits >= 0 &&
+          bits <= 128
+        ) {
+          if (!ipv6Cidrs.includes(candidate)) ipv6Cidrs.push(candidate);
+        } else {
+          // Malformed IPv6 range from gcloud — treat as discovery failure below.
+          ipv6Cidrs.length = 0;
+          break;
+        }
+      }
+    }
+    if (ipv6Cidrs.length === 0) {
+      // Fallback for dual-stack GKE clusters where IPv6 pod CIDRs live on Node.spec.podCIDRs.
+      const nodePodCidrs = await discoverPodCidrsFromCluster();
+      if (nodePodCidrs) {
+        for (const candidate of nodePodCidrs.split(",")) {
+          if (candidate.includes(":") && !ipv6Cidrs.includes(candidate)) {
+            ipv6Cidrs.push(candidate);
+          }
+        }
+      }
+    }
+    if (ipv6Cidrs.length > 0) {
+      return [discoveredIpv4, ...ipv6Cidrs].join(",");
+    }
+    if (allowNoNetworkPolicy) {
+      console.warn(
+        `  ! Dual-stack cluster "${clusterName}" (IPV4_IPV6) has no discoverable IPv6 pod CIDR ` +
+          `— continuing WITHOUT NetworkPolicies (--allow-no-network-policy).`,
+      );
+      return null;
+    }
+    throw new Error(
+      `Dual-stack cluster "${clusterName}" (IPV4_IPV6) has no discoverable IPv6 pod CIDR. ` +
+        `Refusing to deploy without IPv6 pod network isolation. Ensure the cluster exposes ` +
+        `an IPv6 pod range (subnetIpv6CidrBlock or Node.spec.podCIDRs), use strict NetworkPolicy ` +
+        `mode, or pass --allow-no-network-policy to explicitly opt out.`,
+    );
+  }
 
   if (allowNoNetworkPolicy) {
     console.warn(
@@ -682,7 +760,7 @@ export async function discoverClusterPodCidr({
   }
   throw new Error(
     `Could not discover the pod CIDR for cluster "${clusterName}" ` +
-      `(gcloud exited ${cidrResult.exitCode}${discovered ? `, unexpected value ${JSON.stringify(discovered)}` : ", empty output"}). ` +
+      `(gcloud exited ${cidrResult.exitCode}${raw ? `, unexpected value ${JSON.stringify(raw)}` : ", empty output"}). ` +
       `The chart's NetworkPolicies require it; refusing to deploy without network isolation. ` +
       `Fix cluster access, or pass --allow-no-network-policy to explicitly deploy without them.`,
   );
@@ -1054,6 +1132,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     deployNamespace: namespace,
   });
   assertDeployablePoolTopology(pools, defaultPool);
+  const scaling = chartScaling(outputDir, buildId, pools);
 
   // 0. Ensure kubectl is pointing at the right cluster.
   //
@@ -1529,12 +1608,33 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const network = plannedMemorystore?.network;
     assertSafeProjectId(projectId);
     assertSafeRegion(cacheRegion);
+    const cacheClusterName =
+      infra.clusterName ??
+      (compositionSnapshot?.plan.target.identity.kind === "gke-resource"
+        ? compositionSnapshot.plan.target.identity.clusterName
+        : compositionSnapshot?.plan.operations.cleanup.retained.find(
+            (r) => r.kind === "gke-cluster",
+          )?.clusterName);
+    if (!cacheClusterName) {
+      throw new Error(
+        `Cannot provision or reuse managed Memorystore for release "${releaseName}" without a ` +
+          `clusterName in infrastructure.json or the composition plan. Tenant identity ` +
+          `(project/cluster/namespace/release) is required to bind cache ownership.`,
+      );
+    }
+    const cacheTenant = {
+      projectId,
+      clusterName: cacheClusterName,
+      namespace,
+      releaseName,
+    };
+    const expectedName = cacheInstanceName(releaseName, cacheTenant);
+    const legacyName = cacheInstanceName(releaseName);
     if (plannedMemorystore?.name !== undefined) {
-      const expectedName = cacheInstanceName(releaseName);
-      if (plannedMemorystore.name !== expectedName) {
+      if (plannedMemorystore.name !== expectedName && plannedMemorystore.name !== legacyName) {
         throw new Error(
           `Composition plan Memorystore name ${JSON.stringify(plannedMemorystore.name)} does ` +
-            `not match the release-scoped name ${JSON.stringify(expectedName)}`,
+            `not match the tenant-scoped name ${JSON.stringify(expectedName)}`,
         );
       }
     }
@@ -1579,6 +1679,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       projectId,
       region: cacheRegion,
       releaseName,
+      ...(cacheClusterName ? { clusterName: cacheClusterName } : {}),
+      namespace,
+      ...(plannedMemorystore?.name ? { instanceName: plannedMemorystore.name } : {}),
       ...(network ? { network } : {}),
       ...(sizeGb ? { sizeGb } : {}),
       ...(tier ? { tier } : {}),
@@ -1879,6 +1982,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     previousDefaultPool: previousBuildId
       ? (state?.defaultPools?.[previousBuildId] ?? previousPools[0] ?? defaultPool)
       : defaultPool,
+    // CWE-266 (M2): NEVER grant `deployments/scale` on `previousBuildId` during `helm upgrade`
+    // because `previousBuildId` is still serving live production traffic until cutover commits.
+    // `syncRetentionCleanupScaleTargets` narrows the Role ONLY after cutover + state commit.
     // First-upgrade probe migration. `helm upgrade` rewrites the stable HealthCheckPolicy
     // BEFORE the cutover, while the ACTIVE pods are still the OUTGOING build's — and a build
     // produced by an adapter from before /readyz existed answers only /healthz. Flipping the
@@ -2424,7 +2530,8 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
           hasEnvoyExtensionPolicy: existsSync(
             path.join(outputDir, "chart", "templates", "envoy-extension-policy.yaml"),
           ),
-          cdnEnabled: chartHasCdn,
+          cdnEnabled: chartHasCdn && invalidationRequested(outputDir),
+          ...(scaling ? { scaling } : {}),
         },
         { restoreEdgeToPreviousBuild, edgeStatusLines },
       );
@@ -2451,7 +2558,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       }
     }
 
-    let cleanup: { projectId: string; region: string } | undefined;
+    let cleanup:
+      | { projectId: string; region: string; instanceName: string; clusterName: string }
+      | undefined;
     if (previousBuildId && previousPlanAnchor) {
       try {
         const previousPlan = await loadDeployedCompositionPlan({
@@ -2465,8 +2574,27 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         }
         const previousCache = previousPlan.plan.operations.cache;
         if (previousCache?.kind === "gcp-memorystore") {
-          const expectedName = cacheInstanceName(releaseName);
-          if (previousCache.name !== expectedName) {
+          const prevClusterName =
+            infra.clusterName ??
+            (previousPlan.plan.target.identity.kind === "gke-resource"
+              ? previousPlan.plan.target.identity.clusterName
+              : previousPlan.plan.operations.cleanup.retained.find((r) => r.kind === "gke-cluster")
+                  ?.clusterName);
+          if (!prevClusterName) {
+            throw new Error(
+              `clusterName is absent from infrastructure.json and the outgoing composition plan; ` +
+                `refusing to delete managed Memorystore without verified tenant ownership`,
+            );
+          }
+          const prevTenant = {
+            projectId: previousCache.projectId,
+            clusterName: prevClusterName,
+            namespace,
+            releaseName,
+          };
+          const expectedName = cacheInstanceName(releaseName, prevTenant);
+          const legacyName = cacheInstanceName(releaseName);
+          if (previousCache.name !== expectedName && previousCache.name !== legacyName) {
             throw new Error(
               `previous composition plan names ${JSON.stringify(previousCache.name)} instead of ` +
                 JSON.stringify(expectedName),
@@ -2489,7 +2617,12 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
                 `${JSON.stringify(recordedIdentity?.projectId)}/${JSON.stringify(recordedIdentity?.region)}`,
             );
           }
-          cleanup = { projectId: previousCache.projectId, region: previousCache.region };
+          cleanup = {
+            projectId: previousCache.projectId,
+            region: previousCache.region,
+            instanceName: previousCache.name,
+            clusterName: prevClusterName,
+          };
         }
       } catch (error) {
         console.warn(
@@ -2507,11 +2640,38 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         `  → Deleting managed cache (Memorystore) after cutover — ` +
           `${metadata.cacheEnabled ? "switched to bring-your-own cache" : "cache is disabled"}...`,
       );
-      const del = buildDeleteMemorystoreCommand(releaseName, cleanup.region, cleanup.projectId);
+      const del = buildDeleteMemorystoreCommand(
+        releaseName,
+        cleanup.region,
+        cleanup.projectId,
+        cleanup.instanceName,
+      );
+      const legacyName = cacheInstanceName(releaseName);
+      const legacyDel =
+        cleanup.instanceName !== legacyName
+          ? buildDeleteMemorystoreCommand(
+              releaseName,
+              cleanup.region,
+              cleanup.projectId,
+              legacyName,
+            )
+          : undefined;
       const result = await cleanupManagedCache({
         releaseName,
         namespace,
         deletion: del,
+        ownership: {
+          instanceName: cleanup.instanceName,
+          projectId: cleanup.projectId,
+          region: cleanup.region,
+          expectedOwner: cacheOwnerFingerprint({
+            projectId: cleanup.projectId,
+            clusterName: cleanup.clusterName,
+            namespace,
+            releaseName,
+          }),
+        },
+        ...(legacyDel ? { legacyFallback: { instanceName: legacyName, deletion: legacyDel } } : {}),
         infrastructure: infra,
         infrastructurePath: infraPath,
       });

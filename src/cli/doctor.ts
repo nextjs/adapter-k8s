@@ -5,11 +5,16 @@ import path from "node:path";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { checkContainerRuntime } from "./container-runtime.js";
-import { resolveK8sNamespace, sanitizeK8sName } from "../emit/templates/utils.js";
+import {
+  gcpDnsAuthorizationName,
+  resolveK8sNamespace,
+  sanitizeK8sName,
+} from "../emit/templates/utils.js";
 import {
   assertSafeInfrastructure,
   infrastructurePath,
   outputDirName,
+  validatedVariant,
 } from "./infrastructure-validation.js";
 import {
   describeCompositionPlan,
@@ -109,7 +114,6 @@ async function checkDomainForHost(opts: {
   // and Node's lookup() correctly reach the local Gateway. Portable local clusters use
   // those names to keep parallel Host-routed releases isolated; they do not need an A record.
   const isLoopbackHost = normalizedHost === "localhost" || normalizedHost.endsWith(".localhost");
-  const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
 
   results.push({ name: `--- ${host}`, status: "pass", message: "---" });
 
@@ -160,7 +164,18 @@ async function checkDomainForHost(opts: {
 
   // CNAME for DNS authorization (Certificate Manager)
   if (projectId) {
-    const authName = `${releaseName}-dns-auth-${safeName}`;
+    let authName: string;
+    try {
+      authName = gcpDnsAuthorizationName(releaseName, normalizedHost);
+    } catch (err) {
+      results.push({
+        name: `  Hostname`,
+        status: "fail",
+        message: sanitizeForTerminal(err instanceof Error ? err.message : String(err)),
+        fix: "Fix the invalid hostname in .k8s-adapter/infrastructure.json",
+      });
+      return results;
+    }
     const authResult = await execCapture(
       "gcloud",
       [
@@ -349,10 +364,16 @@ export async function runDoctor(options: {
     });
   }
 
+  const variant = validatedVariant();
+  const configBase = variant ? `adapter.config.${variant}` : "adapter.config";
   const configExists =
-    existsSync(path.join(projectDir, "adapter.config.mjs")) ||
-    existsSync(path.join(projectDir, "adapter.config.ts")) ||
-    existsSync(path.join(projectDir, "adapter.config.js"));
+    existsSync(path.join(projectDir, `${configBase}.mjs`)) ||
+    existsSync(path.join(projectDir, `${configBase}.ts`)) ||
+    existsSync(path.join(projectDir, `${configBase}.js`)) ||
+    (variant !== undefined &&
+      (existsSync(path.join(projectDir, "adapter.config.mjs")) ||
+        existsSync(path.join(projectDir, "adapter.config.ts")) ||
+        existsSync(path.join(projectDir, "adapter.config.js"))));
   results.push(
     configExists
       ? { name: "adapter.config", status: "pass", message: "Found" }
@@ -382,7 +403,7 @@ export async function runDoctor(options: {
     results.push({
       name: "Deploy state",
       status: "fail",
-      message: stateError.split("\n")[0]!,
+      message: sanitizeForTerminal(stateError.split("\n")[0]!),
       fix: "deploy refuses to run until this is repaired (it would otherwise look like a first deploy)",
     });
   }
@@ -402,7 +423,7 @@ export async function runDoctor(options: {
         message: `${sanitizeForTerminal(state.previousBuildId)} (rollback target)`,
       });
     }
-  } else {
+  } else if (!stateError) {
     results.push({ name: "Deploy state", status: "warn", message: "No deploys yet" });
   }
 
@@ -628,136 +649,136 @@ export async function runDoctor(options: {
             },
       );
     }
-    if (localComposition) {
-      printCheckResults(results);
-      return;
-    }
-
-    // Gateway
-    const gwResult = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "gateway",
-        `${releaseName}-gateway`,
-        "-n",
-        namespace,
-        "-o",
-        "jsonpath={.status.conditions[?(@.type=='Accepted')].status}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (gwResult.exitCode === 0) {
-      const accepted = gwResult.stdout.trim();
-      if (accepted === "True") {
-        results.push({ name: "Gateway", status: "pass", message: "Accepted" });
-      } else {
-        const reasonResult = await execCapture(
-          "kubectl",
-          [
-            "get",
-            "gateway",
-            `${releaseName}-gateway`,
-            "-n",
-            namespace,
-            "-o",
-            "jsonpath={.status.conditions[?(@.type=='Accepted')].message}",
-          ],
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
-        );
-        results.push({
-          name: "Gateway",
-          status: "fail",
-          // L14: condition messages are cluster-sourced — strip terminal control chars.
-          message:
-            sanitizeForTerminal(reasonResult.stdout.trim()) || `Status: ${accepted || "Unknown"}`,
-          fix: `kubectl describe gateway ${releaseName}-gateway -n ${namespace}`,
-        });
-      }
-    } else {
-      results.push({
-        name: "Gateway",
-        status: "warn",
-        message: "Not found (created on first deploy)",
-      });
-    }
-
-    // Gateway IP — check both Gateway status and the static IP from gcloud
+    // Legacy GKE hardcoded Gateway / HTTPRoute checks run only when no composition plan
+    // governs exposure; composed targets still run all Deployment, active Service, rollback,
+    // and pod-log checks below.
     let gatewayIp: string | null = null;
-    const gwIpResult = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "gateway",
-        `${releaseName}-gateway`,
-        "-n",
-        namespace,
-        "-o",
-        "jsonpath={.status.addresses[0].value}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (gwIpResult.exitCode === 0 && gwIpResult.stdout.trim()) {
-      gatewayIp = gwIpResult.stdout.trim();
-    }
-    // Fallback: if Gateway status doesn't have it, use the reserved static IP
-    if (!gatewayIp && projectId) {
-      const staticIpResult = await execCapture(
-        "gcloud",
+    if (!localComposition) {
+      // Gateway
+      const gwResult = await execCapture(
+        "kubectl",
         [
-          "compute",
-          "addresses",
-          "describe",
-          `${releaseName}-ip`,
-          "--global",
-          "--project",
-          projectId,
-          "--format=value(address)",
+          "get",
+          "gateway",
+          `${releaseName}-gateway`,
+          "-n",
+          namespace,
+          "-o",
+          "jsonpath={.status.conditions[?(@.type=='Accepted')].status}",
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-      if (staticIpResult.exitCode === 0 && staticIpResult.stdout.trim()) {
-        gatewayIp = staticIpResult.stdout.trim();
+      if (gwResult.exitCode === 0) {
+        const accepted = gwResult.stdout.trim();
+        if (accepted === "True") {
+          results.push({ name: "Gateway", status: "pass", message: "Accepted" });
+        } else {
+          const reasonResult = await execCapture(
+            "kubectl",
+            [
+              "get",
+              "gateway",
+              `${releaseName}-gateway`,
+              "-n",
+              namespace,
+              "-o",
+              "jsonpath={.status.conditions[?(@.type=='Accepted')].message}",
+            ],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          results.push({
+            name: "Gateway",
+            status: "fail",
+            // L14: condition messages are cluster-sourced — strip terminal control chars.
+            message:
+              sanitizeForTerminal(reasonResult.stdout.trim()) || `Status: ${accepted || "Unknown"}`,
+            fix: `kubectl describe gateway ${releaseName}-gateway -n ${namespace}`,
+          });
+        }
+      } else {
+        results.push({
+          name: "Gateway",
+          status: "warn",
+          message: "Not found (created on first deploy)",
+        });
       }
-    }
-    if (gatewayIp) {
-      results.push({ name: "Gateway IP", status: "pass", message: gatewayIp });
-    } else if (gwResult.exitCode === 0) {
-      results.push({
-        name: "Gateway IP",
-        status: "warn",
-        message: "Not yet assigned (LB provisioning takes 5-10 min)",
-      });
-    }
 
-    // HTTPRoute
-    const routeResult = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "httproute",
-        `${releaseName}-routes`,
-        "-n",
-        namespace,
-        "-o",
-        "jsonpath={.status.parents[0].conditions[?(@.type=='Accepted')].status}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (routeResult.exitCode === 0) {
-      const accepted = routeResult.stdout.trim();
-      results.push(
-        accepted === "True"
-          ? { name: "HTTPRoute", status: "pass", message: "Accepted" }
-          : {
-              name: "HTTPRoute",
-              status: "fail",
-              message: `Status: ${accepted || "Unknown"}`,
-              fix: `kubectl describe httproute ${releaseName}-routes -n ${namespace}`,
-            },
+      // Gateway IP — check both Gateway status and the static IP from gcloud
+      const gwIpResult = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "gateway",
+          `${releaseName}-gateway`,
+          "-n",
+          namespace,
+          "-o",
+          "jsonpath={.status.addresses[0].value}",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-    } else {
-      results.push({ name: "HTTPRoute", status: "warn", message: "Not found" });
+      if (gwIpResult.exitCode === 0 && gwIpResult.stdout.trim()) {
+        gatewayIp = gwIpResult.stdout.trim();
+      }
+      // Fallback: if Gateway status doesn't have it, use the reserved static IP
+      if (!gatewayIp && projectId) {
+        const staticIpResult = await execCapture(
+          "gcloud",
+          [
+            "compute",
+            "addresses",
+            "describe",
+            `${releaseName}-ip`,
+            "--global",
+            "--project",
+            projectId,
+            "--format=value(address)",
+          ],
+          { timeoutMs: EXEC_TIMEOUTS.kubectl },
+        );
+        if (staticIpResult.exitCode === 0 && staticIpResult.stdout.trim()) {
+          gatewayIp = staticIpResult.stdout.trim();
+        }
+      }
+      if (gatewayIp) {
+        results.push({ name: "Gateway IP", status: "pass", message: gatewayIp });
+      } else if (gwResult.exitCode === 0) {
+        results.push({
+          name: "Gateway IP",
+          status: "warn",
+          message: "Not yet assigned (LB provisioning takes 5-10 min)",
+        });
+      }
+
+      // HTTPRoute
+      const routeResult = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "httproute",
+          `${releaseName}-routes`,
+          "-n",
+          namespace,
+          "-o",
+          "jsonpath={.status.parents[0].conditions[?(@.type=='Accepted')].status}",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (routeResult.exitCode === 0) {
+        const accepted = routeResult.stdout.trim();
+        results.push(
+          accepted === "True"
+            ? { name: "HTTPRoute", status: "pass", message: "Accepted" }
+            : {
+                name: "HTTPRoute",
+                status: "fail",
+                message: `Status: ${accepted || "Unknown"}`,
+                fix: `kubectl describe httproute ${releaseName}-routes -n ${namespace}`,
+              },
+        );
+      } else {
+        results.push({ name: "HTTPRoute", status: "warn", message: "Not found" });
+      }
     }
 
     // Per-deployment health with rollout awareness
@@ -1037,26 +1058,47 @@ export async function runDoctor(options: {
         "-l",
         `app.kubernetes.io/name=${releaseName}`,
         "-o",
-        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        'jsonpath={range .items[*]}{.metadata.name}|{.metadata.labels.app\\.kubernetes\\.io/component}|{.spec.containers[*].name}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (podsResult.exitCode === 0 && podsResult.stdout.trim()) {
       const isFatal = (l: string) => l.includes("FATAL") || l.includes("Cannot find module");
       const isError = (l: string) => l.includes("Error") || l.includes("error");
-      const podsToCheck = podsResult.stdout.trim().split("\n").filter(Boolean).slice(0, 5);
-      let fatalHit: { pod: string; line: string } | null = null;
+      const podsToCheck = podsResult.stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .slice(0, 5)
+        .map((line) => {
+          const [pod, component = "", containerList = ""] = line.split("|");
+          const containers = containerList.split(/\s+/).filter(Boolean);
+          const container = containers.includes("pool-server")
+            ? "pool-server"
+            : containers.includes("routing-service")
+              ? "routing-service"
+              : component === "routing-service"
+                ? "routing-service"
+                : component === "route-ext-job"
+                  ? "update-ext"
+                  : component === "cutover-job"
+                    ? "cutover"
+                    : "pool-server";
+          return { pod: pod ?? "", container };
+        })
+        .filter((entry) => entry.pod.length > 0);
+      let fatalHit: { pod: string; container: string; line: string } | null = null;
       const errorPods: string[] = [];
-      for (const pod of podsToCheck) {
+      for (const { pod, container } of podsToCheck) {
         const logsResult = await execCapture(
           "kubectl",
-          ["logs", pod, "-n", namespace, "--tail=50"],
+          ["logs", pod, "-n", namespace, "-c", container, "--tail=50"],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (logsResult.exitCode !== 0) continue;
         const lines = logsResult.stdout.split("\n");
         const fatalLine = lines.find(isFatal);
-        if (fatalLine && !fatalHit) fatalHit = { pod, line: fatalLine };
+        if (fatalLine && !fatalHit) fatalHit = { pod, container, line: fatalLine };
         else if (!fatalLine && lines.some(isError)) errorPods.push(pod);
       }
       if (fatalHit) {
@@ -1066,7 +1108,7 @@ export async function runDoctor(options: {
           name: "Pod logs",
           status: "fail",
           message: `Fatal error in ${fatalHit.pod}: ${firstFatal}`,
-          fix: `kubectl logs ${fatalHit.pod} -n ${namespace} --tail=50`,
+          fix: `kubectl logs ${fatalHit.pod} -n ${namespace} --tail=50 -c ${fatalHit.container}`,
         });
       } else if (errorPods.length > 0) {
         results.push({
@@ -1434,7 +1476,7 @@ export async function runDoctor(options: {
     }
 
     // --- Per-host checks: A record, CNAME (DNS auth), Certificate ---
-    if (existsSync(infraPath)) {
+    if (!localComposition && existsSync(infraPath)) {
       const infra = readJsonFile<{ hosts?: string[]; host?: string }>(infraPath);
       const hosts: string[] = Array.isArray(infra.hosts)
         ? infra.hosts

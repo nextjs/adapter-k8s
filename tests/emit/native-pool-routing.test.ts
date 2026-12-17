@@ -66,13 +66,16 @@ function render(mode: "none" | "job", direct: boolean | undefined = undefined, t
     failurePolicy: "closed",
   });
   const pools = new Map(
-    poolNames.map((name) => [name, { name, outputs: [], config: {} } as PoolDefinition]),
+    poolNames.map((name) => [
+      name,
+      { name, outputs: [], config: { routes: [] } } as PoolDefinition,
+    ]),
   );
   const files = generateHelmChart({
     pools,
     buildId: "new",
     nextVersion: "16.3.4",
-    config: { target },
+    config: { pools: {}, target },
     imageRegistry: "registry.invalid/app",
     routingManifest: {
       buildId: "new",

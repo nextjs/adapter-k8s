@@ -4,22 +4,18 @@ import {
   assertSafeGcpResourceName,
   assertSafeReleaseName,
   assertSafeYamlScalar,
+  escapeHelmActions,
 } from "./utils.js";
 
-/**
- * S9. The document body produced by the most recent renderRouteExtConfigMap call. The Job and
- * the ConfigMap are rendered back-to-back from the same inputs in emit/helm.ts, so this is a
- * deliberate (single-threaded, synchronous) handoff rather than re-deriving the document in a
- * second place where the two could drift.
- */
-let lastRenderedRouteExtDocument = "";
-
-/** S9. SHA-256 of the document the last render produced — what the Job pins the mount to. */
-export function routeExtDocumentDigest(): string {
-  return createHash("sha256").update(lastRenderedRouteExtDocument, "utf8").digest("hex");
+export interface RenderedRouteExtConfigMap {
+  yaml: string;
+  /** S9. SHA-256 of the rendered route-extension.yaml bytes (including trailing newline)
+   * AFTER Helm rendering — computed from the raw pre-escaped bytes so Helm's `{{ "{{" }}`
+   * round-trip matches the mounted file byte-for-byte. */
+  digest: string;
 }
 
-export function renderRouteExtConfigMap({
+export function renderRouteExtConfigMapWithDigest({
   releaseName,
   extensionName = `${releaseName}-traffic-ext`,
   extensionChainJson,
@@ -29,7 +25,7 @@ export function renderRouteExtConfigMap({
   extensionName?: string;
   extensionChainJson: string;
   forwardingRule?: string;
-}): string {
+}): RenderedRouteExtConfigMap {
   // Sanitize at the point of consumption (AGENTS.md). This file's output is mounted into a
   // Job that runs `gcloud service-extensions lb-traffic-extensions import` under a
   // privileged Workload Identity, so it is one of the highest-value injection sinks in the
@@ -132,23 +128,26 @@ export function renderRouteExtConfigMap({
   ].join("\n");
 
   // S9 (SECURITY). The EXACT bytes the mounted `/config/route-extension.yaml` will hold: a
-  // block scalar with `|` reproduces its lines verbatim plus one trailing newline. Exported so
-  // the update Job can be rendered with a digest of this document and refuse to import a
-  // ConfigMap that does not match it (see routeExtDocumentDigest below).
-  lastRenderedRouteExtDocument = routeExtYaml + "\n";
+  // block scalar with `|` reproduces its lines verbatim plus one trailing newline. Hash the
+  // RAW document BEFORE escapeHelmActions because Helm evaluates `{{ "{{" }}` back into `{{`,
+  // so the mounted file contains the raw bytes.
+  const digest = createHash("sha256")
+    .update(routeExtYaml + "\n", "utf8")
+    .digest("hex");
 
-  // Indent for YAML block scalar (4 spaces under `data:` key)
+  // S5: Neutralize Helm template actions in both embedded documents so a path/CEL expression
+  // containing `{{ ... }}` cannot execute Go templates at `helm template`/`helm upgrade` time.
   const indent = "    ";
-  const routeExtIndented = routeExtYaml
+  const routeExtIndented = escapeHelmActions(routeExtYaml)
     .split("\n")
     .map((l) => indent + l)
     .join("\n");
-  const chainJsonIndented = extensionChainJson
+  const chainJsonIndented = escapeHelmActions(extensionChainJson)
     .split("\n")
     .map((l) => indent + l)
     .join("\n");
 
-  return `apiVersion: v1
+  const yaml = `apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ${releaseName}-route-ext-config
@@ -158,4 +157,11 @@ ${routeExtIndented}
   extension-chains.json: |
 ${chainJsonIndented}
 `;
+  return { yaml, digest };
+}
+
+export function renderRouteExtConfigMap(
+  options: Parameters<typeof renderRouteExtConfigMapWithDigest>[0],
+): string {
+  return renderRouteExtConfigMapWithDigest(options).yaml;
 }

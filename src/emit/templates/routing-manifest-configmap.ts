@@ -1,7 +1,7 @@
 // src/emit/templates/routing-manifest-configmap.ts
 import {
-  sanitizeK8sName,
   routingManifestSnapshotName as routingManifestSnapshotNameLocal,
+  routingServiceResourceNames,
   renderJobModeReconcilerKeepEntries,
 } from "./utils.js";
 import { renderConfigMap } from "./configmap.js";
@@ -41,7 +41,7 @@ export { routingManifestSnapshotName } from "./utils.js";
 
 /** The stable, in-place-updated routing-service Deployment name. */
 export function routingServiceDeploymentName(releaseName: string): string {
-  return sanitizeK8sName(`${releaseName}-routing-service`);
+  return routingServiceResourceNames(releaseName).deployment;
 }
 
 /**

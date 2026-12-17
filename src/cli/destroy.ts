@@ -1,5 +1,6 @@
 // src/cli/destroy.ts
 import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { cliServiceAccountEmail, deployExtRoleId, deployServiceAccountEmail } from "./init.js";
@@ -9,7 +10,11 @@ import { ROUTING_MANIFEST_SNAPSHOT_COMPONENT } from "../emit/templates/routing-m
 import { COMPOSITION_PLAN_COMPONENT } from "../emit/templates/composition-plan-configmap.js";
 import {
   ADAPTER_RELEASE_LABEL,
+  assertSafeGcpResourceName,
+  assertSafeGkeClusterName,
   assertSafePoolName,
+  assertSafeProjectId,
+  assertSafeRegion,
   assertSafeReleaseName,
   poolResourceNames,
   resolveK8sNamespace,
@@ -30,7 +35,11 @@ import type {
   KubernetesOwnedObject,
   RetainedExternalResource,
 } from "../composition-plan/index.js";
-import { buildDeleteMemorystoreCommand } from "./provision-cache.js";
+import {
+  buildDeleteMemorystoreCommand,
+  cacheInstanceName,
+  cacheOwnerFingerprint,
+} from "./provision-cache.js";
 import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { hasDeletionFailureMarker, isAlreadyGoneError } from "./deletion-outcome.js";
 
@@ -481,33 +490,72 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
   }
 }
 
+const SAFE_UNQUOTED_SHELL_ARG_RE = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+function shellQuoteArg(arg: string): string {
+  const clean = sanitizeForTerminal(arg);
+  if (clean.length > 0 && SAFE_UNQUOTED_SHELL_ARG_RE.test(clean)) return clean;
+  return `'${clean.replace(/'/g, "'\\''")}'`;
+}
+
+function formatShellCommand(command: string, args: string[]): string {
+  return [command, ...args].map(shellQuoteArg).join(" ");
+}
+
 function retainedResourceGuidance(resource: RetainedExternalResource): {
   description: string;
   command: string;
 } {
   switch (resource.kind) {
     case "gke-cluster": {
+      assertSafeGkeClusterName(resource.clusterName);
+      assertSafeRegion(resource.location.name);
+      assertSafeProjectId(resource.projectId);
       const locationFlag = resource.location.kind === "zone" ? "--zone" : "--region";
       return {
-        description: `GKE cluster "${resource.clusterName}"`,
-        command:
-          `gcloud container clusters delete ${resource.clusterName} ${locationFlag} ` +
-          `${resource.location.name} --project ${resource.projectId}`,
+        description: `GKE cluster "${sanitizeForTerminal(resource.clusterName)}"`,
+        command: formatShellCommand("gcloud", [
+          "container",
+          "clusters",
+          "delete",
+          resource.clusterName,
+          locationFlag,
+          resource.location.name,
+          "--project",
+          resource.projectId,
+        ]),
       };
     }
     case "gcp-artifact-registry":
+      assertSafeGcpResourceName(resource.repository, "Artifact Registry repository name");
+      assertSafeRegion(resource.region);
+      assertSafeProjectId(resource.projectId);
       return {
-        description: `Artifact Registry "${resource.repository}"`,
-        command:
-          `gcloud artifacts repositories delete ${resource.repository} --location ` +
-          `${resource.region} --project ${resource.projectId}`,
+        description: `Artifact Registry "${sanitizeForTerminal(resource.repository)}"`,
+        command: formatShellCommand("gcloud", [
+          "artifacts",
+          "repositories",
+          "delete",
+          resource.repository,
+          "--location",
+          resource.region,
+          "--project",
+          resource.projectId,
+        ]),
       };
     case "gcp-certificate-manager":
+      assertSafeReleaseName(resource.releasePrefix);
+      assertSafeProjectId(resource.projectId);
       return {
-        description: `Certificate Manager resources prefixed "${resource.releasePrefix}"`,
-        command:
-          `gcloud certificate-manager maps list --project ${resource.projectId} ` +
+        description: `Certificate Manager resources prefixed "${sanitizeForTerminal(resource.releasePrefix)}"`,
+        command: formatShellCommand("gcloud", [
+          "certificate-manager",
+          "maps",
+          "list",
+          "--project",
+          resource.projectId,
           `--filter=name:${resource.releasePrefix}`,
+        ]),
       };
   }
 }
@@ -578,8 +626,9 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
   assertSafeReleaseName(releaseName);
   const infraPath = infrastructurePath(projectDir);
   const infra = existsSync(infraPath) ? JSON.parse(readFileSync(infraPath, "utf-8")) : undefined;
-  // S13: validate before any of these reach a gcloud/kubectl argv.
-  assertSafeInfrastructure(infra);
+  // S13: validate before any of these reach a gcloud/kubectl argv. Skip `hosts` (unused by
+  // destroy) so a hand-edited hostname entry can never block resource teardown.
+  assertSafeInfrastructure(infra, { skipHosts: true });
   if (Boolean(infra?.cacheRegion) !== Boolean(infra?.cacheProjectId)) {
     throw new Error(
       `infrastructure.json has an incomplete managed-cache identity: cacheRegion=${JSON.stringify(
@@ -1187,8 +1236,12 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
         operations.set(JSON.stringify(operation), operation);
       }
     }
+    let hasPlannedMemorystoreCleanup = false;
     for (const [operationKey, operation] of operations) {
       const cleanup = buildExternalCleanupCommand(operation);
+      if (operation.kind === "gcp-memorystore") {
+        hasPlannedMemorystoreCleanup = true;
+      }
       if (!locallyAuthorizedExternalOperations.has(operationKey)) {
         skippedExternalCleanup.push(cleanup);
         continue;
@@ -1199,10 +1252,52 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
       }
       console.log(`  → Deleting ${cleanup.desc}`);
       if (operation.kind === "gcp-memorystore") {
+        const planClusterName =
+          infra?.clusterName ??
+          plannedSnapshots
+            .map((snapshot) =>
+              snapshot.plan.target.identity.kind === "gke-resource"
+                ? snapshot.plan.target.identity.clusterName
+                : snapshot.plan.operations.cleanup.retained.find((r) => r.kind === "gke-cluster")
+                    ?.clusterName,
+            )
+            .find((name): name is string => Boolean(name));
+        if (!planClusterName) {
+          console.warn(
+            `    WARNING: cannot verify tenant ownership for ${cleanup.desc} without a ` +
+              `clusterName in infrastructure.json or the composition plan; refusing to delete.`,
+          );
+          failures.push(cleanup.desc);
+          continue;
+        }
+        const legacyName = cacheInstanceName(releaseName);
+        const legacyDel =
+          operation.name !== legacyName
+            ? buildDeleteMemorystoreCommand(
+                releaseName,
+                operation.region,
+                operation.projectId,
+                legacyName,
+              )
+            : undefined;
         const result = await cleanupManagedCache({
           releaseName,
           namespace,
           deletion: cleanup,
+          ownership: {
+            instanceName: operation.name,
+            projectId: operation.projectId,
+            region: operation.region,
+            expectedOwner: cacheOwnerFingerprint({
+              projectId: operation.projectId,
+              clusterName: planClusterName,
+              namespace,
+              releaseName,
+            }),
+          },
+          ...(legacyDel
+            ? { legacyFallback: { instanceName: legacyName, deletion: legacyDel } }
+            : {}),
           ...(infra ? { infrastructure: infra, infrastructurePath: infraPath } : {}),
         });
         if (result.status === "cloud-delete-failed") {
@@ -1230,6 +1325,17 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     }
     if (operations.size === 0) {
       console.log("  → No adapter-owned external cleanup operations in the composition plan");
+    }
+    if (infra?.cacheProjectId && !hasPlannedMemorystoreCleanup) {
+      const orphanRegion = infra.cacheRegion ?? infra.region;
+      console.warn(
+        `\n  ! WARNING: ${path.relative(projectDir, infraPath)} records managed-cache coordinates ` +
+          `(${sanitizeForTerminal(infra.cacheProjectId)}` +
+          `${orphanRegion ? `/${sanitizeForTerminal(orphanRegion)}` : ""}), ` +
+          `but the composition plan contained no gcp-memorystore cleanup operation. ` +
+          `If a Memorystore instance was previously provisioned for "${releaseName}", delete it ` +
+          `manually to avoid orphaned billing.`,
+      );
     }
   } else if (infra) {
     if (infra.gcsBucket) {
@@ -1301,27 +1407,63 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     const cacheProjectId: string | undefined = infra.cacheProjectId ?? projectId;
     const cacheRegion: string | undefined = infra.cacheRegion ?? region;
     if (cacheProjectId && cacheRegion) {
-      const cache = buildDeleteMemorystoreCommand(releaseName, cacheRegion, cacheProjectId);
-      if (dryRun) {
-        console.log(`  [dry-run] ${cache.command} ${cache.args.join(" ")}`);
-      } else {
-        console.log(`  → Deleting ${cache.desc}`);
-        const result = await cleanupManagedCache({
-          releaseName,
-          namespace,
-          deletion: cache,
-          infrastructure: infra,
-          infrastructurePath: infraPath,
-        });
-        if (result.status === "cloud-delete-failed") {
-          console.warn(`    WARNING: deletion failed: ${result.detail}`);
-          failures.push(cache.desc);
-        } else if (result.status === "identity-delete-failed") {
+      if (!infra.clusterName) {
+        if (infra.cacheRegion) {
           console.warn(
-            `    WARNING: paid cache deletion succeeded, but the coordination ConfigMap could ` +
-              `not be removed: ${result.detail}. Local cache coordinates were preserved for retry.`,
+            `  ! WARNING: cannot verify tenant ownership for managed Memorystore in ` +
+              `${cacheProjectId}/${cacheRegion} without clusterName in infrastructure.json; ` +
+              `refusing to delete without verified ownership.`,
           );
-          failures.push(`managed-cache coordination ConfigMap "${releaseName}-cache-identity"`);
+          failures.push(`Memorystore instance for "${releaseName}"`);
+        }
+      } else {
+        const legacyTenant = {
+          projectId: cacheProjectId,
+          clusterName: infra.clusterName,
+          namespace,
+          releaseName,
+        };
+        const cache = buildDeleteMemorystoreCommand(
+          releaseName,
+          cacheRegion,
+          cacheProjectId,
+          legacyTenant,
+        );
+        if (dryRun) {
+          console.log(`  [dry-run] ${cache.command} ${cache.args.join(" ")}`);
+        } else {
+          console.log(`  → Deleting ${cache.desc}`);
+          const legacyName = cacheInstanceName(releaseName);
+          const legacyDel =
+            cache.instanceName !== legacyName
+              ? buildDeleteMemorystoreCommand(releaseName, cacheRegion, cacheProjectId, legacyName)
+              : undefined;
+          const result = await cleanupManagedCache({
+            releaseName,
+            namespace,
+            deletion: cache,
+            ownership: {
+              instanceName: cache.instanceName,
+              projectId: cacheProjectId,
+              region: cacheRegion,
+              expectedOwner: cacheOwnerFingerprint(legacyTenant),
+            },
+            ...(legacyDel
+              ? { legacyFallback: { instanceName: legacyName, deletion: legacyDel } }
+              : {}),
+            infrastructure: infra,
+            infrastructurePath: infraPath,
+          });
+          if (result.status === "cloud-delete-failed") {
+            console.warn(`    WARNING: deletion failed: ${result.detail}`);
+            failures.push(cache.desc);
+          } else if (result.status === "identity-delete-failed") {
+            console.warn(
+              `    WARNING: paid cache deletion succeeded, but the coordination ConfigMap could ` +
+                `not be removed: ${result.detail}. Local cache coordinates were preserved for retry.`,
+            );
+            failures.push(`managed-cache coordination ConfigMap "${releaseName}-cache-identity"`);
+          }
         }
       }
     }
@@ -1363,7 +1505,9 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
         `belongs to release "${releaseName}" before running these commands manually:`,
     );
     for (const cleanup of skippedExternalCleanup) {
-      console.warn(`    • ${cleanup.desc}: ${cleanup.command} ${cleanup.args.join(" ")}`);
+      console.warn(
+        `    • ${sanitizeForTerminal(cleanup.desc)}: ${formatShellCommand(cleanup.command, cleanup.args)}`,
+      );
     }
   }
 

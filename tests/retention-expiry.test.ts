@@ -198,7 +198,113 @@ it("renders a bounded, credential-isolated cleanup job using the pinned pool ima
   expect(yaml).toContain("/app/retention-cleanup.cjs");
   expect(yaml).toContain("image.repository }}@sha256:");
   expect(yaml).toContain("registry-auth");
+  expect(yaml).toContain("automountServiceAccountToken: false");
   expect(yaml).not.toContain('resources: ["secrets"]');
+  // deployments/scale is gated on .Values.retention.scaleTargets and bound by resourceNames (CWE-266).
+  expect(yaml).toContain("{{- if and .Values.retention .Values.retention.scaleTargets }}");
   expect(yaml).toContain('resources: ["deployments/scale"]');
+  expect(yaml).toContain("resourceNames:");
+  expect(yaml).toContain('verbs: ["patch"]');
   expect(yaml).toContain("readOnlyRootFilesystem: true");
+});
+
+it("omits deployments/scale entirely when scaleTargets is empty and constrains resourceNames when set (CWE-266)", () => {
+  const empty = renderRetentionCleanup({
+    releaseName: "rel",
+    buildId: "new",
+    poolName: "web",
+    nodeArchitecture: "amd64",
+    scaleTargets: [],
+  });
+  expect(empty).not.toContain('resources: ["deployments/scale"]');
+
+  const scoped = renderRetentionCleanup({
+    releaseName: "rel",
+    buildId: "new",
+    poolName: "web",
+    nodeArchitecture: "amd64",
+    scaleTargets: ["rel-web-old1"],
+  });
+  expect(scoped).toContain('resources: ["deployments/scale"]');
+  expect(scoped).toContain('- "rel-web-old1"');
+  expect(scoped).toContain('verbs: ["patch"]');
+  expect(scoped).not.toContain('verbs: ["get", "patch"]');
+});
+
+it("syncRetentionCleanupScaleTargets arms standby resourceNames post-cutover and revokes them on rollback (M2)", async () => {
+  const { syncRetentionCleanupScaleTargets } = await import("../src/cutover/retention-expiry.js");
+  const exec = await import("../src/cli/exec.js");
+  const spy = vi.spyOn(exec, "execCapture");
+  try {
+    const baseRole = {
+      rules: [
+        {
+          apiGroups: [""],
+          resources: ["configmaps"],
+          resourceNames: ["rel-adapter-state"],
+          verbs: ["get"],
+        },
+        { apiGroups: ["apps"], resources: ["deployments"], verbs: ["list"] },
+      ],
+    };
+    const patches: Array<Record<string, unknown>> = [];
+    spy.mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "role") {
+        return { exitCode: 0, stdout: JSON.stringify(baseRole), stderr: "" };
+      }
+      if (args[0] === "patch" && args[1] === "role") {
+        patches.push(JSON.parse(args[args.indexOf("-p") + 1]!) as Record<string, unknown>);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const armed = await syncRetentionCleanupScaleTargets({
+      releaseName: "rel",
+      namespace: "prod",
+      scaleTargets: ["rel-web-old"],
+    });
+    expect(armed).toBe("patched");
+    expect(patches[0]).toEqual({
+      rules: [
+        ...baseRole.rules,
+        {
+          apiGroups: ["apps"],
+          resources: ["deployments/scale"],
+          resourceNames: ["rel-web-old"],
+          verbs: ["patch"],
+        },
+      ],
+    });
+
+    // Clearing on rollback removes the deployments/scale rule completely.
+    const cleared = await syncRetentionCleanupScaleTargets({
+      releaseName: "rel",
+      namespace: "prod",
+      scaleTargets: [],
+    });
+    expect(cleared).toBe("patched");
+    expect(patches[1]).toEqual({ rules: baseRole.rules });
+
+    // Missing retention Role returns "not-found"; RBAC/API errors return "failed".
+    spy.mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: [],
+      }),
+    ).toBe("not-found");
+
+    spy.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "forbidden" });
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: [],
+      }),
+    ).toBe("failed");
+  } finally {
+    spy.mockRestore();
+  }
 });

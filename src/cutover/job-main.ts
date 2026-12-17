@@ -21,6 +21,7 @@
 // 600s) is exactly the wait a PostSync hook would have provided. A2: the routing gate that
 // follows it derives its own, larger budget from the routing tier's live replica count; both
 // budgets are decided inside runCutover, so the Job and the CLI cannot diverge on them.
+import { recoverWarmedHpas } from "./gates.js";
 import { runCutover } from "./run.js";
 import { createEdgeRecovery, revertRoutingServiceToBuild } from "./edge.js";
 import { CutoverExitError } from "./inputs.js";
@@ -31,7 +32,7 @@ import { CUTOVER_ANNOTATION_KEY } from "../emit/templates/service.js";
 import { readState, writeState, type AdapterState } from "../cli/state.js";
 import {
   buildCutoverInputsFromCluster,
-  isAlreadyPromoted,
+  inspectSelectorPromotionState,
   readJobEmitMetadata,
   readPreviousReplicas,
 } from "./from-cluster.js";
@@ -120,29 +121,54 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
   // (an unreadable CM throws ClusterStateReadError; only a proven-absent one is null).
   const state = await readState("/tmp", releaseName, { clusterOnly: true, namespace });
 
-  // Cheap-idempotent short-circuit (design §4.3): a re-applied pod for an
-  // already-promoted build logs and exits 0 without touching HPAs.
-  if (
-    await isAlreadyPromoted({
-      releaseName,
-      namespace,
-      buildId,
-      pools: metadata.poolTopology,
-      state,
-    })
-  ) {
+  // Cheap-idempotent short-circuit (design §4.3) and cluster-backed post-switch recovery:
+  // inspect live Service selectors ONCE when state already names this build OR when a prior
+  // Job attempt may have switched selectors and failed before committing state (backoffLimit: 1).
+  const selectorState = await inspectSelectorPromotionState({
+    releaseName,
+    namespace,
+    buildId,
+    pools: metadata.poolTopology,
+    hasPortableOrigin: metadata.hasPortableOrigin,
+  });
+  if (state?.buildId === buildId && selectorState === "all") {
+    await recoverWarmedHpas(releaseName, namespace, buildId, metadata.poolTopology);
     console.log(
       `Build "${buildId}" is already promoted (state CM and live selectors agree). ` +
         `Nothing to do.`,
     );
     return 0;
   }
+  if (selectorState === "unreadable") {
+    console.error(
+      "Could not establish which build is serving. Retry without reverting the edge or recording a failed promotion.",
+    );
+    return 1;
+  }
+  if (selectorState === "partial") {
+    console.error(
+      `Build "${buildId}" is already selected by some (but not all) active Services in ` +
+        `namespace "${namespace}" without a committed state ConfigMap. Refusing to revert the ` +
+        `edge or record a failed promotion while traffic is split; inspect active Service selectors ` +
+        `and repair manually before re-running.`,
+    );
+    return 1;
+  }
+  // On --first-deploy the chart itself points every Service at the incoming
+  // build. Only a bundle rendered with a different selector can show evidence
+  // of a later switch. An upgrade can have an explicit --previous-build even
+  // without a state ConfigMap, so do not infer bootstrap from state alone.
+  const selectorsAlreadySwitched =
+    selectorState === "all" &&
+    metadata.previousBuildId !== null &&
+    sanitizeK8sName(metadata.previousBuildId) !== sanitizeK8sName(buildId);
 
   // Poison pill (design §8 risk 4): this build already failed its gates on this release.
   // Refuse CHEAPLY — before the replica read, before any HPA warm-up — so a reconciler
   // retry loop costs one short-lived pod per interval instead of a capacity wobble on
   // the serving build. Exit nonzero: the Job must keep reading as failed.
-  if (!forcePromotion && state?.failedPromotions?.includes(buildId)) {
+  // Never block a retry whose selectors ALREADY switched to this build.
+  if (!selectorsAlreadySwitched && !forcePromotion && state?.failedPromotions?.includes(buildId)) {
     console.error(
       `Build "${buildId}" is recorded as a FAILED promotion in the state ConfigMap — a ` +
         `previous cutover Job's gate battery rejected it and restored the edge. Refusing ` +
@@ -182,20 +208,23 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
     );
   }
 
-  const inputs = buildCutoverInputsFromCluster({
-    metadata,
-    state,
-    previousReplicasByPool:
-      state?.buildId && state.buildId !== buildId
-        ? await readPreviousReplicas({
-            releaseName,
-            namespace,
-            previousBuildId: state.buildId,
-            previousPools: state.poolTopologies?.[state.buildId] ?? [],
-          })
-        : new Map(),
-    compositionSnapshot,
-  });
+  const inputs = {
+    ...buildCutoverInputsFromCluster({
+      metadata,
+      state,
+      previousReplicasByPool:
+        !selectorsAlreadySwitched && state?.buildId && state.buildId !== buildId
+          ? await readPreviousReplicas({
+              releaseName,
+              namespace,
+              previousBuildId: state.buildId,
+              previousPools: state.poolTopologies?.[state.buildId] ?? [],
+            })
+          : new Map(),
+      compositionSnapshot,
+    }),
+    ...(selectorsAlreadySwitched ? { selectorsAlreadySwitched: true } : {}),
+  };
 
   // The same restore code as deploy's abort paths, wired DIRECTLY at the module function
   // (the CLI routes it through ./rollback.js only because its orchestration tests mock
@@ -219,19 +248,32 @@ export async function jobMain(env: NodeJS.ProcessEnv = process.env): Promise<num
   });
   edgeRecovery.markHelmMutationAttempted();
 
+  let trafficSwitched = selectorsAlreadySwitched;
   try {
     await runCutover(inputs, {
       restoreEdgeToPreviousBuild: edgeRecovery.restoreEdgeToPreviousBuild,
       edgeStatusLines: edgeRecovery.edgeStatusLines,
+      onTrafficSwitched: () => {
+        trafficSwitched = true;
+      },
     });
   } catch (err) {
-    // Every runCutover abort path has already restored the edge and the warmed HPA
-    // bounds (N25/N67 — the same code deploy runs). What remains is the Job's verdict:
-    // record the poison pill and exit nonzero so the reconciler reports a failed Job.
+    // Every pre-cutover runCutover abort path has already restored the edge and the warmed HPA
+    // bounds (N25/N67 — the same code deploy runs). Record the poison pill ONLY for pre-cutover
+    // failures: once active Service selectors point at this build, any later error (state commit,
+    // retention completion, HPA restoration, CDN invalidation, GC) must NEVER poison-pill the
+    // build that is already serving live traffic.
     if (!(err instanceof CutoverExitError)) {
       console.error(err instanceof Error ? err.message : String(err));
     }
-    await recordFailedPromotion({ state, buildId, releaseName, namespace });
+    if (!trafficSwitched) {
+      await recordFailedPromotion({ state, buildId, releaseName, namespace });
+    } else {
+      console.error(
+        `  Not recording "${buildId}" in failedPromotions because active Service selectors ` +
+          `already point at this build.`,
+      );
+    }
     return err instanceof CutoverExitError ? err.code : 1;
   }
 

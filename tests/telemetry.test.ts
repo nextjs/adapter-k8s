@@ -295,6 +295,10 @@ describe("adapter-owned OpenTelemetry bindings", () => {
 
       expect(routingResponse?.response.case).toBe("requestHeaders");
       if (routingResponse?.response.case !== "requestHeaders") throw new Error("wrong response");
+      expect(routingResponse.response.value.response?.clearRouteCache).toBe(true);
+      expect(routingResponse.response.value.response?.headerMutation?.removeHeaders).toContain(
+        "x-upstream-pool",
+      );
       const mutations = routingResponse.response.value.response?.headerMutation?.setHeaders ?? [];
       const propagated = Object.fromEntries(
         mutations.map((entry) => [

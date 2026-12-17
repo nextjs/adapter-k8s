@@ -63,7 +63,7 @@ Precedence matches Next: the pool server calls `loadEnvConfig`, which does not o
 
 **Not for `NEXT_PUBLIC_*`.** Those are inlined into client bundles at _build_ time; setting one as container environment produces a value the browser never sees. The build fails rather than let that pass silently — put them in `.env.production` or the build environment.
 
-Names the adapter emits itself (`NODE_ENV`, `NEXT_BUILD_ID`, `POOL_NAME`, `RELEASE_NAME`, `ADAPTER_K8S_PROVIDER_NAME`, `ADAPTER_K8S_LISTEN_HOST`, `INTERNAL_HEADER_SECRET`, `VALKEY_URL`, `VALKEY_AUTH`, `VALKEY_CA_CERT`, `PORT`, `CONFIG_DIR`) are reserved and rejected — shadowing `NEXT_BUILD_ID` in particular would cross-wire two builds' cache namespaces. `ADAPTER_K8S_PROVIDER_NAME` is the compiler-selected, bounded provider dimension on adapter-owned OpenTelemetry signals. `ADAPTER_K8S_LISTEN_HOST` keeps local emulation on loopback without changing the Kubernetes bind address.
+Names the adapter emits itself (`NODE_ENV`, `NEXT_BUILD_ID`, `POOL_NAME`, `RELEASE_NAME`, `PORT`, `CONFIG_DIR`, `HEALTH_PORT`, `NAMESPACE`, `BAKED_CONFIG_DIR`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `ROUTING_DRAIN_DELAY_MS`, `ROUTING_FAIL_OPEN`, `ROUTING_TRANSPORT`, `ROUTING_REQUEST_TIMEOUT_MS`, `ADAPTER_K8S_PROVIDER_NAME`, `ADAPTER_K8S_LISTEN_HOST`, `ADAPTER_K8S_MIDDLE_CACHE`, `ADAPTER_K8S_RETENTION_FILE`, `ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK`, `INTERNAL_HEADER_SECRET`, `VALKEY_URL`, `VALKEY_AUTH`, `VALKEY_CA_CERT`, plus `NEXT_DEPLOYMENT_ID` when `deploymentId` is configured in `next.config` or supplied by `retention`) are reserved and rejected — shadowing `NEXT_BUILD_ID` in particular would cross-wire two builds' cache namespaces. `ADAPTER_K8S_PROVIDER_NAME` is the compiler-selected, bounded provider dimension on adapter-owned OpenTelemetry signals. `ADAPTER_K8S_LISTEN_HOST` keeps local emulation on loopback without changing the Kubernetes bind address.
 
 ## Distributed cache (cache components & PPR)
 
@@ -161,6 +161,13 @@ routingService: {
 },
 ```
 
+[Build mismatch handling](routing.md#during-promotion-and-rollback) is automatic.
+The routing pod reads one key from the deploy-state ConfigMap. When upgrading
+from an older release without this key, Helm's initial active selector supplies
+the startup hint. Once a valid projection arrives it supersedes that hint.
+A missing or invalid value after that restores ordinary native routing.
+Keep middleware side effects idempotent.
+
 `requestTimeoutMs` is the per-request handler budget in milliseconds. When it is omitted,
 GKE uses a 4000ms handler budget and a 5s callout deadline, leaving one second for transport.
 Explicit settings keep their existing behavior: a configured handler budget derives a GKE
@@ -208,6 +215,23 @@ networkPolicy: {
 `deploy` discovers these ranges from the cluster at deploy time and never needs this block. `adapter-k8s emit` cannot—it renders the GitOps bundle with **no cluster contact at all**—so the ranges must come from config. With `strict: true` (the default posture) and no `nodeCidrs` configured, `emit` refuses to render; `--allow-no-network-policy` is the explicit opt-out and emits the bundle without network isolation. The legacy `provider.generic.nodeCidrs` key still maps in when `networkPolicy.nodeCidrs` is absent.
 
 Static ranges do not follow node autoscale: give the enclosing subnet range, not per-node addresses, and prefer letting `deploy` discover them when you are not using `emit`.
+
+## External rewrite SSRF policy
+
+When a middleware or `next.config` rewrite proxies to an external `http:`/`https:` URL, the pool server validates both IP literals (before dialing) and DNS-pinned lookup results against an SSRF address policy:
+
+- Cloud metadata (`169.254.0.0/16`, `fe80::/10`, AWS IPv6 IMDS `fd00:ec2::254`), unspecified (`0.0.0.0/8`, `::`), reserved/non-global ranges, and loopback (`127.0.0.0/8`, `::1`) are blocked by default.
+- RFC1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`) private addresses are permitted by default so rewrites to cluster-internal Kubernetes Services continue to work.
+
+To restrict external rewrites to public addresses only (blocking RFC1918/CGNAT/ULA too):
+
+```js
+externalRewrites: {
+  blockPrivateAddresses: true,
+},
+```
+
+For local development or integration testing against loopback mock upstreams, you can explicitly set `externalRewrites: { allowLoopback: true }`. Do not enable `allowLoopback` in production.
 
 ## Config variants
 

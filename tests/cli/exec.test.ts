@@ -1,5 +1,5 @@
 // tests/cli/exec.test.ts
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   buildWindowsCmdInvocation,
   escapeArgument,
@@ -8,6 +8,7 @@ import {
   execCapture,
   execCaptureStdin,
   execOrThrow,
+  MAX_PENDING_LINE_BYTES,
   resolveBuildTimeoutMs,
   resolveWindowsCommand,
 } from "../../src/cli/exec.js";
@@ -221,9 +222,9 @@ describe("escapeArgument", () => {
 });
 
 describe("escapeCommand", () => {
-  it("^-escapes metacharacters in the command path without quoting it", () => {
+  it("^-escapes metacharacters and spaces in the command path without quoting it", () => {
     expect(escapeCommand("C:\\Program Files (x86)\\Google\\gcloud.cmd")).toBe(
-      "C:\\Program Files ^(x86^)\\Google\\gcloud.cmd",
+      "C:\\Program^ Files^ ^(x86^)\\Google\\gcloud.cmd",
     );
   });
 });
@@ -271,11 +272,12 @@ describe("buildWindowsCmdInvocation", () => {
 
     const plan = buildWindowsCmdInvocation("C:\\tools\\npx.cmd", ["exec", evil]);
     const line = plan.args[3];
+    expect(line).toBeDefined();
     // Every chaining/redirect metacharacter must carry a ^ escape — an unescaped one
     // would let cmd.exe split the line into multiple commands.
     expect(line).not.toMatch(/(^|[^^])[&|<>]/);
     // And every double quote other than the /s outer pair must be ^-escaped.
-    expect(line.slice(1, -1)).not.toMatch(/(^|[^^\\])"/);
+    expect(line!.slice(1, -1)).not.toMatch(/(^|[^^\\])"/);
   });
 });
 
@@ -295,6 +297,53 @@ describe("resolveBuildTimeoutMs — the operator-tunable build tier", () => {
     // the operator believed they had raised it.
     for (const bad of ["45m", "0", "-1", "1.5", "NaN", "1e6 ", "twenty"]) {
       expect(() => resolveBuildTimeoutMs(bad)).toThrow(/ADAPTER_K8S_BUILD_TIMEOUT_MS/);
+    }
+  });
+});
+
+describe("exec — env forwarding and bounded partial-line sanitizer flushing", () => {
+  it("forwards options.env merged over process.env", async () => {
+    let captured = "";
+    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      captured += String(chunk);
+      return true;
+    }) as never);
+    try {
+      const res = await exec(
+        process.execPath,
+        ["-e", "process.stdout.write('VAL=' + process.env.TEST_EXEC_ENV_FORWARD + '\\n')"],
+        { env: { TEST_EXEC_ENV_FORWARD: "propagated-ok" } },
+      );
+      expect(res.exitCode).toBe(0);
+      expect(captured).toContain("VAL=propagated-ok");
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
+  it("flushes newline-free output past MAX_PENDING_LINE_BYTES while sanitizing ANSI escapes", async () => {
+    const writes: string[] = [];
+    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as never);
+    try {
+      // Emit > 64 KiB with NO newlines and an ANSI CSI sequence embedded at the boundary.
+      const res = await exec(process.execPath, [
+        "-e",
+        `const n = ${MAX_PENDING_LINE_BYTES}; process.stdout.write("A".repeat(n) + "\\x1b[31m" + "B".repeat(n));`,
+      ]);
+      expect(res.exitCode).toBe(0);
+      const joined = writes.join("");
+      expect(writes.length).toBeGreaterThanOrEqual(2);
+      expect(joined).not.toContain("\x1b");
+      // sanitizeForTerminal strips C0/C1 control bytes (`\x1b`), leaving the printable "[31m"
+      // inert alongside the two 64 KiB runs.
+      expect(joined).toBe(
+        `${"A".repeat(MAX_PENDING_LINE_BYTES)}[31m${"B".repeat(MAX_PENDING_LINE_BYTES)}`,
+      );
+    } finally {
+      writeSpy.mockRestore();
     }
   });
 });

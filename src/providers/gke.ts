@@ -17,7 +17,7 @@ import { renderGateway, renderHTTPRoute } from "../emit/templates/gateway.js";
 import { renderCdnFilter } from "../emit/templates/gcp-http-filter.js";
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import { renderRouteExtUpdateJob } from "../emit/templates/route-ext-update-job.js";
-import { renderRouteExtConfigMap } from "../emit/templates/route-ext-configmap.js";
+import { renderRouteExtConfigMapWithDigest } from "../emit/templates/route-ext-configmap.js";
 import { renderDeployServiceAccount } from "../emit/templates/deploy-service-account.js";
 import { STRICT_INGRESS_CIDRS } from "../emit/templates/network-policy.js";
 import { gkeConfigOf } from "../types.js";
@@ -72,7 +72,6 @@ export const gkeProvider: ProviderAdapter = {
     executorProjectId,
     registration,
     extensionChainJson,
-    routeExtDocumentDigest,
     config,
   }: ProviderExtProcContext) {
     if (!extensionChainJson) return {};
@@ -100,12 +99,13 @@ export const gkeProvider: ProviderAdapter = {
     }
 
     const files: Record<string, string> = {};
-    files["templates/route-ext-config.yaml"] = renderRouteExtConfigMap({
+    const routeExt = renderRouteExtConfigMapWithDigest({
       releaseName,
       extensionName,
       // Guaranteed non-empty by generateHelmChart's `if (extensionChainJson)` guard.
       extensionChainJson: extensionChainJson!,
     });
+    files["templates/route-ext-config.yaml"] = routeExt.yaml;
     // Guaranteed present by generateHelmChart's guard.
     files["templates/route-ext-update-job.yaml"] = renderRouteExtUpdateJob({
       releaseName,
@@ -114,7 +114,7 @@ export const gkeProvider: ProviderAdapter = {
       extensionName,
       addressName,
       // S9: pin the Job to the exact document the ConfigMap above rendered.
-      documentDigest: routeExtDocumentDigest(),
+      documentDigest: routeExt.digest,
       // Same imagePullSecrets as every other pod the chart creates.
       ...(config.imagePullSecrets && config.imagePullSecrets.length > 0
         ? { pullSecrets: config.imagePullSecrets }

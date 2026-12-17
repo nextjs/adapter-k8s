@@ -27,7 +27,7 @@ import { compositionPlanConfigMapName } from "../../src/emit/templates/compositi
 const RELEASE = "test-app";
 const NAMESPACE = "test-app";
 const BUILD = "build-123";
-const TARGET_FINGERPRINT = `sha256:${"a".repeat(64)}`;
+const TARGET_FINGERPRINT: `sha256:${string}` = `sha256:${"a".repeat(64)}`;
 
 function plan(
   overrides: {
@@ -530,6 +530,57 @@ describe("composition-plan readiness and descriptions", () => {
     expect(checks.every((check) => check.status === "pass")).toBe(true);
     expect(checks.at(-1)?.message).toBe("2/2 ready service endpoints");
   });
+
+  it.each(["envoyextensionpolicies", "clienttrafficpolicies"])(
+    "ignores a different controller's acceptance for %s",
+    async (resource) => {
+      const controllerName = "example.org/lab-gateway";
+      const value = plan({
+        readiness: [
+          {
+            kind: "kubernetes-condition",
+            object: {
+              apiVersion: "gateway.envoyproxy.io/v1alpha1",
+              resource,
+              name: "test-policy",
+              namespace: NAMESPACE,
+            },
+            conditionsAt: { kind: "ancestors", controllerName },
+            condition: {
+              type: "Accepted",
+              status: "True",
+              observedGeneration: "must-equal-metadata-generation",
+            },
+            timeoutSeconds: 30,
+          },
+        ],
+      });
+      for (const status of ["False", "True"]) {
+        vi.mocked(execCapture).mockResolvedValue(
+          ok(
+            JSON.stringify({
+              metadata: { generation: 7 },
+              status: {
+                ancestors: [
+                  {
+                    controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+                    conditions: [{ type: "Accepted", status: "True", observedGeneration: 7 }],
+                  },
+                  {
+                    controllerName,
+                    conditions: [{ type: "Accepted", status, observedGeneration: 7 }],
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+        await expect(evaluateCompositionPlanReadiness(value)).resolves.toMatchObject([
+          { status: status === "True" ? "pass" : "fail" },
+        ]);
+      }
+    },
+  );
 
   it("parses and enforces a parents minimumCount (missing parent Gateway reports nothing)", async () => {
     const routeReadiness = (minimumCount: number) =>

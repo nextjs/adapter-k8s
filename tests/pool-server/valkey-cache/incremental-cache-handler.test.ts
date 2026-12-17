@@ -4,6 +4,8 @@ import type {
   ValkeyMulti,
 } from "../../../src/pool-server/valkey-cache/resp-client.js";
 import {
+  capTags,
+  DURABLE_TTL_SECONDS,
   STORE_INCREMENTAL_ENTRY_SCRIPT,
   ValkeyIncrementalCacheHandler,
 } from "../../../src/pool-server/valkey-cache/incremental-cache-handler.js";
@@ -283,6 +285,15 @@ describe("N80: a stale-by-tag read signals SWR, not a blocking re-render", () =>
     return { h, clock };
   };
 
+  it.each([5, 600])(
+    "uses the stored ISR policy after tag invalidation even when the reader requests %i seconds",
+    async (revalidate) => {
+      const { h, clock } = await setup("policy", { revalidate: REVALIDATE, expire: EXPIRE });
+      expect((await h.get("/p", { revalidate }))?.lastModified).toBe(
+        clock.t - (REVALIDATE + 1) * 1000,
+      );
+    },
+  );
   it("returns a lastModified just past the revalidate window, still inside expire", async () => {
     const { h, clock } = await setup("n80a", { revalidate: REVALIDATE, expire: EXPIRE });
     const got = await h.get("/p", {});
@@ -320,6 +331,15 @@ describe("N80: a stale-by-tag read signals SWR, not a blocking re-render", () =>
     await h.revalidateTag("t"); // HARD → expired = now
     clock.t += 1000;
     expect(await h.get("/p", {})).toBeNull();
+  });
+
+  it("propagates the writer lifetime to a peer with different local route defaults", async () => {
+    const client = new FakeValkeyClient();
+    const writer = new ValkeyIncrementalCacheHandler({ client, buildId: "peer", now: () => 1000 });
+    const reader = new ValkeyIncrementalCacheHandler({ client, buildId: "peer", now: () => 1500 });
+    const cacheControl = { revalidate: 1, expire: 2 };
+    await writer.set("/p", appPageEntry("P"), { cacheControl });
+    expect(await reader.get("/p", { kind: "APP_PAGE" })).toMatchObject({ cacheControl });
   });
 
   it("a fresh entry still reports its real lastModified", async () => {
@@ -519,6 +539,32 @@ describe("getStored staleness signal (SWR must not become stale-forever)", () =>
   // compute age staleness from lastModified. getStored therefore surfaces `isStale`
   // itself (tag- or age-stale); dispatch serves the stale
   // entry and schedules one canonical regeneration behind it.
+  it("shares soft and hard invalidations across replicas for repeated mixed-case tag headers", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000000;
+    const options = { client, buildId: "mixed", now: () => client.serverNow };
+    const writer = new ValkeyIncrementalCacheHandler(options);
+    const reader = new ValkeyIncrementalCacheHandler(options);
+    const page = {
+      ...appPageEntry("old"),
+      headers: { "X-Next-Cache-Tags": ["product, price", "stock"], "x-next-cache-tags": "layout" },
+    };
+    await writer.set("/item", page);
+    expect((await reader.getStored("/item"))?.value).toEqual(page);
+    client.serverNow += 10;
+    await writer.revalidateTag("stock", { expire: 60 });
+    expect((await reader.getStored("/item"))?.isStale).toBe(true);
+    client.serverNow += 10;
+    await writer.revalidateTag("price");
+    expect(await reader.getStored("/item")).toBeNull();
+    client.serverNow += 10;
+    await writer.set("/item", { ...page, html: "new" });
+    expect((await reader.getStored("/item"))?.value).toEqual({ ...page, html: "new" });
+    client.serverNow += 10;
+    await writer.revalidateTag("layout");
+    expect(await reader.getStored("/item")).toBeNull();
+  });
+
   it("marks an AGE-stale stored entry isStale", async () => {
     const client = new FakeValkeyClient();
     const clock = { t: 1_000_000 };
@@ -1198,4 +1244,92 @@ describe("dispatch cache keys", () => {
       expect((await h.getSeed(manifestKey))?.value).toEqual(value);
     },
   );
+});
+
+describe("Wave 3 incremental-cache hardening", () => {
+  it("caps INFINITE_CACHE numeric TTL at DURABLE_TTL_SECONDS while still rejecting Infinity", async () => {
+    const client = new FakeValkeyClient();
+    const evalSpy = vi.spyOn(client, "eval");
+    const h = new ValkeyIncrementalCacheHandler({ client, buildId: "ttl-cap", now: () => 1000 });
+    await h.set("huge", appPageEntry("ok"), { revalidate: 3_153_600_000 });
+    expect(evalSpy).toHaveBeenCalledTimes(1);
+    const storedTtl = Number(evalSpy.mock.calls[0]![4]);
+    expect(storedTtl).toBe(DURABLE_TTL_SECONDS);
+
+    evalSpy.mockClear();
+    await h.set("inf", appPageEntry("bad"), { revalidate: Number.POSITIVE_INFINITY });
+    expect(evalSpy).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates tags in capTags", () => {
+    expect(capTags(["a", "b", "a", "_N_RP_x", "_N_RP_x", "b"])).toEqual(["a", "b", "_N_RP_x"]);
+  });
+
+  it("rejects entries with non-string __b64 or malformed __segmap as corrupt misses", async () => {
+    const client = new FakeValkeyClient();
+    client.strings.set(
+      "k8s:malformed:inc:/bad-b64",
+      JSON.stringify({
+        lastModified: 1000,
+        ttlSeconds: 60,
+        tags: [],
+        value: {
+          kind: "APP_ROUTE",
+          body: { __b64: 12345 },
+        },
+      }),
+    );
+    client.strings.set(
+      "k8s:malformed:inc:/bad-seg",
+      JSON.stringify({
+        lastModified: 1000,
+        ttlSeconds: 60,
+        tags: [],
+        value: {
+          kind: "APP_PAGE",
+          html: "ok",
+          segmentData: { __segmap: { ok: Buffer.from("hi").toString("base64"), bad: 42 } },
+        },
+      }),
+    );
+    const h = new ValkeyIncrementalCacheHandler({ client, buildId: "malformed", now: () => 2000 });
+    expect(await h.get("/bad-b64")).toBeNull();
+    expect(await h.get("/bad-seg")).toBeNull();
+  });
+
+  it("skips sampleValkeyClock in seedFallback when there are no tags", async () => {
+    const client = new FakeValkeyClient();
+    const evalSpy = vi.spyOn(client, "eval");
+    const seed = { lastModified: 500, tags: [], value: appPageEntry("seed") };
+    const h = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "seed-notags",
+      now: () => 1000,
+      seedLookup: vi.fn(async () => seed),
+    });
+    const res = await h.get("/static");
+    expect(res?.value).toEqual(seed.value);
+    expect(evalSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects oversized raw Buffers before JSON.stringify", async () => {
+    const prev = process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES;
+    process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES = "1024";
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      const client = new FakeValkeyClient();
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "pre-size",
+        now: () => 1000,
+      });
+      await h.set("big", { kind: "IMAGE", buffer: Buffer.alloc(4096, 1) }, {});
+      expect(client.strings.size).toBe(0);
+      expect(stringifySpy).not.toHaveBeenCalled();
+    } finally {
+      stringifySpy.mockRestore();
+      if (prev === undefined) delete process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES;
+      else process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES = prev;
+    }
+  });
 });

@@ -43,12 +43,12 @@ describe("supported Next.js runtime release line", () => {
     );
   });
 
-  it.each(["16.3.8", "16.3.9", "16.3.10"])("accepts %s", (version) => {
+  it.each(["16.3.8", "16.3.9", "16.3.10", "16.5.1", "16.5.1+build.1"])("accepts %s", (version) => {
     expect(checkSupportedNextVersion(version)).toEqual({ supported: true, prerelease: false });
     expect(() => assertSupportedNextVersion(version, "test manifest")).not.toThrow();
   });
 
-  it.each(["16.4.0", "16.4.1", "16.5.0", "16.99.0+build.1"])(
+  it.each(["16.4.0", "16.4.1", "16.5.0", "16.5.2", "16.99.0+build.1"])(
     "warns but accepts untested stable %s",
     (version) => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -98,6 +98,19 @@ describe("supported Next.js runtime release line", () => {
     expect(() => assertSupportedNextVersion(version, "test manifest")).toThrow(
       new RegExp(SUPPORTED_NEXT_RELEASE_LINE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
     );
+  });
+
+  it("pins the same tested stable Next and routing versions in development and fixture builds", () => {
+    const root = fileURLToPath(new URL("../../", import.meta.url));
+    const pkg = JSON.parse(readFileSync(`${root}/package.json`, "utf8"));
+    const version = pkg.devDependencies.next;
+    expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(checkSupportedNextVersion(version)).toEqual({ supported: true, prerelease: false });
+    expect(pkg.dependencies["@next/routing"]).toBe(version);
+    for (const name of ["main", "pages", "edge", "interception", "i18n-rewrite"]) {
+      const fixture = JSON.parse(readFileSync(`${root}/fixtures/${name}/package.json`, "utf8"));
+      expect(fixture.dependencies.next, name).toBe(version);
+    }
   });
 
   it("keeps the package and user-facing requirement on the same bounded line", () => {

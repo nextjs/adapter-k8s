@@ -1,15 +1,22 @@
 // src/pool-server/index.ts
 import { handOffStaticAsset } from "./middle-cache.js";
+import { collectWriteHeadHeaderValues } from "./http-headers.js";
 import { createRetentionReader } from "../retention.js";
 import { proxyRetainedBuild } from "./retention.js";
 import { createReadStream, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { pipeline } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { isIP } from "node:net";
-import dns from "node:dns/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isPrivateAddress } from "./ssrf.js";
+export { isPrivateAddress };
+import {
+  createImageRequestHandler,
+  imageOptimizerAdmissionStats,
+  redactImageUrlForLog,
+} from "./image-handler.js";
+export { imageOptimizerAdmissionStats, redactImageUrlForLog };
 import type { PoolManifest, RoutingManifest, StaticAssetEntry } from "../types.js";
 import {
   assertSupportedNextVersion,
@@ -35,6 +42,7 @@ import {
   parseRequestUrl,
   rscCacheBustingUnvalidated,
   rscParentCandidates,
+  SHARED_CACHE_ALTERNATE_HEADERS,
   stripBasePath,
   templateOutputCandidates,
   trailingSlashVariants,
@@ -72,19 +80,12 @@ import {
 import { nextStaticAssetHeaders } from "../static-asset-headers.js";
 import { createStaticAssetIndex } from "./static-asset-index.js";
 import {
+  getCachedStaticAssetEtag,
   ifNoneMatchMatches,
-  STATIC_STREAM_THRESHOLD_BYTES,
-  staticAssetEtagForFile,
+  readSmallAsset,
+  staticAssetEtagForFileAsync,
 } from "./http-cache.js";
 import { decodePublicPathname } from "./public-files.js";
-import {
-  createImageOptimizer,
-  imageVariantKey,
-  type ImageConfig,
-  type OptimizedImage,
-  type PreviousImageCacheEntry,
-} from "../next-runtime/image-optimizer.js";
-import { createImageCache } from "../next-runtime/image-cache.js";
 import {
   applyRequestTrustBoundary,
   createPoolServer,
@@ -94,7 +95,6 @@ import {
   READINESS_PATH,
   type ReadinessState,
 } from "./server.js";
-import { readWebBodyWithLimit } from "./body-limit.js";
 import { handleWebSocketUpgrade } from "./websocket-upgrade.js";
 import {
   registerValkeyCacheHandler,
@@ -146,26 +146,6 @@ const MAX_INFLIGHT_BODY_BYTES = Math.max(
   parseInt(process.env.ADAPTER_K8S_MAX_INFLIGHT_BODY_BYTES ?? "", 10) || 104_857_600,
 );
 let inflightBodyBytes = 0;
-
-// N35: ONE cap for every image the optimizer buffers, whatever the source. There were two, and
-// they disagreed: the external fetch used MAX_BODY_BYTES (25 MiB, the REQUEST body cap) while the
-// loopback self-fetch used a local 20 MiB constant — so the same oversize source was a 413 or a
-// 25 MiB allocation depending on which side of `isAbsolute` it arrived on. Both bound the same
-// resource (one pod-memory buffer that sharp then decodes), so they are the same number.
-const MAX_IMAGE_BYTES = Math.max(
-  1,
-  parseInt(process.env.ADAPTER_K8S_MAX_IMAGE_BYTES ?? "", 10) || 20 * 1024 * 1024,
-);
-
-// N35: an ABSOLUTE deadline for the whole external-image fetch, redirect hops included. The
-// per-hop `{ timeout: 15_000 }` below is an IDLE timeout that every arriving byte resets, so a
-// host trickling one byte every 14 s pinned the socket, the growing `chunks[]` (up to the cap
-// above) and the client connection indefinitely — and ×4, because each redirect hop got a fresh
-// idle timer. Upstream's failure mode for a slow upstream is 504, which is what this maps to.
-const IMAGE_FETCH_DEADLINE_MS = Math.max(
-  1000,
-  parseInt(process.env.ADAPTER_K8S_IMAGE_FETCH_DEADLINE_MS ?? "", 10) || 15_000,
-);
 
 class BodyTooLargeError extends Error {
   constructor() {
@@ -246,7 +226,9 @@ async function readRequestBody(
         }
         chunks.push(buf);
       };
+      let ended = false;
       const onEnd = (): void => {
+        ended = true;
         cleanup();
         resolve();
       };
@@ -254,14 +236,21 @@ async function readRequestBody(
         cleanup();
         reject(err);
       };
+      const onClose = (): void => {
+        if (ended) return;
+        cleanup();
+        reject(new Error("request closed before body completed"));
+      };
       const cleanup = (): void => {
         stream.off("data", onData);
         stream.off("end", onEnd);
         stream.off("error", onError);
+        stream.off("close", onClose);
       };
       stream.on("data", onData);
       stream.once("end", onEnd);
       stream.once("error", onError);
+      stream.once("close", onClose);
     });
   } catch (err) {
     // Nothing is retained on a failed read — release immediately.
@@ -314,24 +303,7 @@ function observedCacheControls(args: unknown[], res: ServerResponse): string[] {
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
     if (!arg || typeof arg !== "object") continue;
-    if (Array.isArray(arg)) {
-      if (arg.length > 0 && !Array.isArray(arg[0])) {
-        // Flat form: even offsets are names, odd offsets are values.
-        for (let j = 0; j + 1 < arg.length; j += 2) {
-          if (String(arg[j]).toLowerCase() === "cache-control") found.push(String(arg[j + 1]));
-        }
-      } else {
-        for (const entry of arg as [unknown, unknown][]) {
-          if (String(entry[0]).toLowerCase() === "cache-control") found.push(String(entry[1]));
-        }
-      }
-    } else {
-      for (const [key, value] of Object.entries(arg as Record<string, unknown>)) {
-        if (key.toLowerCase() === "cache-control") {
-          found.push(Array.isArray(value) ? value.join(", ") : String(value));
-        }
-      }
-    }
+    found.push(...collectWriteHeadHeaderValues(arg, "cache-control"));
   }
   const fromMap = res.getHeader("cache-control");
   if (fromMap !== undefined) {
@@ -361,6 +333,46 @@ function methodNotAllowed(res: ServerResponse): void {
   res.end();
 }
 
+// S14/S41: the public fallback, build chunks and SSG data share one disk path.
+// A cold plain HEAD needs only stat. A conditional request can use the memoized
+// validator without opening the body. Cold small GETs reuse the bytes they hash.
+async function serveDiskAsset(
+  req: IncomingMessage,
+  res: ServerResponse,
+  filePath: string,
+  stat: { size: number; mtimeMs: number },
+  headers: Record<string, string | string[]>,
+): Promise<void> {
+  const condition = req.headers["if-none-match"];
+  let etag = headers.etag ?? getCachedStaticAssetEtag(filePath, stat);
+  let body: Buffer | undefined;
+  const cold = etag === undefined;
+  if (cold && (req.method !== "HEAD" || condition)) {
+    body = await readSmallAsset(filePath, stat);
+    etag =
+      getCachedStaticAssetEtag(filePath, stat) ??
+      (await staticAssetEtagForFileAsync(filePath, stat)) ??
+      undefined;
+  }
+  if (res.destroyed) return;
+  if (etag !== undefined) headers.etag = etag;
+  if (
+    condition?.trim() === "*" ||
+    (etag !== undefined && ifNoneMatchMatches(condition, String(etag)))
+  ) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  if (!cold && req.method !== "HEAD") body = await readSmallAsset(filePath, stat);
+  if (res.destroyed) return;
+  // N31: Node omits Content-Length on a bodyless HEAD unless we set it explicitly.
+  res.writeHead(200, { ...headers, "content-length": String(stat.size) });
+  if (req.method === "HEAD") res.end();
+  else if (body) res.end(body);
+  else pipeline(createReadStream(filePath), res, () => undefined);
+}
+
 // LAST-RESORT public/ file serving from disk. The canonical path for public files is the
 // static-assets manifest via dispatcher.dispatch (which merges the resolved routing
 // verdict — next.config headers() / middleware headers — over the adapter's mutable
@@ -370,18 +382,20 @@ function methodNotAllowed(res: ServerResponse): void {
 // of a 404. It applies the SAME resolved-header merge dispatch would have, then stamps
 // the CDN cache tag from the EFFECTIVE cache-control (mutable cacheable ⇒ tagged,
 // uncacheable ⇒ never — the final-Cache-Control rule).
-function servePublicFileFromDisk(
+async function servePublicFileFromDisk(
   req: IncomingMessage,
   res: ServerResponse,
   requestPathname: string,
   resolvedHeaders: Headers | undefined,
   buildId: string,
-): boolean {
+): Promise<boolean> {
   const decodedPathname = decodePublicPathname(requestPathname);
   const publicFile = decodedPathname
     ? resolveWithinRoot(path.join(process.cwd(), "public"), decodedPathname)
     : null;
-  if (!publicFile || !existsSync(publicFile) || statSync(publicFile).isDirectory()) {
+  if (!publicFile) return false;
+  const publicStat = statSync(publicFile, { throwIfNoEntry: false });
+  if (!publicStat?.isFile()) {
     return false;
   }
   // N31: GET/HEAD only, and the existence check comes FIRST so a write to a path with no public
@@ -393,12 +407,6 @@ function servePublicFileFromDisk(
     methodNotAllowed(res);
     return true;
   }
-  // S14: hash once per file per process, and only read the bytes when the digest is not
-  // already known — a conditional request (which these `max-age=0, must-revalidate` responses
-  // invite on essentially every client request) then costs a stat, not a full read plus a full
-  // SHA-1 of the body.
-  const publicStat = statSync(publicFile);
-  const etag = staticAssetEtagForFile(publicFile, publicStat, () => readFileSync(publicFile));
   let responseHeaders: Record<string, string | string[]> = {
     "content-type": getContentType(decodedPathname!),
     // N31: `next start` serves a public/ file `public, max-age=0` (measured), NOT a positive
@@ -409,7 +417,6 @@ function servePublicFileFromDisk(
     // with the manifest default in emit/static-assets.ts — the manifest is the canonical path
     // for public files and this disk serve is only the last resort for one it missed.
     "cache-control": "public, max-age=0, must-revalidate",
-    etag,
   };
   if (resolvedHeaders) {
     responseHeaders = mergeResolvedHeadersIntoHeadersArg(
@@ -421,28 +428,7 @@ function servePublicFileFromDisk(
     responseHeaders,
     cdnCacheTag(String(responseHeaders["cache-control"] ?? ""), buildId),
   );
-  const effectiveEtag = String(responseHeaders["etag"] ?? etag);
-  if (ifNoneMatchMatches(req.headers["if-none-match"], effectiveEtag)) {
-    res.writeHead(304, responseHeaders);
-    res.end();
-    return true;
-  }
-  // N31: Content-Length is REQUIRED for HEAD — see the same fix at the `_next/static` serve
-  // site and in sendImageResponse. Stamped last so it always describes the bytes we send.
-  responseHeaders["content-length"] = String(publicStat.size);
-  res.writeHead(200, responseHeaders);
-  // S14: HEAD needs no body at all, and a body large enough to matter is STREAMED rather than
-  // buffered — `readFileSync` held the whole file resident per concurrent request and blocked
-  // the event loop for the length of the read.
-  if (req.method === "HEAD") {
-    res.end();
-    return true;
-  }
-  if (publicStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-    pipeline(createReadStream(publicFile), res, () => undefined);
-    return true;
-  }
-  res.end(readFileSync(publicFile));
+  await serveDiskAsset(req, res, publicFile, publicStat, responseHeaders);
   return true;
 }
 
@@ -461,249 +447,6 @@ function isServerActionRequest(headers: Headers, method: string): boolean {
     contentType.startsWith("multipart/form-data") ||
     contentType.startsWith("application/x-www-form-urlencoded")
   );
-}
-
-// --- Image optimizer SSRF / path-traversal guards -------------------------------
-
-/**
- * S16 → S32 (AVAILABILITY). Admission control for `/_next/image`, taken BEFORE the source is
- * read rather than before the encode.
- *
- * S16 put a 4-slot semaphore in front of sharp, because `/_next/image` had no process-wide
- * budget at all and a single client can walk the whole variant space (every public image ×
- * every configured width × every Accept) without ever repeating a key, so nothing upstream
- * throttles it either. S32 is the correction to that fix: the source read/fetch happened FIRST
- * (`imageBuffer` was assigned before the acquire), so what S16 actually bounded was concurrent
- * *encodes* — resident source memory stayed bounded only by queue depth × MAX_IMAGE_BYTES,
- * every waiter parked on the semaphore holding its own full copy, with the 5 s shed deadline as
- * the only cap on how long. On a pod whose default memory limit is 512 MiB that is still an OOM
- * path, merely a slower one, and an OOMKill under traffic is read by the blue/green gate as a
- * healthy pod dying — an unauthenticated way to fail a deploy, not just to degrade one. Same
- * reasoning as the N34 request-body budget, and this budget is deliberately built in its shape.
- *
- * So admission now covers source acquisition AND encode as ONE gate — a queued request holds
- * nothing but its request state — with two knobs, because a slot count alone does not bound
- * bytes:
- *   • MAX_CONCURRENT_IMAGE_OPTIMIZATIONS — how many sources may be in flight at once, which is
- *     what bounds concurrent libvips working sets.
- *   • MAX_INFLIGHT_IMAGE_BYTES — a process-wide byte budget over those sources. Admission
- *     reserves the WORST CASE (MAX_IMAGE_BYTES), because the size of a source is unknowable
- *     before reading it, and trues the reservation down (or up) to the real size once the bytes
- *     are in hand. Without this knob the memory bound would be slots × MAX_IMAGE_BYTES
- *     (4 × 20 MiB by default) with no way to tighten it independently of concurrency.
- *
- * Still a semaphore, not a queue-forever: waiters have a deadline, and a request that cannot be
- * admitted in time is shed with 503 *before it has read anything*. The failure mode stays "some
- * image requests are refused under load" rather than "the pod OOMs and takes every route down
- * with it".
- *
- * One consequence of gating the read rather than the encode: the passthrough answers — allowed
- * SVG, BYPASS_TYPES, animated sources — now need admission too, where under S16 they were served
- * without ever touching the semaphore. That is the point rather than a side effect. They buffer
- * a full source exactly like an encoded one does, so they were the cheapest way to drive the
- * unbounded path; the cost is that a saturated pod can now shed a request `next start` would
- * answer, which is the same trade the encode semaphore already made.
- *
- * Admission is released when the optimization completes, NOT when the response finishes writing
- * (which is what the N34 body budget does, deliberately, for the request bodies it charges).
- * The difference is which resource is scarce: N34 holds a byte charge because the buffer it
- * charged for stays resident for the whole response, whereas holding a CONCURRENCY slot across
- * the response write would let four slow readers pin the entire optimizer while holding no
- * source memory at all. What outlives release here is the encoded derivative, a fraction of the
- * source it came from.
- */
-const MAX_CONCURRENT_IMAGE_OPTIMIZATIONS = Math.max(
-  1,
-  parseInt(process.env.ADAPTER_K8S_MAX_CONCURRENT_IMAGE_OPTIMIZATIONS ?? "", 10) || 4,
-);
-// The budget can never be smaller than one maximal source, or a single legitimate request could
-// never be admitted at all (the same floor MAX_INFLIGHT_BODY_BYTES applies to MAX_BODY_BYTES).
-const MAX_INFLIGHT_IMAGE_BYTES = Math.max(
-  MAX_IMAGE_BYTES,
-  parseInt(process.env.ADAPTER_K8S_MAX_INFLIGHT_IMAGE_BYTES ?? "", 10) || 67_108_864, // 64 MiB
-);
-const IMAGE_ADMISSION_DEADLINE_MS = Math.max(
-  1,
-  parseInt(process.env.ADAPTER_K8S_IMAGE_ADMISSION_DEADLINE_MS ?? "", 10) || 5_000,
-);
-let activeImageOptimizations = 0;
-let reservedImageBytes = 0;
-const imageAdmissionWaiters: Array<() => void> = [];
-// Counters, not gauges: the shed count is the signal that the pod is refusing image work, and
-// the join count is what proves the single-flight below is actually collapsing duplicates. Both
-// are read by tests (asserting on admission accounting is reliable where heap assertions are
-// not) and both are cheap enough to keep in production.
-let admittedImageOptimizations = 0;
-let shedImageOptimizations = 0;
-let joinedImageOptimizations = 0;
-
-interface ImageAdmission {
-  /**
-   * Replace this admission's worst-case reservation with the number of source bytes actually
-   * held. Called as soon as the source is in hand. Every external, self-fetch and local-file path
-   * is now capped before or while it reads, so this can only reduce the worst-case reservation.
-   */
-  settleSourceBytes(bytes: number): void;
-  release(): void;
-}
-
-// Admit from the head, and stop at the first waiter that does not fit rather than scanning past
-// it for one that does: strict FIFO is what keeps a request for a large source from being
-// starved indefinitely by a stream of small ones. Called on every release AND on every true-up,
-// since a true-up can free budget without freeing a slot.
-function pumpImageAdmissionQueue(): void {
-  while (
-    imageAdmissionWaiters.length > 0 &&
-    activeImageOptimizations < MAX_CONCURRENT_IMAGE_OPTIMIZATIONS &&
-    reservedImageBytes + MAX_IMAGE_BYTES <= MAX_INFLIGHT_IMAGE_BYTES
-  ) {
-    imageAdmissionWaiters.shift()!();
-  }
-}
-
-function grantImageAdmission(): ImageAdmission {
-  activeImageOptimizations++;
-  admittedImageOptimizations++;
-  let charged = MAX_IMAGE_BYTES;
-  reservedImageBytes += charged;
-  let released = false;
-  return {
-    settleSourceBytes(bytes: number): void {
-      if (released) return;
-      reservedImageBytes += bytes - charged;
-      charged = bytes;
-      pumpImageAdmissionQueue();
-    },
-    release(): void {
-      if (released) return;
-      released = true;
-      activeImageOptimizations--;
-      reservedImageBytes -= charged;
-      pumpImageAdmissionQueue();
-    },
-  };
-}
-
-async function acquireImageAdmission(): Promise<ImageAdmission | null> {
-  if (
-    imageAdmissionWaiters.length === 0 &&
-    activeImageOptimizations < MAX_CONCURRENT_IMAGE_OPTIMIZATIONS &&
-    reservedImageBytes + MAX_IMAGE_BYTES <= MAX_INFLIGHT_IMAGE_BYTES
-  ) {
-    return grantImageAdmission();
-  }
-  return new Promise<ImageAdmission | null>((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      const idx = imageAdmissionWaiters.indexOf(admit);
-      if (idx !== -1) imageAdmissionWaiters.splice(idx, 1);
-      shedImageOptimizations++;
-      resolve(null);
-    }, IMAGE_ADMISSION_DEADLINE_MS);
-    timer.unref?.();
-    function admit(): void {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(grantImageAdmission());
-    }
-    imageAdmissionWaiters.push(admit);
-  });
-}
-
-/**
- * What one unit of shared optimizer work produces. It is a VALUE rather than a write to `res`
- * because S32(b) lets N requests share it: everything that depends on the individual request
- * (If-None-Match → 304, HEAD, and the error body) is applied by each caller afterwards.
- */
-type ImageOptimizationOutcome =
-  | {
-      kind: "image";
-      image: OptimizedImage;
-      isStatic: boolean;
-      cacheStatus?: "MISS" | "HIT" | "STALE";
-    }
-  | { kind: "error"; status: number; body: string };
-
-/**
- * S32(b). Single-flight on a PRE-I/O key, so concurrent identical requests share one fetch and
- * one encode instead of N of each.
- *
- * The key is the request shape known before any I/O: normalized `?url=`, width, quality and the
- * NEGOTIATED output mime. Deliberately not source identity (ETag/Last-Modified/final redirected
- * URL): those are known only after fetching — they are unavailable before that read — so a key
- * built from them cannot dedupe the fetch, which is the expensive half. It is upstream's model
- * too: `ImageOptimizerCache.getCacheKey` is URL-based and uses source validators as
- * *revalidation* metadata, not as key material.
- *
- * Sharing is safe because the work is client-independent by construction: the local branch reads
- * from disk, and a middleware-covered or route-served source is self-fetched over loopback with
- * NONE of the client's headers (see the self-fetch below), so two clients requesting the same
- * key already received byte-identical output before this existed. The window is only the
- * in-flight one — nothing is retained after the promise settles, so a source that changes
- * between requests behaves exactly as it did.
- */
-const inflightImageOptimizations = new Map<string, Promise<ImageOptimizationOutcome>>();
-
-function runOrJoinImageOptimization(
-  key: string,
-  run: () => Promise<ImageOptimizationOutcome>,
-): Promise<ImageOptimizationOutcome> {
-  const joined = inflightImageOptimizations.get(key);
-  if (joined) {
-    joinedImageOptimizations++;
-    return joined;
-  }
-  // The map entry is cleared on BOTH outcomes, so a rejection cannot poison the key for the
-  // life of the process: the next request re-runs the work. Every waiter awaits this same
-  // promise, which is also why a rejection here is never an unhandled one.
-  const started = run().finally(() => {
-    inflightImageOptimizations.delete(key);
-  });
-  inflightImageOptimizations.set(key, started);
-  return started;
-}
-
-/**
- * The S32 admission/single-flight accounting, exported for tests. Asserting on this is the
- * reliable way to pin a memory bound — a heap assertion is flaky, and a test that only counted
- * encodes would pass while a duplicated FETCH (the expensive half) went unnoticed.
- */
-export function imageOptimizerAdmissionStats(): {
-  active: number;
-  queued: number;
-  reservedBytes: number;
-  admitted: number;
-  shed: number;
-  joined: number;
-  inflightKeys: number;
-} {
-  return {
-    active: activeImageOptimizations,
-    queued: imageAdmissionWaiters.length,
-    reservedBytes: reservedImageBytes,
-    admitted: admittedImageOptimizations,
-    shed: shedImageOptimizations,
-    joined: joinedImageOptimizations,
-    inflightKeys: inflightImageOptimizations.size,
-  };
-}
-
-/**
- * S26. Origin + pathname only, with a marker when a query string was dropped. Keeps the log
- * useful for debugging (which source failed) without printing credentials or letting a decoded
- * newline forge a log line.
- */
-export function redactImageUrlForLog(url: string): string {
-  try {
-    const parsed = new URL(url, "http://n");
-    const base = url.startsWith("/") ? parsed.pathname : `${parsed.origin}${parsed.pathname}`;
-    return parsed.search ? `${base}?<redacted>` : base;
-  } catch {
-    return "<unparseable url>";
-  }
 }
 
 // True when the app has a classic incremental cacheHandler registered (next.config.cacheHandler).
@@ -773,6 +516,7 @@ function hasRegisteredCacheHandler(distDir: string): boolean {
  * 404 stays a 404 rather than becoming an error.
  */
 function resolveWithinRoot(root: string, relPath: string): string | null {
+  if (relPath.includes("\0")) return null;
   const rel = relPath.startsWith("/") ? relPath : `/${relPath}`;
   const resolved = path.resolve(root, `.${rel}`);
   if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
@@ -786,432 +530,6 @@ function resolveWithinRoot(root: string, relPath: string): string | null {
   }
   return resolved;
 }
-
-function isPrivateIPv4(ip: string): boolean {
-  const parts = ip.split(".").map((p) => parseInt(p, 10));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-  const a = parts[0] ?? 0;
-  const b = parts[1] ?? 0;
-  const c = parts[2] ?? 0;
-  const d = parts[3] ?? 0;
-
-  // SECURITY: this is a GLOBAL-address allow policy, despite the historical function name.
-  // Keep it aligned with the IANA IPv4 Special-Purpose Address Registry (checked 2026-07-30),
-  // not just the familiar RFC1918 ranges. The image fetcher uses this one predicate for URL
-  // literals, DNS preflight, redirect hops and the socket-pinned lookup; an omission therefore
-  // becomes an SSRF route in all four places. More-specific globally reachable assignments
-  // inside 192.0.0.0/24 are the only exceptions to that parent block.
-  if (a === 0) return true; // 0.0.0.0/8 "this host"
-  if (a === 10) return true; // 10/8 private
-  if (a === 127) return true; // loopback
-  if (a === 169 && b === 254) return true; // link-local incl. 169.254.169.254 metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
-  if (a === 192 && b === 0 && c === 0) {
-    if (d === 9 || d === 10) return false; // PCP/TURN anycast: globally reachable
-    return true; // IETF protocol assignments, otherwise non-global
-  }
-  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
-  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay anycast
-  if (a === 192 && b === 168) return true; // 192.168/16
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18/15
-  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
-  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-/**
- * S23 (SECURITY). Classify an IPv6 address by PARSING it, not by matching prefixes.
- *
- * The previous version tested string prefixes and recognized an IPv4-mapped address only in
- * its DOTTED form (`^::ffff:(\d+\.\d+\.\d+\.\d+)$`). Three gaps followed:
- *  - the WHATWG URL parser NORMALIZES `[::ffff:169.254.169.254]` to the HEX form
- *    `::ffff:a9fe:a9fe`, so that branch was dead on anything that came through a URL;
- *  - `fe80` matched by prefix missed the rest of `fe80::/10` (`fe90::1` read as public);
- *  - IPv4-compatible (`::a.b.c.d`) and NAT64 (`64:ff9b::/96`) were unclassified — the latter
- *    is the one that actually routes on a cluster with DNS64/NAT64, no bracket-stripping
- *    needed.
- *
- * Not exploitable as it stood — IPv6 literals die earlier because `URL.hostname` keeps the
- * brackets and `dns.lookup("[…]")` fails, and glibc renders IPv4-mapped DNS answers dotted,
- * which the old regex did catch. Both of those are accidents of layers this function does not
- * control (Node's own `urlToHttpOptions` strips exactly those brackets), which is precisely
- * why the predicate should not depend on them.
- */
-function parseIPv6(ip: string): number[] | null {
-  let addr = ip.toLowerCase();
-  const zone = addr.indexOf("%");
-  if (zone !== -1) addr = addr.slice(0, zone);
-  // A trailing dotted quad (`::ffff:1.2.3.4`, `::1.2.3.4`) contributes the low 32 bits.
-  let tail: number[] = [];
-  const dotted = addr.match(/:((?:\d{1,3}\.){3}\d{1,3})$/);
-  if (dotted?.[1]) {
-    const octets = dotted[1].split(".").map((o) => Number(o));
-    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
-    tail = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
-    addr = addr.slice(0, addr.length - dotted[1].length) + "0:0";
-  }
-  const halves = addr.split("::");
-  if (halves.length > 2) return null;
-  const toGroups = (part: string): number[] | null => {
-    if (part === "") return [];
-    const out: number[] = [];
-    for (const g of part.split(":")) {
-      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-      out.push(parseInt(g, 16));
-    }
-    return out;
-  };
-  const head = toGroups(halves[0] ?? "");
-  const rest = halves.length === 2 ? toGroups(halves[1] ?? "") : null;
-  if (!head || (halves.length === 2 && !rest)) return null;
-  let groups: number[];
-  if (halves.length === 2) {
-    const fill = 8 - head.length - rest!.length;
-    if (fill < 0) return null;
-    groups = [...head, ...Array.from({ length: fill }, () => 0), ...rest!];
-  } else {
-    groups = head;
-  }
-  if (groups.length !== 8) return null;
-  if (tail.length === 2) {
-    groups[6] = tail[0]!;
-    groups[7] = tail[1]!;
-  }
-  return groups;
-}
-
-function isPrivateIPv6(ip: string): boolean {
-  const g = parseIPv6(ip);
-  if (!g) return true; // unparseable → unsafe
-  const isZero = (upto: number): boolean => g.slice(0, upto).every((x) => x === 0);
-  // Loopback ::1 and unspecified ::
-  if (isZero(7) && (g[7] === 1 || g[7] === 0)) return true;
-  // IPv4-mapped ::ffff:a.b.c.d — in EITHER spelling, since both parse to the same groups.
-  if (isZero(5) && g[5] === 0xffff) {
-    return isPrivateIPv4(ipv4FromGroups(g));
-  }
-  // IPv4-compatible ::a.b.c.d (deprecated, but classify rather than guess).
-  if (isZero(6) && (g[6] !== 0 || g[7] !== 0)) {
-    return isPrivateIPv4(ipv4FromGroups(g));
-  }
-  // NAT64 well-known prefix 64:ff9b::/96 — routes to the embedded IPv4 wherever a NAT64
-  // gateway exists, which includes IPv6-only GKE clusters using DNS64.
-  if (g[0] === 0x0064 && g[1] === 0xff9b && isZeroRange(g, 2, 6)) {
-    return isPrivateIPv4(ipv4FromGroups(g));
-  }
-  // The local-use NAT64 prefix is explicitly not globally reachable.
-  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true;
-  // 6to4 2002::/16 embeds an IPv4 address in the next 32 bits.
-  if (g[0] === 0x2002) {
-    return isPrivateIPv4(`${g[1]! >> 8}.${g[1]! & 0xff}.${g[2]! >> 8}.${g[2]! & 0xff}`);
-  }
-
-  // SECURITY: default-deny IPv6 space outside the currently allocated global-unicast 2000::/3
-  // block. This covers unspecified/reserved, discard-only, unique-local, site/link-local and
-  // multicast space without betting the SSRF boundary on a familiar-prefix shortlist.
-  if ((g[0]! & 0xe000) !== 0x2000) return true;
-
-  // IANA's 2001::/23 protocol-assignment parent is non-global unless a more-specific registry
-  // entry says otherwise. Keep those public anycast/protocol exceptions explicit so a new
-  // special-purpose assignment fails closed until this table is reviewed.
-  if (g[0] === 0x2001 && (g[1]! & 0xfe00) === 0) {
-    const exactAnycast =
-      g[1] === 0x0001 &&
-      isZeroRange(g, 2, 7) &&
-      (g[7] === 0x0001 || g[7] === 0x0002 || g[7] === 0x0003);
-    const globallyReachableProtocolAssignment =
-      g[1] === 0x0003 ||
-      (g[1] === 0x0004 && g[2] === 0x0112) ||
-      (g[1]! & 0xfff0) === 0x0020 ||
-      (g[1]! & 0xfff0) === 0x0030;
-    if (!exactAnycast && !globallyReachableProtocolAssignment) return true;
-  }
-
-  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // documentation
-  if (g[0] === 0x3fff && (g[1]! & 0xf000) === 0) return true; // documentation 3fff::/20
-  return false;
-}
-
-/**
- * Exported for tests. The historical name is retained to avoid churn, but `true` means
- * non-global/special-purpose, not only RFC1918 private space.
- */
-export function isPrivateAddress(ip: string): boolean {
-  const kind = isIP(ip);
-  if (kind === 4) return isPrivateIPv4(ip);
-  if (kind === 6) return isPrivateIPv6(ip);
-  return true; // unparseable → treat as unsafe
-}
-
-function ipv4FromGroups(g: number[]): string {
-  return `${g[6]! >> 8}.${g[6]! & 0xff}.${g[7]! >> 8}.${g[7]! & 0xff}`;
-}
-
-function isZeroRange(g: number[], from: number, to: number): boolean {
-  for (let i = from; i < to; i++) if (g[i] !== 0) return false;
-  return true;
-}
-
-async function hostResolvesToPublicOnly(hostname: string): Promise<boolean> {
-  // S23: `URL.hostname` keeps the brackets on an IPv6 literal, and Node's own
-  // urlToHttpOptions strips them before connecting — so strip them HERE too and classify the
-  // address, rather than relying on `dns.lookup("[…]")` happening to fail.
-  const bare =
-    hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
-  if (isIP(bare)) return !isPrivateAddress(bare);
-  try {
-    const records = await dns.lookup(bare, { all: true });
-    if (records.length === 0) return false;
-    return records.every((r) => !isPrivateAddress(r.address));
-  } catch {
-    return false;
-  }
-}
-
-// `next start` sends NO Content-Type on ANY /_next/image error — next-server answers the
-// validateParams 400 with `res.body(msg).send()` and every ImageError through the same
-// path, so the wire is `400 Bad Request` + `Transfer-Encoding: chunked` + the body and
-// nothing else (measured with curl against `next start` 2026-07-25). The adapter used to
-// stamp `content-type: text/plain` on all of them.
-//
-// Dropping it is safe HERE and only here because every body routed through this helper is a
-// FIXED string: the three error paths that used to interpolate the request's own `?url=`
-// value (`Image not found: <url>`, `Failed to fetch external image: <url>`, and the
-// unbounded 3 kB echo the missing length cap allowed) were replaced with upstream's
-// non-reflecting wording in the same pass. Do not reintroduce request-controlled text in an
-// error body without also restoring a Content-Type.
-function sendImageError(res: ServerResponse, status: number, body: string): void {
-  res.writeHead(status, {});
-  res.end(body);
-}
-
-// Fetch an external image while following redirects MANUALLY, re-validating every hop
-// against the allowlist and the public-address check. `fetch`'s default redirect:"follow"
-// would let an allowlisted host 302 to an internal/metadata address, bypassing the SSRF
-// guards — so we intercept each Location and re-run the same checks before following it.
-type FetchedImage = {
-  ok: boolean;
-  status: number;
-  contentType: string;
-  // The upstream's own Cache-Control. Next raises the optimizer response's max-age to the
-  // upstream's when it is longer than images.minimumCacheTTL, so it has to travel back.
-  cacheControl: string | null;
-  etag: string | null;
-  body: Buffer;
-};
-
-// Why a discriminated KIND rather than the human string this used to return: the string was
-// interpolated straight into the 400 body (`Bad Request: image fetch timed out`), which both
-// leaked an internal reason to the client and made every upstream failure a 400 where
-// `next start` distinguishes 400 / 413 / 504 / 508 / the upstream's own status. The kind is
-// mapped to (status, upstream body) at the one call site; the reason is logged, not sent.
-type ImageFetchErrorKind =
-  | "not-allowed"
-  | "timed-out"
-  | "too-many-redirects"
-  | "too-large"
-  | "fetch-failed"
-  | "redirect-without-location";
-
-// A DNS lookup that ONLY yields public addresses. Passed to http(s).request so
-// the address the socket actually connects to is the one we validated — closing
-// the TOCTOU/DNS-rebind window where a separate validation lookup could return
-// a public IP while the connection lookup returns a private/link-local one.
-function pinnedPublicLookup(
-  hostname: string,
-  options: import("node:dns").LookupOptions,
-  callback: (
-    err: NodeJS.ErrnoException | null,
-    address: string | import("node:dns").LookupAddress[],
-    family?: number,
-  ) => void,
-): void {
-  dns
-    .lookup(hostname, { all: true })
-    .then((records) => {
-      const publicRecords = records.filter((r) => !isPrivateAddress(r.address));
-      if (publicRecords.length === 0) {
-        callback(
-          Object.assign(new Error("host resolves to non-public address"), { code: "EAI_FAIL" }),
-          "",
-          undefined,
-        );
-        return;
-      }
-      if (options.all) {
-        callback(null, publicRecords, undefined);
-      } else {
-        const first = publicRecords[0]!;
-        callback(null, first.address, first.family);
-      }
-    })
-    .catch((err) => callback(err as NodeJS.ErrnoException, "", undefined));
-}
-
-// Fetch an allowlisted external image with SSRF protections: allowlist check,
-// public-only pinned DNS, manual redirect re-validation, and a hard byte cap so
-// a hostile origin can't stream an unbounded body into pod memory.
-async function fetchExternalImageSafely(
-  initial: URL,
-  config: ImageConfig,
-  isAllowed: (target: URL) => boolean,
-): Promise<FetchedImage | { error: ImageFetchErrorKind }> {
-  const maxRedirects = config.maximumRedirects;
-  const { request: httpsRequest } = await import("node:https");
-  const { request: httpRequest2 } = await import("node:http");
-  let target = initial;
-  // N35: one absolute deadline for the WHOLE fetch, redirect chain included (see
-  // IMAGE_FETCH_DEADLINE_MS). Every wait below is bounded by whatever is left of it.
-  const deadline = Date.now() + IMAGE_FETCH_DEADLINE_MS;
-
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    if (Date.now() >= deadline) return { error: "timed-out" };
-    if (!isAllowed(target)) return { error: "not-allowed" };
-    if (target.protocol !== "https:" && target.protocol !== "http:") {
-      return { error: "not-allowed" };
-    }
-    // Pre-check keeps a fast, clear rejection; the pinned lookup below is the
-    // actual guarantee for the connection that happens.
-    // S16: inside the deadline. This await sat OUTSIDE it, so c-ares retry time against an
-    // allowlisted domain with dead nameservers added unbounded latency per hop on top of
-    // IMAGE_FETCH_DEADLINE_MS — the one wait in this function the "one absolute deadline for
-    // the WHOLE fetch" comment did not actually cover.
-    const dnsVerdict =
-      config.dangerouslyAllowLocalIP ||
-      (await Promise.race([
-        hostResolvesToPublicOnly(target.hostname),
-        new Promise<"deadline">((resolve) =>
-          setTimeout(() => resolve("deadline"), Math.max(0, deadline - Date.now())).unref?.(),
-        ),
-      ]));
-    if (dnsVerdict === "deadline") return { error: "timed-out" };
-    if (!dnsVerdict) {
-      return { error: "not-allowed" };
-    }
-
-    const request = target.protocol === "https:" ? httpsRequest : httpRequest2;
-    const result = await new Promise<
-      FetchedImage | { error: ImageFetchErrorKind } | { redirect: string }
-    >((resolve) => {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        resolve({ error: "timed-out" });
-        return;
-      }
-      const req = request(
-        target.toString(),
-        // The idle timeout is KEPT as well — it is the cheaper signal for a dead peer — but it
-        // is now capped by whatever remains of the absolute deadline, so it can never outlive it.
-        {
-          lookup: config.dangerouslyAllowLocalIP ? undefined : pinnedPublicLookup,
-          timeout: Math.min(15_000, remaining),
-        },
-        (imgRes) => {
-          const status = imgRes.statusCode ?? 502;
-          if (status >= 300 && status < 400) {
-            const location = imgRes.headers.location;
-            // Discarded bodies must close before this hop releases its deadline.
-            // Draining would let a streaming redirect outlive image admission.
-            imgRes.destroy();
-            if (!location) return settle({ error: "redirect-without-location" });
-            return settle({ redirect: location });
-          }
-          const chunks: Buffer[] = [];
-          let total = 0;
-          imgRes.on("data", (c: Buffer) => {
-            total += c.length;
-            if (total > Math.min(MAX_IMAGE_BYTES, config.maximumResponseBody)) {
-              imgRes.destroy();
-              settle({ error: "too-large" });
-              return;
-            }
-            chunks.push(c);
-          });
-          imgRes.on("end", () =>
-            settle({
-              ok: status >= 200 && status < 300,
-              status,
-              contentType: imgRes.headers["content-type"] ?? "image/jpeg",
-              cacheControl: imgRes.headers["cache-control"] ?? null,
-              etag: imgRes.headers.etag ?? null,
-              body: Buffer.concat(chunks),
-            }),
-          );
-          imgRes.on("error", () => settle({ error: "fetch-failed" }));
-        },
-      );
-      // The absolute deadline fires regardless of how much the peer is trickling: destroy the
-      // socket (which also stops `chunks` growing) and report the timeout once.
-      const deadlineTimer = setTimeout(() => {
-        req.destroy();
-        settle({ error: "timed-out" });
-      }, remaining);
-      // `deadlineTimer.unref` keeps a pending fetch from holding the event loop open in tests.
-      deadlineTimer.unref?.();
-      let settled = false;
-      function settle(
-        value: FetchedImage | { error: ImageFetchErrorKind } | { redirect: string },
-      ): void {
-        if (settled) return;
-        settled = true;
-        clearTimeout(deadlineTimer);
-        resolve(value);
-      }
-      req.on("timeout", () => {
-        req.destroy();
-        settle({ error: "timed-out" });
-      });
-      req.on("error", () => settle({ error: "fetch-failed" }));
-      req.end();
-    });
-
-    if ("redirect" in result) {
-      if (hop === maxRedirects) return { error: "too-many-redirects" };
-      try {
-        target = new URL(result.redirect, target);
-      } catch {
-        // Upstream's guard is `URL.canParse(location, href)`; an unparseable Location makes
-        // it fall through to the `!res.ok` branch, i.e. the same "upstream response is
-        // invalid" verdict a missing Location gets.
-        return { error: "redirect-without-location" };
-      }
-      continue; // re-validate the new target at the top of the loop
-    }
-    return result;
-  }
-  return { error: "too-many-redirects" };
-}
-
-// Upstream's status + body for each way an external fetch can fail
-// (`fetchExternalImage`, measured where reachable — e.g. an allowlisted host answering 404
-// gives `404 "url" parameter is valid but upstream response is invalid`, and a private-IP
-// target gives `400 "url" parameter is not allowed`). ImageError coerces any status < 400
-// to 500, which is why a redirect with an unusable Location lands on 500.
-const IMAGE_FETCH_ERROR_RESPONSE: Record<ImageFetchErrorKind, { status: number; body: string }> = {
-  "not-allowed": { status: 400, body: '"url" parameter is not allowed' },
-  "timed-out": {
-    status: 504,
-    body: '"url" parameter is valid but upstream response timed out',
-  },
-  "too-many-redirects": {
-    status: 508,
-    body: '"url" parameter is valid but upstream response is invalid',
-  },
-  "too-large": {
-    status: 413,
-    body: '"url" parameter is valid but upstream response is invalid',
-  },
-  "fetch-failed": {
-    status: 500,
-    body: '"url" parameter is valid but upstream response is invalid',
-  },
-  "redirect-without-location": {
-    status: 500,
-    body: '"url" parameter is valid but upstream response is invalid',
-  },
-};
 
 // middleware-manifest.json keys app-router edge functions by their SOURCE page path,
 // which KEEPS route groups and parallel-route slots — `app/(group)/twitter-image.tsx`
@@ -1325,6 +643,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   }
 
   const port = parseInt(process.env.PORT ?? "3000", 10);
+  // Updated from `server.start()` when PORT=0 so internal loopback fetches (e.g. /_next/image)
+  // dial the actual kernel-assigned listening port rather than port 0.
+  let boundPort = port;
   const releaseName = process.env.RELEASE_NAME ?? "nextjs";
   const configDir = process.env.CONFIG_DIR ?? "/config";
 
@@ -1386,13 +707,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const staticManifestCovers = (pathname: string): boolean =>
     staticAssetIndex.findRoute([pathname]) !== undefined;
 
-  // Allowlist for external /_next/image sources (SSRF guard).
-  const imageProjectDir = process.cwd();
-  const imageRuntime = createImageOptimizer(imageProjectDir, distDir);
-  const imageConfig = imageRuntime.config.images;
-  let imageCache: ReturnType<typeof createImageCache> | undefined;
-  const imageCacheWork = new Set<Promise<unknown>>();
-
   // A path-based assetPrefix (e.g. "/assets") prefixes `_next/static` URLs; strip it so those
   // requests are served/404'd like un-prefixed ones. (URL assetPrefixes point at a separate host,
   // so those requests never reach the pool.)
@@ -1426,7 +740,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // 404, mirroring `next start` — our loopback handler invocation doesn't
   // reproduce that check on its own.
   const prerenderManifestPath = path.join(distDir, "prerender-manifest.json");
-  const strictDynamicRoutes: { pageRegex: RegExp }[] = [];
+  const strictDynamicRoutes: { template: string; pageRegex: RegExp }[] = [];
   const runtimeStaticTemplates = new Set<string>();
   const prerenderedPaths = new Set<string>();
   // Only this image can supply the ID for its redacted routes. The process may have
@@ -1462,6 +776,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       )) {
         if (route.fallback === false && typeof route.routeRegex === "string") {
           strictDynamicRoutes.push({
+            template,
             pageRegex: new RegExp(route.routeRegex),
           });
         }
@@ -1887,7 +1202,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
 
   const internalSecret = process.env.INTERNAL_HEADER_SECRET || undefined;
   routingManifest.pathnames = [
-    ...new Set([...routingManifest.pathnames, ...collectPublicPathnames(process.cwd())]),
+    ...new Set([
+      ...routingManifest.pathnames,
+      ...collectPublicPathnames(process.cwd()).map(
+        (name) => (routingManifest.basePath ?? "") + name,
+      ),
+    ]),
   ].sort();
   const resolver = createLocalResolver(
     routingManifest,
@@ -1896,6 +1216,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     getCloneableBody,
     middlewareMatchers,
   );
+  const imageHandler = createImageRequestHandler({
+    projectDir: process.cwd(),
+    distDir,
+    buildId,
+    basePath: routingManifest.basePath ?? "",
+    routingManifest,
+    hasMiddleware: Boolean(middlewareModule || edgeMiddlewareRunner),
+    middlewareMatchers,
+    getBoundPort: () => boundPort,
+    resolveWithinRoot,
+  });
   const appRequire = createRequire(path.join(process.cwd(), "package.json"));
   const pinnedWebSocket = appRequire("next/dist/compiled/ws") as {
     extension?: { parse?: (value: string) => unknown };
@@ -2012,6 +1343,22 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     i18nLocales: (routingManifest.i18n as { locales?: string[] } | null)?.locales ?? [],
     rscConfig: poolRscConfig,
   });
+  const actionWorkers = new Map<string, Set<string>>();
+  const referencesPath = path.join(distDir, "server/server-reference-manifest.json");
+  if (strictDynamicRoutes.length && existsSync(referencesPath)) {
+    const references = JSON.parse(readFileSync(referencesPath, "utf8")) as {
+      node?: Record<string, { workers?: Record<string, unknown> }>;
+    };
+    const { normalizeAppPath } = appRequire("next/dist/shared/lib/router/utils/app-paths") as {
+      normalizeAppPath: (p: string) => string;
+    };
+    for (const [id, entry] of Object.entries(references.node ?? {})) {
+      const templates = Object.keys(entry.workers ?? {})
+        .map((worker) => normalizeAppPath(worker.replace(/^app\//, "/")))
+        .filter((t) => t.includes("["));
+      if (templates.length) actionWorkers.set(id, new Set(templates));
+    }
+  }
   const dispatcher = createDispatcher({
     handlerLoader,
     poolName,
@@ -2023,8 +1370,16 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     pprRoutes: routingManifest.pprRoutes,
     pprCapableRoutes: routingManifest.pprCapableRoutes,
     rscConfig: poolRscConfig,
+    externalRewritePolicy: {
+      mode: "external-rewrite",
+      blockPrivateAddresses: routingManifest.externalRewrites?.blockPrivateAddresses === true,
+      allowLoopback:
+        routingManifest.externalRewrites?.allowLoopback === true ||
+        process.env.ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK === "1",
+    },
     outputIds: Object.keys(poolManifest.outputs),
     strictDynamicRoutes,
+    actionWorkers,
     runtimeStaticTemplates,
     prerenderedPaths,
     // Next's OWN build id (manifest) — clients build /_next/data URLs from the id Next
@@ -2157,15 +1512,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // The decision to actually RUN middleware is not made here — it belongs to resolve(), which
     // evaluates the conditions per request as `next start` does. See routing-common.ts
     // (matchesMiddleware vs middlewareMayCoverPath).
-    const middlewareMayCover =
-      !!(middlewareModule || edgeMiddlewareRunner) &&
-      middlewareMayCoverPath(middlewareMatchers, url);
-
     // A path-based assetPrefix (e.g. "/assets") prefixes `_next/static` URLs; strip it so those
     // requests are served/404'd like un-prefixed ones. (URL assetPrefixes point at a separate host,
     // so those requests never reach the pool.) Computed here rather than at the serve site because
-    // the PPR verdict below has to know whether this request is a filesystem serve at all.
+    // both middlewareMayCoverPath (i18n) and the PPR verdict below need basePath.
     const basePath = routingManifest.basePath ?? "";
+    const middlewareMayCover =
+      !!(middlewareModule || edgeMiddlewareRunner) &&
+      middlewareMayCoverPath(middlewareMatchers, url, {
+        i18n: routingManifest.i18n,
+        basePath,
+        trailingSlash: routingManifest.trailingSlash,
+      });
     const staticPathname =
       assetPrefix && url.pathname.startsWith(assetPrefix + "/_next/static/")
         ? url.pathname.slice(assetPrefix.length)
@@ -2232,8 +1590,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // writeHead time — every response write happens after the owning phase populated it.
     let appCacheControl: string | null = extResolvedHeaders?.get("cache-control") ?? null;
 
-    // Force the CDN caching verdict for three kinds of request (anything else keeps its origin
+    // Force the CDN caching verdict for four kinds of request (anything else keeps its origin
     // Cache-Control):
+    //   • Verified preview and revalidation renders must not populate shared caches.
     //   • PPR routes stream a per-request dynamic resume onto the shell, so the response must
     //     never be edge-cached — `no-store`. Chunked encoding alone does NOT stop Cloud CDN
     //     from caching (proven), so this override is required. N30: the verdict is computed
@@ -2277,15 +1636,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       req.headers["x-nextjs-ppr"] === "1" ||
       (typeof extPprOutputId === "string" && isLocallyKnownPprRoute(extPprOutputId)) ||
       (!servedAsPlainAsset && isLocallyKnownPprRoute(url.pathname));
-    let forcedCacheControl = forcedCdnCacheControl({
-      isPprRoute,
-      // S2: path-only. A conditionally-covered route must be treated as covered here —
-      // the cache entry this decides is shared across requests whose has/missing verdicts
-      // differ, and the cache key cannot partition on a cookie.
-      middlewareCovers: middlewareMayCover,
-      emulateNextServer,
-      rscHeadersUnvalidated,
-    });
+    const previewRequest = isVerifiedPreviewRequest(req);
+    let forcedCacheControl: ReturnType<typeof forcedCdnCacheControl> = previewRequest
+      ? "no-store"
+      : forcedCdnCacheControl({
+          isPprRoute,
+          // S2: path-only. A conditionally-covered route must be treated as covered here —
+          // the cache entry this decides is shared across requests whose has/missing verdicts
+          // differ, and the cache key cannot partition on a cookie.
+          middlewareCovers: middlewareMayCover,
+          emulateNextServer,
+          rscHeadersUnvalidated,
+        });
     if (forcedCacheControl || middlewareModule || edgeMiddlewareRunner) {
       const originalWriteHead = res.writeHead.bind(res);
       // Cache-control values seen BEFORE a later wrapper rewrote the headers argument.
@@ -2322,34 +1684,45 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           for (let i = 1; i < args.length; i++) {
             const arg = args[i];
             if (arg && typeof arg === "object") {
-              args[i] = filterWriteHeadHeadersArg(
-                arg,
-                (name) => name.toLowerCase() === "cache-tag",
-              );
+              args[i] = filterWriteHeadHeadersArg(arg, (name) => {
+                const lower = name.toLowerCase();
+                return (
+                  lower === "cache-tag" ||
+                  (SHARED_CACHE_ALTERNATE_HEADERS as readonly string[]).includes(lower)
+                );
+              });
             }
           }
           res.removeHeader("cache-tag");
+          for (const alt of SHARED_CACHE_ALTERNATE_HEADERS) res.removeHeader(alt);
           res.setHeader("cache-control", appCacheControl!);
           const reconciledTag = cdnCacheTag(appCacheControl!, buildId)["cache-tag"];
           if (reconciledTag) res.setHeader("cache-tag", reconciledTag);
           return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
         }
         // forcedCacheControl is always no-cache/no-store (uncacheable), so a serve site's
-        // preliminary cache-control AND its CDN cache-tag are both moot — strip both, so a
-        // tag never lands on a response the CDN won't cache (the final-Cache-Control rule).
+        // preliminary cache-control, alternate CDN cache headers (Expires, CDN-Cache-Control,
+        // Surrogate-Control), AND its CDN cache-tag are all moot — strip them so no CDN
+        // caches the response or receives a stale tag.
         // The headers argument may be an object, a tuple array, or a FLAT array
         // ([name1, value1, …]) — filterWriteHeadHeadersArg handles every shape Node
         // accepts (a tuple-only filter let the flat form sail past).
         for (let i = 1; i < args.length; i++) {
           const arg = args[i];
           if (arg && typeof arg === "object") {
-            args[i] = filterWriteHeadHeadersArg(arg, (name) =>
-              ["cache-control", "cache-tag"].includes(name.toLowerCase()),
-            );
+            args[i] = filterWriteHeadHeadersArg(arg, (name) => {
+              const lower = name.toLowerCase();
+              return (
+                lower === "cache-control" ||
+                lower === "cache-tag" ||
+                (SHARED_CACHE_ALTERNATE_HEADERS as readonly string[]).includes(lower)
+              );
+            });
           }
         }
         res.removeHeader("cache-tag");
-        res.setHeader("cache-control", forcedCacheControl);
+        for (const alt of SHARED_CACHE_ALTERNATE_HEADERS) res.removeHeader(alt);
+        res.setHeader("cache-control", previewRequest ? "private, no-store" : forcedCacheControl);
         return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
       } as typeof res.writeHead;
       // Accessor instead of a plain assignment: later wrappers install themselves with
@@ -2385,7 +1758,15 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         path.join(distDir, "static"),
         staticPathname.slice("/_next/static/".length),
       );
-      if (filePath && existsSync(filePath)) {
+      let staticStat: ReturnType<typeof statSync> | null = null;
+      if (filePath) {
+        try {
+          staticStat = statSync(filePath);
+        } catch {
+          staticStat = null;
+        }
+      }
+      if (filePath && staticStat?.isFile()) {
         // N31: a build asset answers GET/HEAD only. `next start`'s router-server sets
         // `Allow: GET, HEAD` and 405s every other method BEFORE serveStatic (measured:
         // POST/PUT/DELETE on a chunk → 405; the adapter used to answer 200 with the full body
@@ -2408,40 +1789,11 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           })
         )
           return;
-        // S14: memoized per file — see staticAssetEtagForFile. Build chunks are immutable
-        // within a build, so re-hashing them per request was pure waste (and a full
-        // synchronous read of a multi-hundred-KiB chunk on the event loop each time).
-        const staticStat = statSync(filePath);
-        const etag = staticAssetEtagForFile(filePath, staticStat, () => readFileSync(filePath));
-        const responseHeaders = {
+        await serveDiskAsset(req, res, filePath, staticStat, {
           "content-type": getContentType(staticPathname),
           "cache-control": cacheControl,
-          etag,
           ...headers,
-        };
-        if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
-          res.writeHead(304, responseHeaders);
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          ...responseHeaders,
-          // N31: REQUIRED for HEAD — Node marks a HEAD response as body-less and then emits
-          // NEITHER Content-Length NOR Transfer-Encoding, so a HEAD reported no size at all
-          // where `next start` answers with the real Content-Length (measured: 309404 for a
-          // fixture chunk). Same bug the image optimizer already fixed; see sendImageResponse.
-          "content-length": String(staticStat.size),
         });
-        // S14: HEAD sends no body; a large asset is streamed rather than held resident.
-        if (req.method === "HEAD") {
-          res.end();
-          return;
-        }
-        if (staticStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-          pipeline(createReadStream(filePath), res, () => undefined);
-          return;
-        }
-        res.end(readFileSync(filePath));
         return;
       }
       // A missing `/_next/static/*` asset is a plain 404 — these paths are never app routes, so
@@ -2504,19 +1856,29 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // previewModeId, same gate as the strict-404 yield in dispatch.ts) must fall through
         // to a live render, exactly as `next start` does. An invalid cookie value changes
         // nothing — honoring arbitrary values would let any client bust this tier.
+        let dataStat: ReturnType<typeof statSync> | null = null;
+        if (filePath) {
+          try {
+            dataStat = statSync(filePath);
+          } catch {
+            dataStat = null;
+          }
+        }
         if (
           dataPageIsPrerendered &&
           filePath &&
-          existsSync(filePath) &&
+          dataStat?.isFile() &&
           !isVerifiedPreviewRequest(req)
         ) {
-          const content = readFileSync(filePath);
-          res.writeHead(200, {
+          // Scope 405 strictly to static/SSG data files (not handler-owned getServerSideProps POST).
+          if (!isReadMethod(req.method)) {
+            methodNotAllowed(res);
+            return;
+          }
+          await serveDiskAsset(req, res, filePath, dataStat, {
             "content-type": "application/json; charset=utf-8",
             "cache-control": "public, max-age=0, must-revalidate",
-            "content-length": String(content.length),
           });
-          res.end(req.method === "HEAD" ? undefined : content);
           return;
         }
         // Anything else falls through to normal resolution exactly as before — deliberately,
@@ -2707,375 +2069,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // upstream loader-config fixture does), and `trailingSlash: true` apps mirror it. The
     // exact match silently bypassed the optimizer for the slash form (canary.97 catch-up ②).
     if (shouldHandleImage) {
-      if (imageConfig.unoptimized || imageConfig.loader !== "default") {
-        sendImageError(res, 404, "Not Found");
-        return;
-      }
-      const params = imageRuntime.validate(req, url.searchParams);
-      if ("errorMessage" in params) {
-        sendImageError(res, 400, params.errorMessage);
-        return;
-      }
-      const imageUrl = params.href;
-      const urlParam = params.isAbsolute
-        ? { isAbsolute: true as const, target: new URL(params.href), url: params.href }
-        : {
-            isAbsolute: false as const,
-            pathname: decodeURIComponent(new URL(params.href, "http://n").pathname),
-            url: params.href,
-          };
-      const imageByteLimit = Math.min(MAX_IMAGE_BYTES, imageConfig.maximumResponseBody);
-      const sourcePath = urlParam.isAbsolute ? null : urlParam.pathname;
-      const publicSourcePath =
-        sourcePath === null
-          ? null
-          : basePath && sourcePath !== basePath && !sourcePath.startsWith(`${basePath}/`)
-            ? `${basePath}${sourcePath}`
-            : sourcePath;
-      // Cache hits must not skip source middleware. Coverage is intentionally path-only,
-      // including conditional matchers whose headers differ between requests (S3).
-      const sourceCoveredByMiddleware =
-        publicSourcePath !== null &&
-        !!(middlewareModule || edgeMiddlewareRunner) &&
-        middlewareMayCoverPath(middlewareMatchers, new URL(`${url.origin}${publicSourcePath}`));
-      // A CDN hit must not skip source middleware either. This verdict is applied
-      // by the inner writeHead wrapper, after routing headers have been merged.
-      if (sourceCoveredByMiddleware) forcedCacheControl = "no-store";
-      const filesystemSourcePath = sourcePath === null ? "" : stripBasePath(sourcePath, basePath);
-      const isStaticSource =
-        filesystemSourcePath.startsWith("/_next/static/media/") ||
-        filesystemSourcePath.startsWith("/_next/static/immutable/media/");
-
-      // The optimizer pipeline as ONE unit of work: acquire the source, sniff it, negotiate the
-      // output format, encode. It takes its admission (S32) as an argument because the source
-      // read below is the thing being bounded, and it RETURNS an outcome instead of writing to
-      // `res` because up to N requests share this one run (runOrJoinImageOptimization).
-      //
-      // It reads the leader request's `accept` — sound, and not an accident of who arrived
-      // first: the single-flight key pins the validated output MIME type, which is the
-      // only thing negotiation consults the header for, so every request sharing a key
-      // negotiates the same output.
-      const optimizeImage = async (
-        admission: ImageAdmission,
-        previousCacheEntry?: PreviousImageCacheEntry,
-      ): Promise<ImageOptimizationOutcome> => {
-        // Resolve the image: internal (relative) or external (absolute URL)
-        let imageBuffer: Buffer;
-        let contentType: string;
-        let selfFetchContentType: string | null = null;
-        // The upstream's own Cache-Control, when there is an upstream (a route-served or
-        // external image). Next raises the response's max-age to it when it asks for
-        // longer than images.minimumCacheTTL.
-        let upstreamCacheControl: string | null = null;
-        let upstreamEtag: string | null = null;
-
-        // Upstream's own `isAbsolute`, decided once by ImageOptimizerCache.validateParams, rather than a
-        // second `startsWith("/")` test that could drift from the one that validated it.
-        if (!urlParam.isAbsolute) {
-          // Internal image: read from filesystem. The path is the url's DECODED PATHNAME
-          // (ImageOptimizerCache.validateParams), not the raw url — which is upstream's derivation and
-          // the reason `?url=/test.png%23a`, `?url=/test.png%3F` and a trailing `%0A` all
-          // resolve to public/test.png the way `next start` does instead of 400ing on a
-          // literal `public/test.png#a` miss. resolveWithinRoot below stays the traversal
-          // guard, and still has work to do: WHATWG normalization collapses `..` AND
-          // `%2e%2e` dot segments (both are "double-dot path segments" to the parser, so
-          // `/%2e%2e/x` becomes `/x` — measured), but an ENCODED SEPARATOR does not decode
-          // until afterwards, so `/..%2f..%2fpackage.json` reaches here intact and must be
-          // refused. Pinned by test in tests/pool-server/index.image.test.ts.
-          const decodedImagePath = urlParam.pathname;
-          const filesystemImagePath = stripBasePath(decodedImagePath, basePath);
-          const publicImagePath =
-            basePath &&
-            decodedImagePath !== basePath &&
-            !decodedImagePath.startsWith(`${basePath}/`)
-              ? `${basePath}${decodedImagePath}`
-              : decodedImagePath;
-          const publicRoot = path.join(process.cwd(), "public");
-          const staticRoot = path.join(distDir, "static");
-          const publicFile = resolveWithinRoot(publicRoot, filesystemImagePath);
-          const staticFile = filesystemImagePath.startsWith("/_next/static/")
-            ? resolveWithinRoot(staticRoot, filesystemImagePath.slice("/_next/static/".length))
-            : null;
-
-          // A null result means the path escaped its root — reject traversal.
-          if (
-            publicFile === null ||
-            (filesystemImagePath.startsWith("/_next/static/") && staticFile === null)
-          ) {
-            // No exact upstream counterpart: upstream NORMALIZES `..` away in
-            // `new URL(url, "http://n")` and then simply misses the file, answering
-            // `400 The requested resource isn't a valid image.`. This adapter refuses the
-            // traversal outright instead of normalizing it, so it borrows upstream's
-            // closest 400 wording rather than inventing one.
-            return { kind: "error", status: 400, body: '"url" parameter is not allowed' };
-          }
-
-          // S3 (SECURITY + PARITY). Does middleware cover the SOURCE pathname? If so the disk
-          // read below would serve bytes middleware was supposed to gate: the sibling fast
-          // paths (`/_next/static/`, `/_next/data/`) both refuse to short-circuit a covered
-          // path, and this one did not — so `GET /_next/image?url=/gated.png` returned
-          // `public/gated.png` even when middleware on `/gated.png` denies the request, and
-          // sendImageResponse then made those bytes CDN-cacheable.
-          //
-          // It is also what `next start` does: upstream's fetchInternalImage
-          // (next/server/image-optimizer.ts) resolves a relative source through
-          // `this.routerServerHandler` — the FULL request pipeline, middleware included — not
-          // a filesystem read. Falling through to the loopback self-fetch below is exactly
-          // that re-entry, and it already exists for sources that miss on disk.
-          //
-          // Path-only coverage (middlewareMayCoverPath) is deliberate: the optimizer's own
-          // response is cacheable, so a conditionally-covered source must take the re-entry
-          // for every request, not just the ones whose has/missing match (see S2).
-
-          let localImageFile: string | null = null;
-          let localImageSize = 0;
-          if (!sourceCoveredByMiddleware && existsSync(publicFile)) {
-            const publicStat = statSync(publicFile);
-            if (!publicStat.isDirectory()) {
-              localImageFile = publicFile;
-              localImageSize = publicStat.size;
-            }
-          }
-          if (
-            !localImageFile &&
-            !sourceCoveredByMiddleware &&
-            staticFile &&
-            existsSync(staticFile)
-          ) {
-            const staticStat = statSync(staticFile);
-            if (!staticStat.isDirectory()) {
-              localImageFile = staticFile;
-              localImageSize = staticStat.size;
-            }
-          }
-
-          if (localImageFile) {
-            // S42 (AVAILABILITY). Admission reserves MAX_IMAGE_BYTES before source I/O, but the
-            // old local fast paths allocated the whole file and only trued-up accounting after
-            // the fact. A build-authored oversized public or .next/static image therefore
-            // bypassed both the per-image cap and the process-wide reservation. Stat first and
-            // refuse it before readFileSync can allocate or block on those bytes.
-            if (localImageSize > imageByteLimit) {
-              return {
-                kind: "error",
-                status: 413,
-                body: '"url" parameter is valid but internal response is invalid',
-              };
-            }
-            imageBuffer = readFileSync(localImageFile);
-          } else {
-            // Fetch from ourselves (same-origin relative image, e.g. served by a route).
-            // Bound it: a 5s timeout so a slow/hung origin can't pin the request, and the
-            // SHARED MAX_IMAGE_BYTES cap (N35) so an oversized body can't exhaust memory —
-            // the same number the external path enforces, which it previously did not.
-            //
-            // The re-entry URL is the RAW validated `url` param, not the decoded pathname:
-            // upstream's fetchInternalImage hands the raw url to the full request pipeline,
-            // so `?url=%2Fapi%2Fog%3Ftitle%3DX` must reach the route as /api/og?title=X —
-            // the decoded pathname has the query stripped and re-decodes `%23`/`%3F` into
-            // characters that re-parse as fragment/query separators. basePath is prefixed
-            // exactly when the decoded-pathname check above decided it was missing.
-            const loopbackUrl =
-              publicImagePath === decodedImagePath ? urlParam.url : `${basePath}${urlParam.url}`;
-            const selfUrl = `http://127.0.0.1:${port}${loopbackUrl}`;
-            const imgRes = await fetch(selfUrl, {
-              signal: AbortSignal.timeout(5000),
-              // The EXTERNAL path re-validates every redirect hop against the SSRF
-              // allowlist; this loopback fetch has no such machinery. Refuse redirects
-              // outright rather than let a same-origin route bounce the optimizer to
-              // an unvetted target (or back into the optimizer itself).
-              redirect: "manual",
-            });
-            if (imgRes.status >= 300 && imgRes.status < 400) {
-              // Adapter-specific, so the adapter's own wording stays: upstream's internal
-              // fetch is in-process and has no redirect to refuse, and 502 says what
-              // happened (an upstream we would not follow) better than upstream's generic
-              // 500. Only the Content-Type is dropped, for consistency with every other
-              // optimizer error.
-              return {
-                kind: "error",
-                status: 502,
-                body: "Failed to fetch image: redirect not followed",
-              };
-            }
-            // Deliberately NO `!imgRes.ok` rejection: upstream's `fetchInternalImage` only
-            // checks that a status exists and that the body is non-empty, so a route
-            // answering 404/500 flows on to the byte sniff and comes back as
-            // `400 The requested resource isn't a valid image.` — measured for a missing
-            // local file (`?url=/does-not-exist.png`) and for a `%00` in the path, both of
-            // which this adapter used to answer with a 404 whose body ECHOED the url.
-            // Next’s byte validation below, not this branch, is what keeps an error
-            // page's bytes from ever being served back.
-            const declaredLen = parseInt(imgRes.headers.get("content-length") ?? "", 10);
-            if (Number.isFinite(declaredLen) && declaredLen > imageByteLimit) {
-              return {
-                kind: "error",
-                status: 413,
-                body: '"url" parameter is valid but internal response is invalid',
-              };
-            }
-            const streamedBody = await readWebBodyWithLimit(imgRes.body, imageByteLimit);
-            if (streamedBody === null) {
-              return {
-                kind: "error",
-                status: 413,
-                body: '"url" parameter is valid but internal response is invalid',
-              };
-            }
-            if (streamedBody.length === 0) {
-              // Upstream's `mocked.res.buffers.length === 0` branch.
-              return {
-                kind: "error",
-                status: 400,
-                body: '"url" parameter is valid but internal response is invalid',
-              };
-            }
-            imageBuffer = streamedBody;
-            // A route-served image has no meaningful extension (e.g. /api/tiny-png) —
-            // the response's own Content-Type is the fallback, not an extension guess.
-            selfFetchContentType = imgRes.headers.get("content-type");
-            upstreamCacheControl = imgRes.headers.get("cache-control");
-            upstreamEtag = imgRes.headers.get("etag");
-          }
-          contentType = selfFetchContentType ?? getContentType(filesystemImagePath);
-        } else {
-          // External image: only fetch allowlisted http(s) hosts, and only after
-          // confirming the host resolves to a public address (SSRF / DNS-rebind guard).
-          // The URL was parsed, protocol-checked and allowlist-checked by
-          // ImageOptimizerCache.validateParams above; fetchExternalImageSafely re-checks the allowlist
-          // (and the public-address rule) for the initial target AND every redirect hop.
-          const fetched = await fetchExternalImageSafely(
-            urlParam.target,
-            imageConfig,
-            imageRuntime.isRemoteAllowed,
-          );
-          if ("error" in fetched) {
-            // The reason is logged, never sent — see IMAGE_FETCH_ERROR_RESPONSE.
-            console.error(`[pool-server] /_next/image upstream fetch failed: ${fetched.error}`);
-            const mapped = IMAGE_FETCH_ERROR_RESPONSE[fetched.error];
-            return { kind: "error", status: mapped.status, body: mapped.body };
-          }
-          if (!fetched.ok) {
-            // Upstream forwards the UPSTREAM's status here (an allowlisted host answering
-            // 404 gives a 404, measured), and ImageError coerces anything < 400 to 500.
-            console.error(
-              `[pool-server] /_next/image upstream responded ${fetched.status} for an ` +
-                `allowlisted external image`,
-            );
-            return {
-              kind: "error",
-              status: fetched.status >= 400 ? fetched.status : 500,
-              body: '"url" parameter is valid but upstream response is invalid',
-            };
-          }
-          imageBuffer = fetched.body;
-          contentType = fetched.contentType;
-          upstreamCacheControl = fetched.cacheControl;
-          upstreamEtag = fetched.etag;
-        }
-
-        // S32: the source is resident from here on, so replace the worst-case reservation with
-        // what it actually costs. One call for every branch above — a disk read, a loopback
-        // self-fetch and an external fetch all end up holding exactly one buffer.
-        admission.settleSourceBytes(imageBuffer.length);
-
-        try {
-          const image = await imageRuntime.optimize(
-            imageBuffer,
-            contentType,
-            upstreamCacheControl,
-            upstreamEtag,
-            params,
-            previousCacheEntry,
-          );
-          return { kind: "image", image, isStatic: isStaticSource };
-        } catch (error) {
-          if (error instanceof imageRuntime.upstream.ImageError) {
-            return { kind: "error", status: error.statusCode, body: error.message };
-          }
-          throw error;
-        }
-      };
-
-      const optimizeKey = JSON.stringify([distDir, imageVariantKey(params)]);
-
-      let outcome: ImageOptimizationOutcome;
-      try {
-        outcome = await runOrJoinImageOptimization(optimizeKey, async () => {
-          // S32(a): admission BEFORE the source read, so a queued request holds nothing but its
-          // request state. Only the request that actually runs the work takes a slot; the ones
-          // that join an in-flight key hold no source memory at all and so need none.
-          const admission = await acquireImageAdmission();
-          if (!admission) {
-            // Shed rather than park: same 503 the encode semaphore used to answer with, now
-            // answered before a single byte of source has been read.
-            return { kind: "error", status: 503, body: "Image optimization unavailable" };
-          }
-          let backgroundWork: Promise<unknown> | undefined;
-          try {
-            if (sourceCoveredByMiddleware) return await optimizeImage(admission);
-            imageCache ??= createImageCache({
-              projectDir: imageProjectDir,
-              distDir,
-              buildId,
-              config: imageRuntime.config,
-            });
-            const cache = await imageCache;
-            const cached = await cache.get(
-              params,
-              async (previous) => {
-                const generated = await optimizeImage(admission, previous);
-                if (generated.kind === "error") {
-                  throw new imageRuntime.upstream.ImageError(generated.status, generated.body);
-                }
-                return generated.image;
-              },
-              (work) => {
-                // ResponseCache resolves STALE before refresh and writes complete. Hold
-                // admission through that lifetime so background encodes cannot bypass S32.
-                backgroundWork = work.then(
-                  () => admission.release(),
-                  () => admission.release(),
-                );
-                imageCacheWork.add(backgroundWork);
-                void backgroundWork.then(() => imageCacheWork.delete(backgroundWork!));
-              },
-            );
-            return {
-              kind: "image",
-              image: cached.image,
-              isStatic: isStaticSource,
-              cacheStatus: cached.status,
-            };
-          } catch (error) {
-            if (error instanceof imageRuntime.upstream.ImageError) {
-              return { kind: "error", status: error.statusCode, body: error.message };
-            }
-            throw error;
-          } finally {
-            if (!backgroundWork) admission.release();
-          }
-        });
-      } catch {
-        console.error("[pool-server] Image optimization failed");
-        if (!res.headersSent) {
-          sendImageError(res, 500, "Image optimization failed");
-        }
-        return;
-      }
-      if (outcome.kind === "error") {
-        sendImageError(res, outcome.status, outcome.body);
-        return;
-      }
-      // Everything request-SPECIFIC happens here, outside the shared work: If-None-Match → 304,
-      // HEAD, and the Content-Disposition filename (derived from `?url=`, which is in the key).
-      // The writeHead wrapper still forces middleware-covered images to no-cache (S3/M13).
-      const policy = outcome.isStatic
-        ? "public, max-age=315360000, immutable"
-        : `public, max-age=${outcome.image.maxAge}, must-revalidate`;
-      for (const [key, value] of Object.entries(cdnCacheTag(policy, buildId)))
-        res.setHeader(key, value);
-      imageRuntime.send(req, res, imageUrl, outcome.image, outcome.isStatic, outcome.cacheStatus);
+      await imageHandler.handle(req, res, url, (value) => {
+        forcedCacheControl = value;
+      });
       return;
     }
 
@@ -3128,7 +2124,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         extOutputId &&
         !handlerLoader.has(extOutputId) &&
         !staticManifestCovers(extOutputId) &&
-        servePublicFileFromDisk(req, res, extOutputId, extResolvedHeaders, buildId)
+        (await servePublicFileFromDisk(req, res, extOutputId, extResolvedHeaders, buildId))
       ) {
         return;
       }
@@ -3234,7 +2230,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // manifest can't key) — it applies the same resolved-header merge itself.
       if (
         !staticManifestCovers(resolution.matchedPathname) &&
-        servePublicFileFromDisk(req, res, resolvedPathname, resolution.resolvedHeaders, buildId)
+        (await servePublicFileFromDisk(
+          req,
+          res,
+          resolvedPathname,
+          resolution.resolvedHeaders,
+          buildId,
+        ))
       ) {
         return;
       }
@@ -3306,7 +2308,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       staticManifestCovers(pathname),
   });
 
-  await server.start();
+  boundPort = (await server.start()).port;
 
   // Verify the executable path after listen. The pod answers liveness during this work while
   // readiness withholds traffic. Node imports are cached. Edge modules must not be imported into
@@ -3396,7 +2398,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     await server.stop({ graceMs: SHUTDOWN_GRACE_MS });
     // A stale image response may have finished before its refresh. The hard exit above
     // bounds this drain by the same application shutdown budget.
-    await Promise.allSettled(imageCacheWork);
+    await imageHandler.drainPendingWork();
     clearTimeout(hardExit);
     process.exit(0);
   };

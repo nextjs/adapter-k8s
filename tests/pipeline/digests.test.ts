@@ -194,6 +194,91 @@ describe("resolveRegistryDigestAny (S28: works on ECR/ACR/Harbor, not just Artif
     }) as never);
     await expect(resolveRegistryDigestAny(REF, "docker")).resolves.toBeNull();
   });
+
+  it("accepts linux/arm64 images reporting OCI variant 'v8' or '' across crane, skopeo, and docker (rejecting v7)", async () => {
+    const ARM = "sha256:" + "a".repeat(64);
+    // 1. crane manifest index with variant: "v8"
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string, args: string[]) =>
+      cmd === "crane" && args[0] === "manifest"
+        ? {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              schemaVersion: 2,
+              manifests: [
+                { digest: ARM, platform: { os: "linux", architecture: "arm64", variant: "v8" } },
+              ],
+            }),
+            stderr: "",
+          }
+        : { exitCode: 127, stdout: "", stderr: "not found" }) as never);
+    await expect(resolveRegistryDigestAny(REF, "docker", "linux/arm64")).resolves.toBe(ARM);
+
+    // 2. crane single-image config bound to immutable <repo>@<digest> with variant: "v8"
+    let configRefSeen: string | undefined;
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string, args: string[]) => {
+      if (cmd !== "crane") return { exitCode: 127, stdout: "", stderr: "not found" };
+      if (args[0] === "manifest") return { exitCode: 0, stdout: singleManifest, stderr: "" };
+      if (args[0] === "digest") return { exitCode: 0, stdout: ARM + "\n", stderr: "" };
+      if (args[0] === "config") {
+        configRefSeen = args[1];
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ os: "linux", architecture: "arm64", variant: "v8" }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 127, stdout: "", stderr: "not found" };
+    }) as never);
+    await expect(resolveRegistryDigestAny(REF, "docker", "linux/arm64")).resolves.toBe(ARM);
+    expect(configRefSeen).toBe(`myregistry.example.com/ns/app@${ARM}`);
+
+    // 3. skopeo with Variant: "" and Variant: "v8"
+    for (const Variant of ["v8", ""]) {
+      vi.mocked(exec.execCapture).mockImplementation((async (cmd: string) =>
+        cmd === "skopeo"
+          ? {
+              exitCode: 0,
+              stdout: JSON.stringify({ Digest: ARM, Os: "linux", Architecture: "arm64", Variant }),
+              stderr: "",
+            }
+          : { exitCode: 127, stdout: "", stderr: "not found" }) as never);
+      await expect(resolveRegistryDigestAny(REF, "podman", "linux/arm64")).resolves.toBe(ARM);
+    }
+
+    // 4. docker manifest inspect -v with variant: "v8"
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string, args: string[]) =>
+      cmd === "docker" && args.includes("manifest")
+        ? {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              {
+                Descriptor: {
+                  digest: ARM,
+                  platform: { os: "linux", architecture: "arm64", variant: "v8" },
+                },
+              },
+            ]),
+            stderr: "",
+          }
+        : { exitCode: 127, stdout: "", stderr: "not found" }) as never);
+    await expect(resolveRegistryDigestAny(REF, "docker", "linux/arm64")).resolves.toBe(ARM);
+
+    // 5. Genuinely different variant (e.g. v7) is still rejected.
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string) =>
+      cmd === "skopeo"
+        ? {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              Digest: ARM,
+              Os: "linux",
+              Architecture: "arm64",
+              Variant: "v7",
+            }),
+            stderr: "",
+          }
+        : { exitCode: 127, stdout: "", stderr: "not found" }) as never);
+    await expect(resolveRegistryDigestAny(REF, "podman", "linux/arm64")).resolves.toBeNull();
+  });
 });
 
 describe("resolveRegistryDigest (S23: the registry is authoritative, not the local daemon)", () => {
@@ -654,6 +739,14 @@ describe("resolveImageDigest", () => {
     mockInspect(`gcr.io/proj/nextjs-app-ssr@${DIGEST_A}\n`);
     await expect(
       resolveImageDigest("gcr.io/proj/nextjs-app-ssr:b1", "docker", "linux/arm64"),
+    ).resolves.toBeNull();
+  });
+
+  it("returns null rather than throwing when the container CLI or gcloud binary is missing (ENOENT)", async () => {
+    vi.mocked(exec.execCapture).mockRejectedValue(new Error("spawn ENOENT"));
+    await expect(resolveImageDigest("gcr.io/proj/nextjs-app-ssr:b1")).resolves.toBeNull();
+    await expect(
+      resolveRegistryDigest("us-central1-docker.pkg.dev/proj/nextjs/app:b1", "proj"),
     ).resolves.toBeNull();
   });
 });

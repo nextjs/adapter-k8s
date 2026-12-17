@@ -462,12 +462,59 @@ describe("discoverClusterPodCidr (fail-closed NetworkPolicy discovery)", () => {
   it("returns the discovered CIDR", async () => {
     vi.mocked(exec.execCapture).mockResolvedValue({
       exitCode: 0,
-      stdout: "10.4.0.0/14\n",
+      stdout: "10.4.0.0/14|IPV4|\n",
       stderr: "",
     });
     await expect(discoverClusterPodCidr(OPTS)).resolves.toBe("10.4.0.0/14");
     const args = vi.mocked(exec.execCapture).mock.calls[0]?.[1];
-    expect(args).toContain("--format=value(clusterIpv4Cidr)");
+    expect(args).toContain(
+      "--format=value[separator=|](clusterIpv4Cidr,ipAllocationPolicy.stackType,ipAllocationPolicy.subnetIpv6CidrBlock)",
+    );
+  });
+
+  it("discovers IPv6 pod CIDR on dual-stack GKE clusters (IPV4_IPV6)", async () => {
+    vi.mocked(exec.execCapture).mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: "10.4.0.0/14|IPV4_IPV6|2600:1900:4000:100::/64\n",
+      stderr: "",
+    });
+    await expect(discoverClusterPodCidr(OPTS)).resolves.toBe("10.4.0.0/14,2600:1900:4000:100::/64");
+  });
+
+  it("falls back to Node.spec.podCIDRs on dual-stack GKE clusters when subnetIpv6CidrBlock is empty", async () => {
+    vi.mocked(exec.execCapture)
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: "10.4.0.0/14|IPV4_IPV6|\n",
+        stderr: "",
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          items: [{ spec: { podCIDRs: ["10.4.0.0/24", "fd00:4::/64"] } }],
+        }),
+        stderr: "",
+      });
+    await expect(discoverClusterPodCidr(OPTS)).resolves.toBe("10.4.0.0/14,fd00:4::/64");
+  });
+
+  it("fails closed when a dual-stack GKE cluster lacks any discoverable IPv6 pod CIDR", async () => {
+    vi.mocked(exec.execCapture)
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: "10.4.0.0/14|IPV4_IPV6|\n",
+        stderr: "",
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          items: [{ spec: { podCIDRs: ["10.4.0.0/24"] } }],
+        }),
+        stderr: "",
+      });
+    await expect(discoverClusterPodCidr(OPTS)).rejects.toThrow(
+      /Dual-stack cluster .* has no discoverable IPv6 pod CIDR/,
+    );
   });
 
   it("throws when gcloud errors (no silent fail-open)", async () => {
@@ -592,6 +639,27 @@ describe("discoverPodCidrsFromCluster", () => {
       stderr: "",
     } as never);
     await expect(discoverPodCidrsFromCluster()).resolves.toBeNull();
+  });
+
+  it("returns valid IPv4 podCIDRs on single-stack IPv4 clusters whose nodes are dual-homed with an IPv6 InternalIP", async () => {
+    vi.mocked(exec.execCapture).mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        items: [
+          {
+            spec: { podCIDRs: ["10.42.0.0/24"] },
+            status: {
+              addresses: [
+                { type: "InternalIP", address: "10.0.0.10" },
+                { type: "InternalIP", address: "fd00:1::10" },
+              ],
+            },
+          },
+        ],
+      }),
+      stderr: "",
+    });
+    await expect(discoverPodCidrsFromCluster()).resolves.toBe("10.42.0.0/24");
   });
 });
 

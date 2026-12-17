@@ -2,6 +2,7 @@
 import path from "node:path";
 import { existsSync } from "node:fs";
 import {
+  assertSafeHostname,
   assertSafeImageRegistry,
   assertSafeNamespace,
   assertSafeProjectId,
@@ -18,6 +19,7 @@ export interface InfrastructureArgvFields {
   cacheRegion?: string | undefined;
   cacheProjectId?: string | undefined;
   clusterName?: string | undefined;
+  hosts?: unknown;
 }
 
 /**
@@ -38,7 +40,10 @@ export interface InfrastructureArgvFields {
  * Fields are optional because these commands tolerate a partial file (they degrade to
  * unpinned behavior with their own warnings); a PRESENT value must always be well-formed.
  */
-export function assertSafeInfrastructure(infra: InfrastructureArgvFields | null | undefined): void {
+export function assertSafeInfrastructure(
+  infra: InfrastructureArgvFields | null | undefined,
+  options?: { skipHosts?: boolean },
+): void {
   if (!infra) return;
   if (infra.projectId) assertSafeProjectId(infra.projectId);
   if (infra.region) assertSafeRegion(infra.region);
@@ -47,6 +52,14 @@ export function assertSafeInfrastructure(infra: InfrastructureArgvFields | null 
   if (infra.cacheProjectId) assertSafeProjectId(infra.cacheProjectId);
   // A region-shaped value; same charset as `region` (lowercase alnum + hyphen).
   if (infra.cacheRegion) assertSafeRegion(infra.cacheRegion);
+  if (!options?.skipHosts && infra.hosts !== undefined) {
+    if (!Array.isArray(infra.hosts)) {
+      throw new Error(`Unsafe infrastructure.json hosts: expected an array of DNS-1123 hostnames.`);
+    }
+    for (const host of infra.hosts) {
+      assertSafeHostname(host as string);
+    }
+  }
   // GCS bucket and GKE cluster names: DNS-ish labels. Reject anything that could be argv
   // metacharacters, a flag ("--foo"), or path traversal.
   for (const [field, value] of [
@@ -64,6 +77,23 @@ export function assertSafeInfrastructure(infra: InfrastructureArgvFields | null 
 }
 
 /**
+ * Validate `ADAPTER_K8S_CONFIG` as a bare filename-safe variant token, or return `undefined`
+ * when unset/blank. Shared across every variant-scoped path helper so a path-shaped or
+ * malformed variant ALWAYS fails closed instead of silently falling back to the default target.
+ */
+export function validatedVariant(): string | undefined {
+  const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
+  if (!variant) return undefined;
+  if (!/^[a-z0-9][-a-z0-9_]*$/i.test(variant)) {
+    throw new Error(
+      `ADAPTER_K8S_CONFIG=${JSON.stringify(variant)} is not a valid variant name. Use a bare ` +
+        `name like "scaleway"; it is interpolated into a filename, so a path is refused.`,
+    );
+  }
+  return variant;
+}
+
+/**
  * Path to the release's infrastructure.json, honouring the ADAPTER_K8S_CONFIG variant.
  *
  * One project often targets more than one cluster — GKE and a generic cluster, say — and each
@@ -77,8 +107,8 @@ export function assertSafeInfrastructure(infra: InfrastructureArgvFields | null 
  * existing single-target project is unaffected.
  */
 export function infrastructurePath(projectDir: string): string {
+  const variant = validatedVariant();
   const scoped = infrastructureWritePath(projectDir);
-  const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
   if (!variant) return scoped;
   // NO FALLBACK. Falling back was a cross-wiring hazard: the adapter loads
   // adapter.config.<variant>.mjs while this returned the DEFAULT infrastructure.json, so a
@@ -101,15 +131,9 @@ export function infrastructurePath(projectDir: string): string {
  * selected variant not to exist yet because creating it is init's job.
  */
 export function infrastructureWritePath(projectDir: string): string {
-  const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
+  const variant = validatedVariant();
   const base = path.join(projectDir, ".k8s-adapter");
   if (!variant) return path.join(base, "infrastructure.json");
-  if (!/^[a-z0-9][-a-z0-9_]*$/i.test(variant)) {
-    throw new Error(
-      `ADAPTER_K8S_CONFIG=${JSON.stringify(variant)} is not a valid variant name. Use a bare ` +
-        `name like "scaleway"; it is interpolated into a filename, so a path is refused.`,
-    );
-  }
   return path.join(base, `infrastructure.${variant}.json`);
 }
 
@@ -122,9 +146,8 @@ export function infrastructureWritePath(projectDir: string): string {
  * existed on A, during `helm upgrade`, before any readiness gate runs.
  */
 export function stateFileName(): string {
-  const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
-  if (variant && /^[a-z0-9][-a-z0-9_]*$/i.test(variant)) return `state.${variant}.json`;
-  return "state.json";
+  const variant = validatedVariant();
+  return variant ? `state.${variant}.json` : "state.json";
 }
 
 /**
@@ -141,9 +164,8 @@ export function stateFileName(): string {
  * require a rebuild.
  */
 export function outputDirName(): string {
-  const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
-  if (variant && /^[a-z0-9][-a-z0-9_]*$/i.test(variant)) return `output.${variant}`;
-  return "output";
+  const variant = validatedVariant();
+  return variant ? `output.${variant}` : "output";
 }
 
 /**
@@ -154,7 +176,6 @@ export function outputDirName(): string {
  * Service selectors to a build that only ever existed on target A.
  */
 export function gitopsDirName(): string {
-  const variant = process.env.ADAPTER_K8S_CONFIG?.trim();
-  if (variant && /^[a-z0-9][-a-z0-9_]*$/i.test(variant)) return `gitops.${variant}`;
-  return "gitops";
+  const variant = validatedVariant();
+  return variant ? `gitops.${variant}` : "gitops";
 }

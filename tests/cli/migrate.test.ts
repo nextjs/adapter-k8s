@@ -70,9 +70,8 @@ const RETAINED: Record<string, string[]> = {
   "configmaps|app.kubernetes.io/name=my-app,app.kubernetes.io/managed-by=adapter-k8s": [
     "my-app-adapter-state",
   ],
-  "externalsecrets|app.kubernetes.io/name=my-app,app.kubernetes.io/component=external-secret": [
-    "my-app-ihs-buildn",
-  ],
+  "externalsecrets.external-secrets.io|app.kubernetes.io/name=my-app,app.kubernetes.io/component=external-secret":
+    ["my-app-ihs-buildn"],
 };
 
 let tmpDir: string;
@@ -256,7 +255,7 @@ describe("runMigrate — annotating the retained set", () => {
       "secrets/my-app-internal-buildn",
       "configmaps/my-app-routing-manifest-abc123",
       "configmaps/my-app-composition-plan-buildn",
-      "externalsecrets/my-app-ihs-buildn",
+      "externalsecrets.external-secrets.io/my-app-ihs-buildn",
       // ...and the kubectl-created state ConfigMap
       "configmaps/my-app-adapter-state",
     ]);
@@ -287,7 +286,7 @@ describe("runMigrate — annotating the retained set", () => {
       "secrets -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=internal-secret",
       "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=routing-manifest-snapshot",
       "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=composition-plan",
-      "externalsecrets -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=external-secret",
+      "externalsecrets.external-secrets.io -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=external-secret",
       "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/managed-by=adapter-k8s",
     ]);
     // The stable active Services (no version label) are deliberately NOT swept: they ARE
@@ -473,5 +472,78 @@ describe("runMigrate — unpinnable kubectl context (destroy's C1 guard idiom)",
     await runMigrate({ projectDir: tmpDir, releaseName: RELEASE, dryRun: true });
     expect(annotateCalls()).toHaveLength(0);
     expect(printed()).toContain("Context pinning is skipped");
+  });
+
+  it("skips ExternalSecrets cleanly when the ESO CRD is not installed on the cluster", async () => {
+    writeInfra(PINNED_INFRA);
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
+      if (args[0] === "get" && args[1] === "externalsecrets.external-secrets.io") {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr:
+            'error: the server doesn\'t have a resource type "externalsecrets.external-secrets.io"',
+        };
+      }
+      if (args[0] === "get") {
+        const key = `${args[1]}|${args[args.indexOf("-l") + 1]}`;
+        const names = RETAINED[key] ?? [];
+        return { exitCode: 0, stdout: names.length ? `${names.join("\n")}\n` : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }) as never);
+
+    await runMigrate({ projectDir: tmpDir, releaseName: RELEASE, yes: true });
+    expect(printed()).toContain("CRD not installed on cluster");
+    expect(printed()).toContain(
+      "skipped absent optional CRD(s): externalsecrets.external-secrets.io",
+    );
+    expect(printed()).toContain("11 object(s) carry the keep-at-birth annotations");
+  });
+
+  it("still fails closed on generic HTTP 404 ('could not find the requested resource') for ExternalSecrets", async () => {
+    writeInfra(PINNED_INFRA);
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
+      if (args[0] === "get" && args[1] === "externalsecrets.external-secrets.io") {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Error from server (NotFound): the server could not find the requested resource",
+        };
+      }
+      if (args[0] === "get") {
+        const key = `${args[1]}|${args[args.indexOf("-l") + 1]}`;
+        const names = RETAINED[key] ?? [];
+        return { exitCode: 0, stdout: names.length ? `${names.join("\n")}\n` : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }) as never);
+
+    await expect(
+      runMigrate({ projectDir: tmpDir, releaseName: RELEASE, yes: true }),
+    ).rejects.toThrow(/Migration incomplete/);
+  });
+
+  it("still fails closed when listing ExternalSecrets fails with an RBAC or connectivity error", async () => {
+    writeInfra(PINNED_INFRA);
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
+      if (args[0] === "get" && args[1] === "externalsecrets.external-secrets.io") {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Error from server (Forbidden): externalsecrets.external-secrets.io is forbidden",
+        };
+      }
+      if (args[0] === "get") {
+        const key = `${args[1]}|${args[args.indexOf("-l") + 1]}`;
+        const names = RETAINED[key] ?? [];
+        return { exitCode: 0, stdout: names.length ? `${names.join("\n")}\n` : "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }) as never);
+
+    await expect(
+      runMigrate({ projectDir: tmpDir, releaseName: RELEASE, yes: true }),
+    ).rejects.toThrow(/Migration incomplete/);
   });
 });

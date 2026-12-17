@@ -6,7 +6,11 @@
 // stale-Accepted, N67, S18, N32).
 import { execCapture, EXEC_TIMEOUTS } from "../cli/exec.js";
 import { sanitizeForTerminal } from "../cli/terminal.js";
-import { poolResourceNames } from "../emit/templates/utils.js";
+import {
+  poolResourceNames,
+  assertSafeNamespace,
+  assertSafeReleaseName,
+} from "../emit/templates/utils.js";
 import { routingServiceDeploymentName } from "../emit/templates/routing-manifest-configmap.js";
 import {
   MIN_READY_SECONDS,
@@ -185,32 +189,94 @@ export interface GateContext {
 // version` on every pod). The prior match used a 12-char normalized-prefix substring, so an OLD
 // build whose id shared that prefix could satisfy this readiness check; the cutover would then
 // patch Services to the full new label, match zero pods, drain the NEG, and 503 the origin.
-export async function waitPoolRollouts(ctx: GateContext): Promise<void> {
-  const { releaseName, namespace, safeBuildId, poolRolloutWait, deps } = ctx;
+export async function waitPoolRollouts(
+  ctx: GateContext,
+  pools: string[],
+  opts?: { pollIntervalMs?: number; maxDiscoveryAttempts?: number },
+): Promise<void> {
+  const { releaseName, namespace, buildId, safeBuildId, poolRolloutWait, deps } = ctx;
   console.log(`\n  → Waiting for new pods to be ready...`);
-  const newDeployResult = await execCapture(
-    "kubectl",
-    [
-      "get",
-      "deployments",
-      "-n",
-      namespace,
-      "-l",
-      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId}`,
-      "-o",
-      'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
-    ],
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  // The routing service carries the same version label but is a stable in-place Deployment,
-  // verified separately below — exclude it here by EXACT name (a substring match would
-  // also exclude a pool deployment that merely contains "routing-service" in its name).
   const routingDeploy = routingServiceDeploymentName(releaseName);
-  const newDeploys = (newDeployResult.stdout?.trim().split("\n") ?? []).filter(
-    (n) => n && n !== routingDeploy,
-  );
+  const expectedDeploys = [
+    ...new Set(pools.map((pool) => poolResourceNames(releaseName, pool, buildId).deployment)),
+  ];
+  if (expectedDeploys.length === 0) {
+    const edge = await deps.restoreEdgeToPreviousBuild();
+    throw new Error(
+      [
+        `No pool Deployments were specified for build "${buildId}"; refusing traffic cutover.`,
+        ...deps.edgeStatusLines(edge),
+      ].join("\n"),
+    );
+  }
 
-  for (const deployName of newDeploys) {
+  const pollIntervalMs = opts?.pollIntervalMs ?? 2000;
+  const maxDiscoveryAttempts = opts?.maxDiscoveryAttempts ?? 60;
+  let missingDeploys = expectedDeploys;
+  let lastListError = "";
+  for (let attempt = 0; attempt < maxDiscoveryAttempts; attempt++) {
+    const newDeployResult = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "deployments",
+        "-n",
+        namespace,
+        "-l",
+        `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId}`,
+        "-o",
+        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (newDeployResult.exitCode !== 0) {
+      // Retry transient apiserver errors within the discovery window so a single blip
+      // does not abort or poison-pill a cutover Job; persistent failures still fail closed.
+      lastListError =
+        sanitizeForTerminal((newDeployResult.stderr || newDeployResult.stdout).trim()) ||
+        `kubectl exited ${newDeployResult.exitCode}`;
+      if (attempt < maxDiscoveryAttempts - 1) {
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
+      continue;
+    }
+    lastListError = "";
+    // The routing service carries the same version label but is a stable in-place Deployment,
+    // verified separately below — exclude it here by EXACT name (a substring match would
+    // also exclude a pool deployment that merely contains "routing-service" in its name).
+    const foundDeploys = new Set(
+      (newDeployResult.stdout?.trim().split("\n") ?? []).filter((n) => n && n !== routingDeploy),
+    );
+    missingDeploys = expectedDeploys.filter((deployName) => !foundDeploys.has(deployName));
+    if (missingDeploys.length === 0) break;
+    if (attempt < maxDiscoveryAttempts - 1) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+  }
+
+  if (lastListError) {
+    const edge = await deps.restoreEdgeToPreviousBuild();
+    throw new Error(
+      [
+        `Could not list expected pool Deployments for build "${buildId}"; refusing traffic cutover.`,
+        lastListError,
+        ...deps.edgeStatusLines(edge),
+      ].join("\n"),
+    );
+  }
+
+  if (missingDeploys.length > 0) {
+    const edge = await deps.restoreEdgeToPreviousBuild();
+    throw new Error(
+      [
+        `Expected pool Deployment(s) for build "${buildId}" did not appear: ${missingDeploys.join(", ")}. ` +
+          `Traffic was NOT switched — the previous build's pools are still serving.`,
+        ...deps.edgeStatusLines(edge),
+      ].join("\n"),
+    );
+  }
+
+  for (const deployName of expectedDeploys) {
     console.log(`    Waiting for ${deployName}...`);
     const rollout = await execCapture(
       "kubectl",
@@ -231,7 +297,7 @@ export async function waitPoolRollouts(ctx: GateContext): Promise<void> {
             `are still serving.`,
           // L14: kubectl rollout output carries controller/admission messages.
           `${sanitizeForTerminal((rollout.stderr || rollout.stdout).trim())}`,
-          `Inspect: kubectl logs deployment/${deployName} -n ${namespace} --tail=40`,
+          `Inspect: kubectl logs deployment/${deployName} -n ${namespace} -c pool-server --tail=40`,
           ...deps.edgeStatusLines(edge),
         ].join("\n"),
       );
@@ -321,6 +387,56 @@ export async function waitRoutingRollout(ctx: GateContext): Promise<void> {
         `Inspect: kubectl logs -l app.kubernetes.io/component=routing-service -n ${namespace} --tail=40`,
         ...deps.edgeStatusLines(edge),
       ].join("\n"),
+    );
+  }
+}
+
+// The earlier rollout wait can be minutes old by the time pools and GKE
+// backends are ready. Count only a fully observed, matching rollout. Ready
+// replicas alone can include the outgoing ReplicaSet during maxSurge.
+export async function confirmRoutingReady(
+  releaseName: string,
+  namespace: string,
+  safeBuildId: string,
+) {
+  assertSafeNamespace(namespace);
+  assertSafeReleaseName(releaseName);
+  const deployment = routingServiceDeploymentName(releaseName);
+  const fields = [
+    ".spec.template.metadata.labels.app\\.kubernetes\\.io/version",
+    ".metadata.generation",
+    ".status.observedGeneration",
+    ".spec.replicas",
+    ".status.replicas",
+    ".status.updatedReplicas",
+    ".status.readyReplicas",
+    ".status.availableReplicas",
+  ];
+  const result = await execCapture(
+    "kubectl",
+    [
+      "get",
+      "deployment",
+      deployment,
+      "-n",
+      namespace,
+      "-o",
+      "jsonpath=" + fields.map((f) => "{" + f + "}").join("|"),
+    ],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  );
+  const [version, generation, observed, desired, ...counts] = result.stdout.trim().split("|");
+  if (
+    result.exitCode !== 0 ||
+    version !== safeBuildId ||
+    !/^[1-9]\d*$/.test(generation ?? "") ||
+    observed !== generation ||
+    !/^[1-9]\d*$/.test(desired ?? "") ||
+    counts.length !== 4 ||
+    counts.some((n) => n !== desired)
+  ) {
+    throw new Error(
+      `Routing deployment ${deployment} is not fully available for build ${safeBuildId}; refusing selector switch`,
     );
   }
 }
@@ -469,6 +585,80 @@ export function computeCapacityTargets(
   return capacityTargets;
 }
 
+// The process can die after switching selectors but before restoring the bounds.
+// Record the temporary floor in the same patch as the bounds. A replacement Job
+// restores only that exact warm-up, never an unrelated autoscaler edit.
+const WARM_FLOOR = "adapter-k8s.io/warm-floor";
+function parseWarmup(marker: string) {
+  if (!/^\d+:\d+:\d+$/.test(marker)) return;
+  const [min, max, floor] = marker.split(":").map(Number) as [number, number, number];
+  if ([min, max, floor].every(Number.isSafeInteger) && min > 0 && max >= min && floor > min)
+    return { min, max, floor };
+  return undefined;
+}
+
+export async function recoverWarmedHpas(
+  releaseName: string,
+  namespace: string,
+  buildId: string,
+  pools: string[],
+) {
+  for (const pool of pools) {
+    const { hpa } = poolResourceNames(releaseName, pool, buildId);
+    const read = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "hpa",
+        hpa,
+        "-n",
+        namespace,
+        "-o",
+        "jsonpath={.metadata.annotations.adapter-k8s\\.io/warm-floor}",
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    const marker = read.stdout.trim();
+    if (read.exitCode === 0 && !marker) continue;
+    const bounds = parseWarmup(marker);
+    if (read.exitCode !== 0 || !bounds) {
+      console.warn(
+        `  ! Cannot confirm temporary HPA bounds for ${hpa}; verify the live autoscaler.`,
+      );
+      continue;
+    }
+    const { min, max, floor } = bounds;
+    const markerPath = "/metadata/annotations/adapter-k8s.io~1warm-floor";
+    const patch = [
+      { op: "test", path: markerPath, value: marker },
+      { op: "test", path: "/spec/minReplicas", value: floor },
+      { op: "test", path: "/spec/maxReplicas", value: Math.max(max, floor) },
+      { op: "replace", path: "/spec/minReplicas", value: min },
+      { op: "replace", path: "/spec/maxReplicas", value: max },
+      { op: "remove", path: markerPath },
+    ];
+    const restore = await execCapture(
+      "kubectl",
+      [
+        "patch",
+        "hpa",
+        hpa,
+        "-n",
+        namespace,
+        "--type=json",
+        "--field-manager=helm",
+        "-p",
+        JSON.stringify(patch),
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (restore.exitCode !== 0)
+      console.warn(
+        `  ! Could not restore temporary HPA bounds on ${hpa}; verify the live autoscaler.`,
+      );
+  }
+}
+
 export interface HpaWarmup {
   capacityTargets: Map<string, number>;
   /**
@@ -528,7 +718,10 @@ export async function warmUpHpas(
             // chart-rendered HPA, so the next `helm upgrade` must not conflict here.
             "--field-manager=helm",
             "-p",
-            JSON.stringify({ spec: { minReplicas: min, maxReplicas: max } }),
+            JSON.stringify({
+              metadata: { annotations: { [WARM_FLOOR]: null } },
+              spec: { minReplicas: min, maxReplicas: max },
+            }),
           ],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
@@ -584,7 +777,7 @@ export async function warmUpHpas(
         namespace,
         "--ignore-not-found",
         "-o",
-        "jsonpath={.metadata.name}|{.spec.minReplicas}|{.spec.maxReplicas}",
+        "jsonpath={.metadata.name}|{.spec.minReplicas}|{.spec.maxReplicas}|{.metadata.annotations.adapter-k8s\\.io/warm-floor}",
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
@@ -597,7 +790,7 @@ export async function warmUpHpas(
       );
     }
 
-    const [hpaFound, hpaMinField, hpaMaxField] = hpaRead.stdout.trim().split("|");
+    const [hpaFound, hpaMinField, hpaMaxField, marker] = hpaRead.stdout.trim().split("|");
     if (!hpaFound) {
       await abortWarmupSetup(
         `The new build's expected HPA ${newHpaName} was not found after Helm applied the ` +
@@ -617,6 +810,20 @@ export async function warmUpHpas(
       );
     }
 
+    // A previous Job may have stopped before switching even the first Service.
+    // Carry its original bounds through a second warm-up or a no-op retry.
+    const prior = marker ? parseWarmup(marker) : undefined;
+    if (
+      marker &&
+      (!prior || prior.floor !== hpaMin || Math.max(prior.max, prior.floor) !== hpaMax)
+    ) {
+      await abortWarmupSetup(
+        `Cannot reconcile temporary warm-up bounds on ${newHpaName}. Check the live autoscaler before retrying.`,
+      );
+    }
+    const min = prior?.min ?? hpaMin;
+    const max = prior?.max ?? hpaMax;
+    if (prior) warmedHpas.push({ name: newHpaName, min, max });
     if (outgoing !== undefined && hpaMin < outgoing) {
       const warmMin = outgoing;
       const warmMax = Math.max(hpaMax, warmMin);
@@ -637,7 +844,10 @@ export async function warmUpHpas(
           "--type=merge",
           "--field-manager=helm",
           "-p",
-          JSON.stringify({ spec: { minReplicas: warmMin, maxReplicas: warmMax } }),
+          JSON.stringify({
+            metadata: { annotations: { [WARM_FLOOR]: [min, max, warmMin].join(":") } },
+            spec: { minReplicas: warmMin, maxReplicas: warmMax },
+          }),
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
@@ -650,7 +860,7 @@ export async function warmUpHpas(
             `remove the required capacity. Nothing was cut over.`,
         );
       }
-      warmedHpas.push({ name: newHpaName, min: hpaMin, max: hpaMax });
+      if (!prior) warmedHpas.push({ name: newHpaName, min, max });
     }
   }
 
@@ -751,15 +961,19 @@ export async function waitReadyCapacity(
         `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId},app.kubernetes.io/component!=routing-service`,
         "-o",
         // The component label IS the pool name (deployment.ts stamps it), which is what
-        // makes the per-pool count below exact without parsing pod names.
-        'jsonpath={range .items[*]}{.metadata.name}|{.status.conditions[?(@.type=="Ready")].status}|{.metadata.labels.app\\.kubernetes\\.io/component}{"\\n"}{end}',
+        // makes the per-pool count below exact without parsing pod names. Also fetch
+        // deletionTimestamp and phase so Terminating or terminal (Failed/Succeeded) pods
+        // from preemptions/evictions neither count toward capacity nor fail allHealthy.
+        'jsonpath={range .items[*]}{.metadata.name}|{.status.conditions[?(@.type=="Ready")].status}|{.metadata.labels.app\\.kubernetes\\.io/component}|{.metadata.deletionTimestamp}|{.status.phase}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (podsResult.exitCode === 0) {
       for (const line of podsResult.stdout.trim().split("\n")) {
-        const [podName, ready, component] = line.split("|");
+        const [podName, ready, component, deletionTimestamp, phase] = line.split("|");
         if (!podName) continue; // selector already scoped to this build's pool pods
+        if (deletionTimestamp) continue; // Terminating pod — ignore
+        if (phase === "Failed" || phase === "Succeeded") continue; // Terminal pod — ignore
         checkedCount++;
         if (ready !== "True") {
           allHealthy = false;
@@ -843,6 +1057,8 @@ export async function waitReadyCapacity(
             podName,
             "-n",
             namespace,
+            "-c",
+            "pool-server",
             "--",
             "node",
             "-e",
@@ -866,7 +1082,7 @@ export async function waitReadyCapacity(
         // Get last error from logs
         const logsResult = await execCapture(
           "kubectl",
-          ["logs", podName, "-n", namespace, "--tail=20"],
+          ["logs", podName, "-n", namespace, "-c", "pool-server", "--tail=20"],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (logsResult.exitCode === 0) {
@@ -915,14 +1131,17 @@ export async function waitPreviousBuildServing(opts: {
   namespace: string;
   previousBuildId: string;
   safePreviousBuild: string;
-  previousDeploys: { name: string }[];
+  previousDeploys: { name: string; pool?: string }[];
+  pollIntervalMs?: number;
+  maxServeAttempts?: number;
 }): Promise<void> {
   const { releaseName, namespace, previousBuildId, safePreviousBuild, previousDeploys } = opts;
   console.log(`  → Verifying previous build pods are serving...`);
   const HEALTHZ_SNIPPET =
     'const http=require("http");http.get("http://localhost:3000/healthz",r=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))';
   let serving = false;
-  const maxServeAttempts = 24; // ~2 minutes at 5s intervals
+  const maxServeAttempts = opts.maxServeAttempts ?? 24; // ~2 minutes at 5s intervals
+  const pollIntervalMs = opts.pollIntervalMs ?? 5000;
   for (let attempt = 0; attempt < maxServeAttempts && !serving; attempt++) {
     const podsResult = await execCapture(
       "kubectl",
@@ -934,24 +1153,53 @@ export async function waitPreviousBuildServing(opts: {
         "-l",
         `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safePreviousBuild},app.kubernetes.io/component!=routing-service`,
         "-o",
-        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        'jsonpath={range .items[*]}{.metadata.name}|{.metadata.labels.app\\.kubernetes\\.io/component}|{.metadata.deletionTimestamp}|{.status.phase}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     const pods =
-      podsResult.exitCode === 0 ? podsResult.stdout.trim().split("\n").filter(Boolean) : [];
+      podsResult.exitCode === 0
+        ? podsResult.stdout
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => {
+              const [name, component, deletionTimestamp, phase] = line.split("|");
+              return { name: name ?? "", component: component ?? "", deletionTimestamp, phase };
+            })
+            .filter(
+              (p) =>
+                p.name && !p.deletionTimestamp && p.phase !== "Failed" && p.phase !== "Succeeded",
+            )
+        : [];
     let allServing = pods.length > 0;
     for (const previousDeploy of previousDeploys) {
       if (!allServing) break;
-      // Pod names are <deployment>-<replicaset-hash>-<rand>; the trailing "-" in the
-      // prefix keeps this exact (a build id suffix can never contain "-<hash>" ambiguity
-      // because the deployment name itself is fixed).
-      const depPods = pods.filter((p) => p.startsWith(`${previousDeploy.name}-`));
+      // Match rollback pods by their exact `app.kubernetes.io/component` label (the pool name).
+      // Matching by `${previousDeploy.name}-` prefix breaks when the Deployment name hits the
+      // 63-char K8s limit and Kubernetes truncates the generated ReplicaSet/Pod name prefix.
+      // Fall back to prefix matching only if a caller/mock omitted component metadata.
+      const depPods = pods.filter((p) =>
+        previousDeploy.pool && p.component
+          ? p.component === previousDeploy.pool
+          : p.name.startsWith(`${previousDeploy.name}-`),
+      );
       let depServing = false;
       for (const pod of depPods) {
         const healthz = await execCapture(
           "kubectl",
-          ["exec", pod, "-n", namespace, "--", "node", "-e", HEALTHZ_SNIPPET],
+          [
+            "exec",
+            pod.name,
+            "-n",
+            namespace,
+            "-c",
+            "pool-server",
+            "--",
+            "node",
+            "-e",
+            HEALTHZ_SNIPPET,
+          ],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (healthz.exitCode === 0) {
@@ -965,7 +1213,7 @@ export async function waitPreviousBuildServing(opts: {
       serving = true;
       console.log(`    Previous build is serving ✓`);
     } else if (attempt < maxServeAttempts - 1) {
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
   }
   if (!serving) {
@@ -973,7 +1221,7 @@ export async function waitPreviousBuildServing(opts: {
       `Previous build ${previousBuildId} did not pass /healthz within 2 minutes. Traffic ` +
         `was NOT switched — the current build is still serving. Both builds were left scaled ` +
         `up; investigate (kubectl logs -n ${namespace} -l ` +
-        `app.kubernetes.io/version=${safePreviousBuild}) and ` +
+        `app.kubernetes.io/version=${safePreviousBuild} -c pool-server) and ` +
         `re-run the rollback.`,
     );
   }

@@ -1,8 +1,11 @@
 // src/emit/templates/network-policy.ts
 import {
+  assertSafeAnnotationName,
   assertSafeCidr,
+  assertSafeNamespace,
   assertSafePoolName,
   assertSafeReleaseName,
+  routingServiceResourceNames,
   sanitizeK8sName,
 } from "./utils.js";
 import { GKE_GFE_PROXY_CIDRS, GKE_HEALTH_CHECK_PROBE_CIDRS } from "../../target/ingress-sources.js";
@@ -223,9 +226,12 @@ export function renderNetworkPolicies({
 
   // The CIDR list is only ever expanded by helm from values the deploy CLI sets; keep
   // the `range` at column 0 so the rendered `- "cidr"` lines indent under `except:`.
-  const broadFrom = `        - ipBlock:
+  // Only emit each address family's `/0` block when `podCidrs` supplies at least one
+  // same-family pod exclusion CIDR — emitting an un-excepted `"::/0"` on a dual-stack
+  // cluster whose IPv6 pod CIDR was not supplied would allow every in-cluster pod over IPv6.
+  const broadFrom = `{{- if regexMatch "(^|,)[^,:]+/[0-9]+(,|$)" (join "," .Values.global.networkPolicy.podCidrs) }}
+        - ipBlock:
             cidr: 0.0.0.0/0
-{{- if regexMatch "(^|,)[^,:]+/[0-9]+(,|$)" (join "," .Values.global.networkPolicy.podCidrs) }}
             except:
 {{- range .Values.global.networkPolicy.podCidrs }}
 {{- if not (contains ":" .) }}
@@ -233,9 +239,9 @@ export function renderNetworkPolicies({
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if contains ":" (join "," .Values.global.networkPolicy.podCidrs) }}
         - ipBlock:
             cidr: "::/0"
-{{- if contains ":" (join "," .Values.global.networkPolicy.podCidrs) }}
             except:
 {{- range .Values.global.networkPolicy.podCidrs }}
 {{- if contains ":" . }}
@@ -251,16 +257,16 @@ export function renderNetworkPolicies({
   // Charset-check anything reaching a selector: these become label keys/values and a
   // namespace name in rendered YAML.
   for (const sel of sources.podSelectors) {
-    if (sel.namespace !== undefined && !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(sel.namespace)) {
-      throw new Error(`Invalid gateway namespace ${JSON.stringify(sel.namespace)}.`);
-    }
+    if (sel.namespace !== undefined) assertSafeNamespace(sel.namespace);
     for (const [k, v] of Object.entries(sel.labels)) {
+      assertSafeAnnotationName(k);
       // The release-namespace expression is the single permitted helm value (see
-      // RELEASE_NAMESPACE_EXPR); everything else must be a plain label value. Anything looser
-      // would let a config-supplied string inject template directives into the chart.
+      // RELEASE_NAMESPACE_EXPR); everything else must be a plain label value (<= 63 chars).
       const valueOk =
-        v === RELEASE_NAMESPACE_EXPR || /^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(v);
-      if (!/^[A-Za-z0-9]([-A-Za-z0-9_./]*[A-Za-z0-9])?$/.test(k) || !valueOk) {
+        typeof v === "string" &&
+        (v === RELEASE_NAMESPACE_EXPR ||
+          (v.length <= 63 && /^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(v)));
+      if (!valueOk) {
         throw new Error(
           `Invalid ingress selector label ${JSON.stringify(k)}: ${JSON.stringify(v)}.`,
         );
@@ -311,10 +317,11 @@ ${strictIngressFrom}
             cidr: {{ . | quote }}
 {{- end }}`;
 
+  const routingPolicyName = routingServiceResourceNames(releaseName).networkPolicy;
   const routingPolicy = `apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: ${releaseName}-routing-service
+  name: ${routingPolicyName}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service

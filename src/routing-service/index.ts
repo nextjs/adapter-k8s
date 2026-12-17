@@ -6,6 +6,11 @@ import { pathToFileURL } from "node:url";
 import type { RoutingManifest } from "../types.js";
 import { assertValidRoutingManifest } from "../routing-common.js";
 import {
+  assertSafeNamespace,
+  assertSafeReleaseName,
+  routingServiceResourceNames,
+} from "../emit/templates/utils.js";
+import {
   assertSupportedNextVersion,
   SUPPORTED_NEXT_RELEASE_LINE,
 } from "../next-runtime/version.js";
@@ -59,7 +64,33 @@ import { createRoutingServer, startHealthServer } from "./server.js";
  *  - BAKED_CONFIG_DIR unset → skip. Only local emulate/tests run without it, and an attacker
  *    cannot unset it: it is baked into the image and the root filesystem is read-only.
  */
-export function assertManifestMatchesImage(mountedManifestPath: string): void {
+export function parseBoundedEnvInt(
+  name: string,
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid ${name}: expected integer in ${min}..${max}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(
+      `Invalid ${name}: expected integer in ${min}..${max}, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
+}
+
+export function assertManifestMatchesImage(
+  mountedManifestPath: string,
+  parsedMounted?: unknown,
+): void {
   const bakedDir = process.env.BAKED_CONFIG_DIR;
   if (!bakedDir) return; // emulate / tests — no baked copy to compare against
   const bakedPath = path.join(bakedDir, "routing-manifest.json");
@@ -71,17 +102,20 @@ export function assertManifestMatchesImage(mountedManifestPath: string): void {
         `against it; refusing to start rather than trust the mount.`,
     );
   }
-  const digest = (file: string): string => {
+  const digestValue = (parsed: unknown): string =>
+    createHash("sha256").update(JSON.stringify(parsed)).digest("hex");
+  const digestFile = (file: string): string => {
     // Canonicalize before hashing so YAML/kubectl round-tripping cannot fail a legitimate
     // manifest: only the CONTENT is being compared, not its formatting.
     const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
-    return createHash("sha256").update(JSON.stringify(parsed)).digest("hex");
+    return digestValue(parsed);
   };
   let mountedDigest: string;
   let bakedDigest: string;
   try {
-    mountedDigest = digest(mountedManifestPath);
-    bakedDigest = digest(bakedPath);
+    mountedDigest =
+      parsedMounted !== undefined ? digestValue(parsedMounted) : digestFile(mountedManifestPath);
+    bakedDigest = digestFile(bakedPath);
   } catch (err) {
     throw new Error(
       `Could not verify the mounted routing manifest against the build's own copy ` +
@@ -101,6 +135,28 @@ export function assertManifestMatchesImage(mountedManifestPath: string): void {
         `modified out of band.`,
     );
   }
+}
+
+/**
+ * Read, parse, validate, and verify the routing manifest against the image's baked copy from a
+ * SINGLE read of `manifestPath` (eliminating the read-then-re-read TOCTOU window).
+ */
+export function loadVerifiedRoutingManifest(manifestPath: string): RoutingManifest {
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Routing manifest not found: ${manifestPath}`);
+  }
+  let parsedManifest: unknown;
+  try {
+    parsedManifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
+  } catch (err) {
+    throw new Error(
+      `Routing manifest at ${manifestPath} is not valid JSON: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  assertValidRoutingManifest(parsedManifest, manifestPath);
+  assertManifestMatchesImage(manifestPath, parsedManifest);
+  return parsedManifest as RoutingManifest;
 }
 
 /** Transport for the ext_proc listener. */
@@ -167,7 +223,11 @@ export function ensureTlsIdentity(): void {
   if (existsSync(certFile) && existsSync(keyFile)) return;
   const release = process.env.RELEASE_NAME ?? "nextjs";
   const namespace = process.env.NAMESPACE ?? "default";
-  const serviceName = `${release}-routing-service`;
+  // Validate before interpolating into OpenSSL -subj / -addext so malformed env values cannot
+  // inject extra X.509 RDN attributes or SAN entries.
+  assertSafeReleaseName(release);
+  assertSafeNamespace(namespace);
+  const serviceName = routingServiceResourceNames(release).service;
   try {
     mkdirSync(path.dirname(certFile), { recursive: true });
     mkdirSync(path.dirname(keyFile), { recursive: true });
@@ -223,35 +283,15 @@ async function main() {
   const buildId = process.env.NEXT_BUILD_ID;
   if (!buildId) throw new Error("NEXT_BUILD_ID environment variable is required");
 
-  const port = parseInt(process.env.PORT ?? "8443", 10);
+  const port = parseBoundedEnvInt("PORT", process.env.PORT, 8443, 1, 65535);
   const configDir = process.env.CONFIG_DIR ?? "/config";
   // Fail-open by default (preserves historical behavior). Set ROUTING_FAIL_OPEN=false
   // to fail closed (respond 500) when the routing handler throws.
   const failOpen = process.env.ROUTING_FAIL_OPEN !== "false";
 
-  // Load routing manifest
+  // Load routing manifest (single-read parse + structural validation + baked-image verification).
   const manifestPath = path.join(configDir, "routing-manifest.json");
-  if (!existsSync(manifestPath)) {
-    throw new Error(`Routing manifest not found: ${manifestPath}`);
-  }
-  // N40. Parse errors used to surface as a bare SyntaxError with no context, and a
-  // STRUCTURALLY wrong (but parseable) manifest — or one carrying a route `sourceRegex` this
-  // runtime's V8 rejects — was accepted here and only failed later, inside resolveRoutes, on
-  // every request. With middleware present `failOpen` is false, so that is a 500 on everything
-  // while `/healthz` keeps answering 200 and nothing evicts the pod. Validate at boot, in front
-  // of the readiness gate, exactly as the TLS identity and the middleware module already are.
-  let parsedManifest: unknown;
-  try {
-    parsedManifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
-  } catch (err) {
-    throw new Error(
-      `Routing manifest at ${manifestPath} is not valid JSON: ` +
-        `${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  assertValidRoutingManifest(parsedManifest, manifestPath);
-  assertManifestMatchesImage(manifestPath);
-  const manifest: RoutingManifest = parsedManifest as RoutingManifest;
+  const manifest = loadVerifiedRoutingManifest(manifestPath);
   const nextSupport = assertSupportedNextVersion(
     manifest.nextVersion,
     `Routing manifest at ${manifestPath}`,
@@ -307,16 +347,33 @@ async function main() {
 
   // Per-request budget: shed slow requests before the ext_proc deadline (default 4s,
   // under GCP's 5s callout timeout). Set 0 to disable.
-  const timeoutMs = parseInt(process.env.ROUTING_REQUEST_TIMEOUT_MS ?? "4000", 10);
-  const drainDelayMs = Number(process.env.ROUTING_DRAIN_DELAY_MS ?? "0");
-  if (!Number.isSafeInteger(drainDelayMs) || drainDelayMs < 0 || drainDelayMs > 120_000)
-    throw new Error("Invalid ROUTING_DRAIN_DELAY_MS: expected 0..120000");
+  const timeoutMs = parseBoundedEnvInt(
+    "ROUTING_REQUEST_TIMEOUT_MS",
+    process.env.ROUTING_REQUEST_TIMEOUT_MS,
+    4000,
+    0,
+    600_000,
+  );
+  const drainDelayMs = parseBoundedEnvInt(
+    "ROUTING_DRAIN_DELAY_MS",
+    process.env.ROUTING_DRAIN_DELAY_MS,
+    0,
+    0,
+    120_000,
+  );
   const listenHost = process.env.ADAPTER_K8S_LISTEN_HOST;
 
   // Create handler and server. Mint the TLS identity first so createRoutingServer sees the
   // cert files (or their deliberate absence, after a generation failure) when it picks its
   // transport.
-  const handler = createRequestHandler(manifest, middlewareModule, { timeoutMs });
+  const handler = createRequestHandler(manifest, middlewareModule, {
+    // The deployment ID can differ from the Next data-route build ID in the manifest.
+    deploymentBuildId: buildId,
+    committedBuildFile: "/committed/build-id",
+    initialBuildMismatch: process.env.ADAPTER_K8S_INITIAL_BUILD_MISMATCH === "true",
+    timeoutMs,
+    releaseManagedByServer: true,
+  });
   ensureTlsIdentity();
   const server = createRoutingServer({ handler, port, host: listenHost, failOpen, timeoutMs });
 
@@ -332,7 +389,7 @@ async function main() {
     ready = false;
     console.log(`Routing readiness withdrawn; serving callouts for ${drainDelayMs}ms before drain`);
   };
-  const healthPort = parseInt(process.env.HEALTH_PORT ?? "8081", 10);
+  const healthPort = parseBoundedEnvInt("HEALTH_PORT", process.env.HEALTH_PORT, 8081, 1, 65535);
   const health = await startHealthServer(healthPort, () => ready, listenHost, beginDrain);
 
   // Graceful shutdown
@@ -344,12 +401,19 @@ async function main() {
     // Keep HTTP readiness observable as 503 while the data listener still serves.
     // A preStop sleep kept both TCP health and readiness green until listener close,
     // producing a 33s ext_proc failure window on the 2026-09-18 GKE rollout.
-    await server.stop({
-      delayMs: Math.max(0, Math.ceil(drainDelayMs - (performance.now() - drainStarted!))),
-    });
-    await health.close().catch(() => {});
+    let exitCode = 0;
+    try {
+      await server.stop({
+        delayMs: Math.max(0, Math.ceil(drainDelayMs - (performance.now() - drainStarted!))),
+      });
+    } catch (err) {
+      exitCode = 1;
+      console.error("Routing service drain error:", err);
+    } finally {
+      await health.close().catch(() => {});
+    }
     console.log("Routing service drain complete");
-    process.exit(0);
+    process.exit(exitCode);
   };
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);

@@ -48,7 +48,7 @@ describe("validatedForwardedProtocol", () => {
     ["javascript,https", undefined, "garbage leftmost element does not fall further right"],
     ["https;q=1,https", undefined, "parameters are not part of this field's grammar"],
     ["https,javascript", "https", "junk appended by an inner hop cannot demote the outer hop"],
-  ] as const)("%j → %s (%s)", (value, expected) => {
+  ] as const)("%j → %s (%s)", (value, expected, _why) => {
     expect(validatedForwardedProtocol(withHeader(value as string | string[] | undefined))).toBe(
       expected,
     );

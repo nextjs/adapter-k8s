@@ -1,5 +1,6 @@
 // src/emit/dockerfiles.ts
 import { DEFAULT_TARGET_PLATFORM, targetNodeCpu, type TargetPlatform } from "../target-platform.js";
+import { assertSafeBuildId, assertSafePoolName } from "./templates/utils.js";
 
 // Node 24 is the tested runtime and required image: scoped regexp modifiers preserve Next's
 // split custom-route/filesystem-route case policy across @next/routing's single global flag.
@@ -20,6 +21,9 @@ export const DEFAULT_EMITTED_NODE_VERSION = "24";
  */
 export const NODE_BASE_DIGEST_ENV = "ADAPTER_K8S_NODE_BASE_DIGEST";
 
+/** Optional immutable digest for the Go builder stage used when middleCache is enabled. */
+export const GO_BUILDER_DIGEST_ENV = "ADAPTER_K8S_GO_BUILDER_DIGEST";
+
 function baseImageRef(): string {
   const digest = process.env[NODE_BASE_DIGEST_ENV];
   if (!digest) return `node:${DEFAULT_EMITTED_NODE_VERSION}-slim`;
@@ -30,6 +34,18 @@ function baseImageRef(): string {
     );
   }
   return `node:${DEFAULT_EMITTED_NODE_VERSION}-slim@${digest}`;
+}
+
+function goBuilderImageRef(): string {
+  const digest = process.env[GO_BUILDER_DIGEST_ENV];
+  if (!digest) return "golang:1.26-bookworm";
+  if (!/^sha256:[a-f0-9]{64}$/.test(digest)) {
+    throw new Error(
+      `Invalid ${GO_BUILDER_DIGEST_ENV}: ${JSON.stringify(digest)} — expected sha256:<64 hex>. ` +
+        `It is interpolated into the emitted Dockerfile's middle-cache builder FROM line.`,
+    );
+  }
+  return `golang:1.26-bookworm@${digest}`;
 }
 
 // installSharpVersion lands inside a Dockerfile RUN instruction — validate at the
@@ -48,7 +64,7 @@ function assertSafeSharpVersion(version: string): void {
 // is static and shared by the Node container and its Go-only sidecar.
 function middleCacheBuild(source: string, enabled: boolean): string {
   if (!enabled) return "";
-  return `FROM golang:1.26-bookworm AS middle-cache-build
+  return `FROM ${goBuilderImageRef()} AS middle-cache-build
 WORKDIR /build
 COPY ${source}/config/middle-cache.go ./main.go
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /middle-cache main.go
@@ -61,21 +77,38 @@ function middleCacheCopy(enabled: boolean): string {
     : "";
 }
 
-// The in-image sharp install, shared by both emitted app Dockerfiles.
-// Keep it outside /app: npm would otherwise prune traced packages that are deliberately
-// absent from the minimal staged package.json before the container ever starts.
-function sharpInstallStep(installSharpVersion: string, targetPlatform: TargetPlatform): string {
+// The in-image sharp install, shared by all emitted app Dockerfiles.
+// Built in an isolated stage so Docker caches the npm install purely by sharp version +
+// target platform (unaffected by app code edits), and copied into /app/node_modules with
+// --chown=node:node so no root-owned files or npm cache residue land in the runtime layer.
+function sharpBuildStage(
+  installSharpVersion: string | undefined,
+  targetPlatform: TargetPlatform,
+): string {
+  if (installSharpVersion === undefined) return "";
   assertSafeSharpVersion(installSharpVersion);
   const cpu = targetNodeCpu(targetPlatform);
   return `# Build host had no ${targetPlatform} sharp binding to stage — install it in-image so
 # /_next/image gets the native package matching this single-platform image.
+FROM ${baseImageRef()} AS sharp-install
 RUN npm install --prefix /tmp/adapter-k8s-sharp --no-save --no-audit --no-fund \\
     --os=linux --cpu=${cpu} --libc=glibc sharp@${installSharpVersion} \\
- && cp -R /tmp/adapter-k8s-sharp/node_modules/. /app/node_modules/ \\
- && rm -rf /tmp/adapter-k8s-sharp \\
  && npm cache clean --force
 `;
 }
+
+function sharpCopyStep(installSharpVersion: string | undefined): string {
+  return installSharpVersion === undefined
+    ? ""
+    : "COPY --from=sharp-install --chown=node:node /tmp/adapter-k8s-sharp/node_modules/ /app/node_modules/\n";
+}
+
+// npm is needed only for the optional build-time sharp fallback. Runtime entrypoints
+// execute Node directly; carrying package-manager dependencies leaves unrelated CVEs
+// in every app/routing image even when the Node executable itself is patched.
+const runtimeToolingCleanup = `RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \\
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+`;
 
 export function generateDockerfile({
   containerStrategy: _containerStrategy,
@@ -96,14 +129,15 @@ export function generateDockerfile({
   installSharpVersion?: string;
   middleCache?: boolean;
 }): string {
+  assertSafeBuildId(buildId);
   // `=== undefined` (not falsy): an EMPTY version string must reach the validator, which
   // rejects it, rather than silently skipping the install step.
-  const sharpInstall =
-    installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
-  return `${middleCacheBuild(".", middleCache)}FROM ${baseImageRef()}
+  const sharpStage = sharpBuildStage(installSharpVersion, targetPlatform);
+  const sharpCopy = sharpCopyStep(installSharpVersion);
+  return `${middleCacheBuild(".", middleCache)}${sharpStage}FROM ${baseImageRef()}
 ${middleCacheCopy(middleCache)}WORKDIR /app
 COPY --chown=node:node . .
-${sharpInstall}ENV NODE_ENV=production
+${sharpCopy}${runtimeToolingCleanup}ENV NODE_ENV=production
 ENV NEXT_BUILD_ID=${buildId}
 ENV CONFIG_DIR=/app/config
 EXPOSE 3000
@@ -132,15 +166,17 @@ export function generatePoolDockerfile({
   installSharpVersion?: string;
   middleCache?: boolean;
 }): string {
+  assertSafePoolName(poolName);
+  assertSafeBuildId(buildId);
   // `=== undefined` (not falsy): an EMPTY version string must reach the validator, which
   // rejects it, rather than silently skipping the install step.
-  const sharpInstall =
-    installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
+  const sharpStage = sharpBuildStage(installSharpVersion, targetPlatform);
+  const sharpCopy = sharpCopyStep(installSharpVersion);
   // context/ is prepared by the adapter with exactly what's needed.
-  return `${middleCacheBuild("context", middleCache)}FROM ${baseImageRef()}
+  return `${middleCacheBuild("context", middleCache)}${sharpStage}FROM ${baseImageRef()}
 ${middleCacheCopy(middleCache)}WORKDIR /app
 COPY --chown=node:node context/ .
-${sharpInstall}ENV NODE_ENV=production
+${sharpCopy}${runtimeToolingCleanup}ENV NODE_ENV=production
 ENV POOL_NAME=${poolName}
 ENV NEXT_BUILD_ID=${buildId}
 ENV CONFIG_DIR=/app/config
@@ -162,12 +198,13 @@ export function generatePoolBaseDockerfile({
   installSharpVersion?: string;
   middleCache?: boolean;
 }): string {
-  const sharpInstall =
-    installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
-  return `${middleCacheBuild("content", middleCache)}FROM ${baseImageRef()}
+  assertSafeBuildId(buildId);
+  const sharpStage = sharpBuildStage(installSharpVersion, targetPlatform);
+  const sharpCopy = sharpCopyStep(installSharpVersion);
+  return `${middleCacheBuild("content", middleCache)}${sharpStage}FROM ${baseImageRef()}
 ${middleCacheCopy(middleCache)}WORKDIR /app
 COPY --chown=node:node dependencies/ .
-${sharpInstall}COPY --chown=node:node content/ .
+${sharpCopy}${runtimeToolingCleanup}COPY --chown=node:node content/ .
 COPY --chown=node:node fetch-cache/ .
 ENV NODE_ENV=production
 ENV NEXT_BUILD_ID=${buildId}
@@ -186,6 +223,8 @@ export function generateLayeredPoolDockerfile({
   poolName: string;
   buildId: string;
 }): string {
+  assertSafePoolName(poolName);
+  assertSafeBuildId(buildId);
   return `ARG POOL_BASE_IMAGE=localhost/adapter-k8s-pool-base-required--update-cli:latest
 FROM \${POOL_BASE_IMAGE}
 COPY --chown=node:node context/ .
@@ -199,6 +238,7 @@ CMD ["node", "pool-server.cjs"]
 }
 
 export function generateRoutingServiceDockerfile({ buildId }: { buildId: string }): string {
+  assertSafeBuildId(buildId);
   // GCP ext_proc callouts reach the routing service over HTTP/2 *with TLS* (a plaintext
   // gRPC health check still passes, which is why an h2c server looks healthy but the
   // callout silently fails). The cert is NOT baked into the image: the routing service
@@ -212,7 +252,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssl \\
  && rm -rf /var/lib/apt/lists/*
 COPY --chown=node:node context/ .
-ENV NODE_ENV=production
+${runtimeToolingCleanup}ENV NODE_ENV=production
 ENV NEXT_BUILD_ID=${buildId}
 ENV CONFIG_DIR=/app/config
 # S1 (SECURITY). The IMMUTABLE, build-authored copy of this build's routing manifest.

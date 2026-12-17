@@ -1,7 +1,8 @@
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { Duplex, PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import { handleWebSocketUpgrade } from "../../src/pool-server/websocket-upgrade.js";
+import { parseDispatchRouteMatches } from "../../src/pool-server/dispatch-metadata.js";
 import { applyIncomingRequestTrustBoundary } from "../../src/pool-server/server.js";
 import { INTERNAL_DISPATCH_PROOF_HEADER, verifyDispatchProof } from "../../src/routing-common.js";
 
@@ -18,9 +19,13 @@ function captureSocket() {
 class NetworkLikeSocket extends Duplex {
   readonly writes: Buffer[] = [];
 
-  _read() {}
+  override _read() {}
 
-  _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+  override _write(
+    chunk: Buffer,
+    _encoding: BufferEncoding,
+    callback: (error?: Error | null) => void,
+  ) {
     this.writes.push(Buffer.from(chunk));
     callback();
   }
@@ -97,7 +102,12 @@ function dependencies(
 
 describe("handleWebSocketUpgrade", () => {
   it("invokes Next's generated entrypoint once with raw primitives and request metadata", async () => {
-    const upgradeHandler = vi.fn(async () => ({ upgraded: true, statusCode: 101 }));
+    const upgradeHandler = vi.fn(
+      async (_context: { requestMeta: Record<string, unknown> }, _transport: unknown) => ({
+        upgraded: true,
+        statusCode: 101,
+      }),
+    );
     const { deps } = dependencies({ upgradeHandler });
     const req = request(undefined, { "x-forwarded-proto": "https" });
     const { socket } = captureSocket();
@@ -499,7 +509,7 @@ describe("handleWebSocketUpgrade", () => {
     ],
   ] as const)(
     "same-origin authority for x-forwarded-proto %j (encrypted=%s, Origin %s) allows=%s",
-    async (forwardedProto, encrypted, origin, allowed) => {
+    async (forwardedProto, encrypted, origin, allowed, _why) => {
       const { deps, resolve } = dependencies({
         upgradeHandler: async () => ({ upgraded: true, statusCode: 101 }),
       });
@@ -766,6 +776,57 @@ describe("handleWebSocketUpgrade", () => {
     }
   });
 
+  it("omits x-route-matches on non-dynamic cross-pool WebSocket hops so the owning pool trusts dispatch without re-running middleware", async () => {
+    let siblingHeaders: Record<string, string | string[] | undefined> | undefined;
+    let siblingTrusted = false;
+    let siblingSocket: Duplex | undefined;
+    const sibling = createServer();
+    sibling.on("upgrade", (req, sock) => {
+      siblingSocket = sock;
+      siblingTrusted = applyIncomingRequestTrustBoundary(req, {
+        internalSecret: "internal-secret",
+      });
+      siblingHeaders = req.headers;
+      sock.write(
+        "HTTP/1.1 101 Switching Protocols\r\n" +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n\r\n",
+      );
+    });
+    await new Promise<void>((resolve) => sibling.listen(0, "127.0.0.1", () => resolve()));
+    const address = sibling.address();
+    if (!address || typeof address === "string") throw new Error("expected tcp port");
+
+    const { deps } = dependencies({
+      resolution: {
+        pool: "chat",
+        matchedPathname: "/ws",
+        routeMatches: null,
+      },
+    });
+    deps.internalSecret = "internal-secret";
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port: address.port });
+    const socket = new NetworkLikeSocket();
+
+    try {
+      await expect(
+        handleWebSocketUpgrade(deps, request("/ws"), socket, Buffer.alloc(0)),
+      ).resolves.toBe("accepted-tunnel");
+      expect(siblingTrusted).toBe(true);
+      expect(siblingHeaders?.["x-output-id"]).toBe("/ws");
+      expect(siblingHeaders?.["x-mw-evaluated"]).toBe("ran");
+      expect(siblingHeaders?.["x-route-matches"]).toBeUndefined();
+      expect(parseDispatchRouteMatches(siblingHeaders?.["x-route-matches"])).toEqual({
+        ok: true,
+        value: undefined,
+      });
+    } finally {
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => sibling.close(() => resolve()));
+    }
+  });
+
   it("bounds a generated handler that never finishes accepting", async () => {
     const upgradeHandler = vi.fn(() => new Promise(() => undefined));
     const { deps } = dependencies({ upgradeHandler, handshakeTimeoutMs: 20 });
@@ -819,6 +880,162 @@ describe("handleWebSocketUpgrade", () => {
       expect(handlerLoader.loadUpgrade).not.toHaveBeenCalled();
     } finally {
       errorSpy.mockRestore();
+    }
+  });
+
+  it("strips x-adapter-middle-cache and x-adapter-asset headers on incoming upgrades", async () => {
+    let seenHeaders: Record<string, unknown> = {};
+    const upgradeHandler = vi.fn(
+      async (_ctx: unknown, runtime: { node: { req: IncomingMessage; socket: Duplex } }) => {
+        seenHeaders = { ...runtime.node.req.headers };
+        runtime.node.socket.end(
+          "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        return { upgraded: true };
+      },
+    );
+    const { deps } = dependencies({ upgradeHandler });
+    const { socket } = captureSocket();
+    const req = request("/rooms/alpha", {
+      "x-adapter-middle-cache": "1",
+      "x-adapter-asset": "spoofed",
+    });
+    await expect(handleWebSocketUpgrade(deps, req, socket, Buffer.alloc(0))).resolves.toBe(
+      "accepted-local",
+    );
+    expect(seenHeaders["x-adapter-middle-cache"]).toBeUndefined();
+    expect(seenHeaders["x-adapter-asset"]).toBeUndefined();
+  });
+
+  it("answers 504 (not 502) and flushes the response when a cross-pool WS handshake times out", async () => {
+    let siblingSocket: Duplex | undefined;
+    const silentSibling = createServer(() => undefined);
+    silentSibling.on("upgrade", (_req, sock) => {
+      siblingSocket = sock;
+      // Hold open until deadline fires.
+    });
+    await new Promise<void>((resolve) => silentSibling.listen(0, "127.0.0.1", resolve));
+    const port = (silentSibling.address() as { port: number }).port;
+    const { deps } = dependencies({
+      handshakeTimeoutMs: 40,
+      resolution: {
+        kind: "route",
+        pool: "other",
+        matchedPathname: "/ws",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      },
+    });
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port });
+    const { socket, text } = captureSocket();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await expect(handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0))).resolves.toBe(
+        "rejected",
+      );
+      expect(text()).toContain("HTTP/1.1 504 Gateway Timeout");
+    } finally {
+      errorSpy.mockRestore();
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => silentSibling.close(() => resolve()));
+    }
+  });
+
+  it("emits Upgrade without duplicating Connection on a 426 rejection response", async () => {
+    const { deps } = dependencies({
+      resolution: {
+        kind: "middleware-response",
+        response: new Response("upgrade required", {
+          status: 426,
+          headers: { upgrade: "websocket", connection: "Upgrade" },
+        }),
+      },
+    });
+    const { socket, text } = captureSocket();
+    await expect(handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0))).resolves.toBe(
+      "rejected",
+    );
+    const raw = text();
+    expect(raw).toContain("HTTP/1.1 426 Upgrade Required\r\n");
+    expect(raw).toContain("upgrade: websocket\r\n");
+    expect(raw.match(/^connection:/gim)).toHaveLength(1);
+  });
+
+  it("does not write a second 504 status line if handshake deadline fires mid-rejection body", async () => {
+    let siblingSocket: Duplex | undefined;
+    const slowRejector = createServer();
+    slowRejector.on("upgrade", (_req, sock) => {
+      siblingSocket = sock;
+      sock.write(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial-",
+      );
+      // Stall remaining body bytes past handshakeTimeoutMs without closing.
+    });
+    await new Promise<void>((resolve) => slowRejector.listen(0, "127.0.0.1", resolve));
+    const port = (slowRejector.address() as { port: number }).port;
+    const { deps } = dependencies({
+      handshakeTimeoutMs: 80,
+      resolution: {
+        kind: "route",
+        pool: "other",
+        matchedPathname: "/ws",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      },
+    });
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port });
+    const { socket, text } = captureSocket();
+    try {
+      await expect(handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0))).resolves.toBe(
+        "rejected",
+      );
+      const raw = text();
+      expect(raw).toContain("HTTP/1.1 403 Forbidden");
+      expect(raw).toContain("partial-");
+      expect(raw).not.toContain("HTTP/1.1 504");
+      expect(raw.match(/HTTP\/1\.1 /g)).toHaveLength(1);
+    } finally {
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => slowRejector.close(() => resolve()));
+    }
+  });
+
+  it("settles promptly when the client closes mid-rejection body instead of waiting for deadline", async () => {
+    let siblingSocket: Duplex | undefined;
+    const slowRejector = createServer();
+    slowRejector.on("upgrade", (_req, sock) => {
+      siblingSocket = sock;
+      sock.write(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial-",
+      );
+    });
+    await new Promise<void>((resolve) => slowRejector.listen(0, "127.0.0.1", resolve));
+    const port = (slowRejector.address() as { port: number }).port;
+    const { deps } = dependencies({
+      handshakeTimeoutMs: 5_000,
+      resolution: {
+        kind: "route",
+        pool: "other",
+        matchedPathname: "/ws",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      },
+    });
+    deps.resolvePoolEndpoint = () => ({ hostname: "127.0.0.1", port });
+    const { socket, text } = captureSocket();
+    try {
+      const started = Date.now();
+      const promise = handleWebSocketUpgrade(deps, request(), socket, Buffer.alloc(0));
+      setTimeout(() => socket.destroy(), 40);
+      await expect(promise).resolves.toBe("rejected");
+      expect(text()).toContain("HTTP/1.1 403 Forbidden");
+      expect(Date.now() - started).toBeLessThan(1_000);
+    } finally {
+      socket.destroy();
+      siblingSocket?.destroy();
+      await new Promise<void>((resolve) => slowRejector.close(() => resolve()));
     }
   });
 });

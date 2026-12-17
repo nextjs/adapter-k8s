@@ -1,0 +1,64 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolated
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pool
+spec:
+  activeDeadlineSeconds: 1800
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: runtime
+      image: node:24-bookworm-slim
+      command: ["node", "/config/start.cjs"]
+      volumeMounts:
+        - { name: config, mountPath: /config, readOnly: true }
+      securityContext: &sc
+        allowPrivilegeEscalation: false
+        capabilities: { drop: ["ALL"] }
+      resources:
+        requests: { cpu: 250m, memory: 384Mi }
+        limits: { cpu: "2", memory: 2Gi }
+    - name: cache
+      image: valkey/valkey:8.0.3-bookworm
+      workingDir: /tmp
+      command:
+        [
+          "valkey-server",
+          "--bind",
+          "127.0.0.1",
+          "--save",
+          "",
+          "--maxmemory",
+          "128mb",
+          "--maxmemory-policy",
+          "allkeys-lru",
+        ]
+      securityContext: *sc
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+    - name: envoy
+      image: envoyproxy/envoy@sha256:5f7c43e1147412fdb3af578c651c67478a3df818eae89d2261e707e06c209cdb
+      command: ["envoy", "-c", "/config/envoy.yaml", "--concurrency", "1", "--disable-hot-restart"]
+      securityContext: *sc
+      volumeMounts:
+        - { name: config, mountPath: /config, readOnly: true }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+  volumes:
+    - name: config
+      configMap: { name: runtime }

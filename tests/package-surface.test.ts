@@ -80,8 +80,15 @@ describe("published package consumer surface", () => {
     );
     expect(dockerfile).toContain("ARG KUBECTL_VERSION\n");
     expect(dockerfile).not.toMatch(/ARG KUBECTL_VERSION=/);
+    expect(dockerfile).toContain("FROM node:24-slim${NODE_BASE_DIGEST}");
+    expect(dockerfile).not.toContain("node:22");
     expect(dockerfile).toContain("kubectl.sha256");
     expect(dockerfile).toContain("sha256sum --check");
+    const dockerignore = readFileSync(
+      path.join(repoRoot, "docker", "cutover-job.Dockerfile.dockerignore"),
+      "utf8",
+    );
+    expect(dockerignore).toContain("!dist/cutover-job.cjs");
   });
 
   it("documents a target namespace for namespace-less SOPS manifests", () => {
@@ -96,5 +103,57 @@ describe("published package consumer surface", () => {
       expect(content, relative).not.toContain("reconcileStrategy: Revision");
       expect(content, relative).toContain("ChartVersion");
     }
+  });
+
+  it("keeps published skills free of repo-internal paths and e2e fixture leaks", () => {
+    const forbidden = [
+      /\bx-mw-executed\b/,
+      /\be2e-cluster\b/,
+      /\btest-app-cluster\b/,
+      /\bsrc\/[a-z0-9/_-]+\.(?:ts|js)\b/i,
+      /\bfixtures\/[a-z0-9/_-]+\b/i,
+    ];
+    const leaks: string[] = [];
+    for (const file of markdownFiles(path.join(repoRoot, "skills"))) {
+      const content = readFileSync(file, "utf8");
+      for (const pattern of forbidden) {
+        const match = pattern.exec(content);
+        if (match) {
+          leaks.push(`${path.relative(repoRoot, file)} matched ${pattern}: ${match[0]}`);
+        }
+      }
+    }
+    expect(leaks).toEqual([]);
+  });
+
+  it("only references real exported target/adapter functions in published skills", async () => {
+    const publicExports = new Set(Object.keys(await import("../src/index.js")));
+    const knownNonExports = new Set(["describe", "get", "connect", "on", "log", "exit", "require"]);
+    const missing: string[] = [];
+    for (const file of markdownFiles(path.join(repoRoot, "skills"))) {
+      const content = readFileSync(file, "utf8");
+      // Match backticked camelCase function invocations like `envoyGatewayIngressSources(...)`.
+      // Requiring an internal uppercase letter avoids matching English prose like `node(s)`.
+      for (const match of content.matchAll(/`([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\(/g)) {
+        const name = match[1]!;
+        if (knownNonExports.has(name)) continue;
+        if (!publicExports.has(name)) {
+          missing.push(
+            `${path.relative(repoRoot, file)}: \`${name}(...)\` is not exported from src/index.ts`,
+          );
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+
+    const configSurface = readFileSync(
+      path.join(repoRoot, "skills", "configure", "references", "config-surface.md"),
+      "utf8",
+    );
+    expect(configSurface).toContain(
+      "envoyGatewayIngressSources({ namespace, gateways?, gatewayClasses? })",
+    );
+    expect(configSurface).toContain("backendHealth: gkeHealthCheckPolicy()");
+    expect(configSurface).not.toContain("gkeHealthCheckPolicy(opts");
   });
 });

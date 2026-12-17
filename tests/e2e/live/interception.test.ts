@@ -1,33 +1,34 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { chromium } from "../helpers/chromium.js";
 
 const BASE = process.env.E2E_INTERCEPTION_BASE_URL?.replace(/\/$/, "");
 const CHROMIUM = process.env.CHROMIUM_PATH ?? "/usr/bin/chromium";
 
 describe.skipIf(!BASE || !existsSync(CHROMIUM))("deployed interception fixture", () => {
-  it("preserves rewritten dynamic params during an intercepted RSC navigation", () => {
-    const profile = mkdtempSync(path.join(tmpdir(), "adapter-k8s-interception-chrome-"));
+  it("preserves rewritten dynamic params during an intercepted RSC navigation", async () => {
+    const browser = await chromium();
     try {
-      const dom = execFileSync(
-        CHROMIUM,
-        [
-          "--headless",
-          "--no-sandbox",
-          "--disable-dev-shm-usage",
-          `--user-data-dir=${profile}`,
-          "--virtual-time-budget=5000",
-          "--dump-dom",
-          `${BASE}/?navigate=1`,
-        ],
-        { encoding: "utf8", timeout: 30_000 },
+      // next start keeps the original page mounted behind the intercepted modal.
+      // Check the rendered slots, since a raw DOM dump also includes Flight scripts.
+      const intercepted = await browser.page(`${BASE}/?navigate=1`);
+      await intercepted.waitFor(
+        "document.querySelector('#modal')?.textContent === 'intercepted:en:probe-user:1'",
       );
-      expect(dom).toContain("intercepted:en:probe-user:1");
-      expect(dom).toContain("target:en:probe-user:1");
+      expect(await intercepted.evaluate("document.querySelector('#children')?.textContent")).toBe(
+        "Open intercepted route",
+      );
+      expect(await intercepted.evaluate("location.pathname")).toBe("/probe-user/p/1");
+
+      const direct = await browser.page(`${BASE}/probe-user/p/1`);
+      await direct.waitFor(
+        "document.querySelector('#children')?.textContent === 'target:en:probe-user:1'",
+      );
+      expect(await direct.evaluate("document.querySelector('#modal')?.textContent")).toBe(
+        "default",
+      );
     } finally {
-      rmSync(profile, { recursive: true, force: true });
+      await browser.close();
     }
   });
 });

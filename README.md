@@ -32,6 +32,20 @@ For assets covered by middleware, opt into `middleCache: { enabled: true }`. A G
 caches and serves build-file bytes after each request passes routing and middleware,
 preserving that request's headers and cookies. See [middle cache configuration](./docs/configuration.md#middle-cache-for-build-assets).
 
+## Choosing a routing mode
+
+| Mode                   | Where Next.js routing runs                              | When to use it                                              |
+| ---------------------- | ------------------------------------------------------- | ----------------------------------------------------------- |
+| `portableRouting()`    | In the origin pool                                      | Start here for standard Ingress or Gateway API.             |
+| `envoyNativeRouting()` | In a routing service called by Envoy Gateway            | Scale middleware independently on an Envoy-managed Gateway. |
+| `gkeNativeRouting()`   | In a routing service called by the Google load balancer | Use a GKE Gateway with a Google Cloud traffic extension.    |
+
+Omit `routing` from `defineTarget` for portable routing. The compatibility
+presets `provider.generic` and `provider.gke` select Envoy native and GKE native,
+respectively. The [routing guide](./docs/routing.md) follows a rewrite through
+each mode and explains how the adapter handles a healthy app with an unhealthy
+middleware rollout.
+
 ## Status
 
 This package is **not published to npm** and remains **experimental**. APIs and generated infrastructure may change before the first release. Claims are scoped to recorded evidence:
@@ -41,7 +55,7 @@ This package is **not published to npm** and remains **experimental**. APIs and 
 | Pool runtime                    | Upstream Next.js e2e suite on the recorded Next ref                               | Known failures and the exact ref are listed in [verification](./docs/verification.md)                                             |
 | GKE traffic extension           | Live multi-replica deploy, rollback, roll-forward, CDN, cache, and routing checks | GKE is the only provisioned cloud profile today                                                                                   |
 | Generic Envoy Gateway           | Live k3s and Scaleway/Cilium deployments at the recorded versions                 | Other Gateway controllers are not implied                                                                                         |
-| Portable Gateway API or Ingress | Unit tests and strict schema validation of native Kubernetes resources            | ingress-nginx is an exposure option with pool-local routing, not a native routing adapter; its live controller matrix is untested |
+| Portable Gateway API or Ingress | Live K3s Gateway API deploy and rollback, plus schema and unit tests              | ingress-nginx is an exposure option with pool-local routing, not a native routing adapter; its live controller matrix is untested |
 
 AWS components are intentionally deferred. The target contract keeps cluster access, registry, exposure, routing, and managed resources separate so an eventual EKS integration can be added without changing the pool runtime; that seam is not an AWS support claim. Performance, load behavior, and published benchmarks remain unverified.
 
@@ -65,8 +79,9 @@ ordinary process redundancy, not the same cache, routing, and release protocol.
 ## Requirements
 
 - Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22 and newer
-- Next.js >= 16.3.8 and < 17.0.0. The tested range is >= 16.3.8 and < 16.4.0;
-  newer stable 16.x minors warn at build time and pool startup until verified. Versions outside
+- Next.js >= 16.3.8 and < 17.0.0. The tested versions are 16.3.x from 16.3.8 onward and
+  16.5.1. Development, fixture builds and `@next/routing` use 16.5.1. Other stable 16.x
+  versions in the supported range warn at build time and pool startup. Versions outside
   the accepted range and unpinned prereleases error by default. Set
   `ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT=1` in the build and runtime environments to turn those
   errors into warnings for compatibility testing. The pinned 16.3 canary used by upstream
@@ -268,6 +283,9 @@ Run `adapter-k8s --help` for the full flag list. Deploy, rollback, destroy, doct
 
 ## Architecture
 
+The diagram shows the native routing path when direct pool dispatch is available.
+See [routing modes](./docs/routing.md) for the origin path and fallbacks.
+
 > **Middleware runs behind the CDN, not in front of it.** No CDN runs your compute before its cache, so cache _hits_ are served without invoking middleware; the routing service runs on cache _misses_ on the way to origin. To keep this correct, middleware-covered routes are sent `Cache-Control: no-cache` so they are never cached ahead of the middleware that gates them. This constraint shapes the whole architecture and applies to every target.
 
 ```
@@ -297,7 +315,7 @@ Run `adapter-k8s --help` for the full flag list. Deploy, rollback, destroy, doct
 
 1. A request hits the CDN; a cache hit is served immediately.
 2. On a miss, the routing service runs `@next/routing`—middleware, rewrites, redirects—and sets `x-upstream-pool`. Static assets and middleware-free `public/` files skip the callout entirely.
-3. The HTTPRoute routes to the matching pool, whose server invokes the handler directly.
+3. The Gateway forwards to the owning pool when possible. A request that reaches the origin can be forwarded to another pool. The receiving pool verifies the routing decision before using it. During a build mismatch, it can run the entire decision locally.
 
 With the default portable routing there is no callout tier: Next.js routing executes in the application origin. With `envoyNativeRouting` the callout is hosted by an in-cluster Envoy gateway; on GKE it is hosted by the Google load balancer as a traffic extension—the routing service itself is byte-identical across both. Envoy dials plain h2c; GKE uses server-authenticated TLS. Neither transport authenticates the caller to the routing service, so both profiles retain a required NetworkPolicy boundary. Per-target diagrams: [docs/targets.md](./docs/targets.md).
 
@@ -408,6 +426,7 @@ Defaults, in brief—the full model is in [SECURITY.md](./SECURITY.md):
 
 ## Documentation
 
+- [Routing modes](./docs/routing.md) — portable, Envoy native and GKE native, including behavior during deployments
 - [docs/targets.md](./docs/targets.md) — the target model, the three journeys in full, custom components, legacy providers
 - [docs/configuration.md](./docs/configuration.md) — full config reference
 - [docs/lifecycle.md](./docs/lifecycle.md) — deploy, blue/green, rollback, destroy, doctor, state

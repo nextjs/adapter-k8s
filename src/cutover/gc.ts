@@ -22,7 +22,9 @@ import {
   compositionPlanConfigMapName,
 } from "../emit/templates/composition-plan-configmap.js";
 import {
+  CUTOVER_JOB_COMPONENT,
   EMIT_METADATA_COMPONENT,
+  cutoverJobName,
   emitMetadataConfigMapName,
 } from "../emit/templates/cutover-job.js";
 // N87: internal dispatch Secrets are per BUILD and annotated `helm.sh/resource-policy: keep`,
@@ -35,7 +37,7 @@ import {
 import { cleanupRetainedStablePoolResources } from "../cli/stable-pool-resources.js";
 import type { PoolDeploy } from "./inputs.js";
 
-type VersionedCompanionKind = "service" | "healthcheckpolicy";
+type VersionedCompanionKind = "service" | "healthcheckpolicy" | "hpa";
 
 function objectRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -107,14 +109,19 @@ async function deleteOwnedVersionedCompanion(options: {
             selector?.["app.kubernetes.io/version"] === sanitizeK8sName(buildId)
           );
         })()
-      : (() => {
-          const targetRef = objectRecord(spec?.targetRef);
-          return (
-            targetRef?.group === "" &&
-            targetRef?.kind === "Service" &&
-            targetRef?.name === serviceName
-          );
-        })();
+      : kind === "hpa"
+        ? (() => {
+            const scaleTargetRef = objectRecord(spec?.scaleTargetRef);
+            return scaleTargetRef?.kind === "Deployment" && scaleTargetRef?.name === serviceName;
+          })()
+        : (() => {
+            const targetRef = objectRecord(spec?.targetRef);
+            return (
+              targetRef?.group === "" &&
+              targetRef?.kind === "Service" &&
+              targetRef?.name === serviceName
+            );
+          })();
   if (!commonIdentityMatches || !kindIdentityMatches) {
     console.warn(
       `  ! Conservative cleanup: keeping ambiguous ${kind} "${name}" because its ` +
@@ -153,6 +160,7 @@ async function deleteOwnedVersionedCompanion(options: {
 // if deletion fails, leave the Deployment alone rather than asking a still-live HPA to
 // fight the scale command.
 export async function scaleDownPreviousBuild(opts: {
+  stillCurrent: () => Promise<boolean>;
   releaseName: string;
   namespace: string;
   buildId: string;
@@ -175,6 +183,7 @@ export async function scaleDownPreviousBuild(opts: {
         poolName,
         previousBuildId,
       );
+      if (!(await opts.stillCurrent())) return;
       const hpaDelete = await execCapture(
         "kubectl",
         ["delete", "hpa", poolPrevHpa, "-n", namespace, "--ignore-not-found"],
@@ -189,6 +198,8 @@ export async function scaleDownPreviousBuild(opts: {
         );
         continue;
       }
+      // Another promotion may have committed while kubectl removed the HPA.
+      if (!(await opts.stillCurrent())) return;
       const scaleDown = await execCapture(
         "kubectl",
         ["scale", `deployment/${poolPrevName}`, "-n", namespace, `--replicas=${replicas}`],
@@ -215,10 +226,11 @@ export async function scaleDownPreviousBuild(opts: {
 
 // 7g (E6). Clean up old deployments and the retained/versioned objects nothing needs.
 // Step 7f parks the previous build, with one replica per pool when retention is enabled.
-// Delete anything that isn't the current or previous build. Classify by EXACT deployment name
+// Only retire the displaced build. Classify by EXACT deployment name
 // (reconstructed with the same sanitizer the template uses) rather than a 12-char normalized
 // substring — a shared prefix between two build ids could otherwise delete the wrong build.
 export async function gcSupersededResources(opts: {
+  displacedBuildId: string | null;
   releaseName: string;
   namespace: string;
   buildId: string;
@@ -229,6 +241,14 @@ export async function gcSupersededResources(opts: {
   hasHealthCheckPolicy: boolean;
 }): Promise<void> {
   const { releaseName, namespace, buildId, previousBuildId, pools, previousPools } = opts;
+  // The old rollback target is the only build known to have fallen out of the
+  // committed pair. Another CLI can already be warming an as-yet uncommitted build.
+  const displaced =
+    previousBuildId &&
+    opts.displacedBuildId !== buildId &&
+    opts.displacedBuildId !== previousBuildId
+      ? opts.displacedBuildId
+      : null;
   const routingDeploy = routingServiceDeploymentName(releaseName);
   const currentRouteExtJob = routeExtJobName(releaseName, buildId);
   const currentDeployNames = new Set(
@@ -343,10 +363,30 @@ export async function gcSupersededResources(opts: {
         continue;
       }
 
+      if (rawBuildId !== displaced) continue;
+
       // Delete only an object whose release ownership and template identity both agree.
       console.log(`  → Deleting old build: ${name}`);
-      await execCapture("kubectl", ["delete", "deployment", name, "-n", namespace], {
-        timeoutMs: EXEC_TIMEOUTS.kubectl,
+      const delDeploy = await execCapture(
+        "kubectl",
+        ["delete", "deployment", name, "-n", namespace],
+        {
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        },
+      );
+      if (delDeploy.exitCode !== 0 && !/not\s*found/i.test(delDeploy.stderr)) {
+        console.warn(
+          `  ! Could not delete old Deployment ${name}: ${sanitizeForTerminal(delDeploy.stderr.trim()) || `exit ${delDeploy.exitCode}`}`,
+        );
+      }
+      await deleteOwnedVersionedCompanion({
+        kind: "hpa",
+        name: expected.hpa,
+        namespace,
+        releaseName,
+        poolName,
+        buildId: rawBuildId,
+        serviceName: name,
       });
       await deleteOwnedVersionedCompanion({
         kind: "service",
@@ -419,7 +459,14 @@ export async function gcSupersededResources(opts: {
   );
   if (oldJobs.exitCode === 0) {
     for (const jobName of oldJobs.stdout.trim().split("\n")) {
-      if (!jobName || jobName === currentRouteExtJob) continue;
+      if (
+        !jobName ||
+        jobName === currentRouteExtJob ||
+        !displaced ||
+        displaced === previousBuildId ||
+        jobName !== routeExtJobName(releaseName, displaced)
+      )
+        continue;
       await execCapture("kubectl", ["delete", "job", jobName, "-n", namespace], {
         timeoutMs: EXEC_TIMEOUTS.kubectl,
       });
@@ -449,18 +496,35 @@ export async function gcSupersededResources(opts: {
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (inventoryList.exitCode === 0 && inventoryList.stdout.trim()) {
+      let inventoryItems: unknown[] = [];
       try {
-        for (const object of JSON.parse(inventoryList.stdout).items ?? []) {
-          const inventory = JSON.parse(object.data?.["inventory.json"] ?? "null");
+        const parsed = JSON.parse(inventoryList.stdout) as { items?: unknown };
+        inventoryItems = Array.isArray(parsed?.items) ? parsed.items : [];
+      } catch {
+        console.warn(
+          "  ! Could not parse old retention inventory list; keeping them for a later cleanup",
+        );
+      }
+      for (const item of inventoryItems) {
+        try {
+          const object = item as {
+            metadata?: { name?: string; labels?: Record<string, string> };
+            data?: Record<string, string>;
+          };
+          const inventory = JSON.parse(object.data?.["inventory.json"] ?? "null") as {
+            buildId?: string;
+          } | null;
           if (
             !inventory?.buildId ||
+            inventory.buildId !== displaced ||
             inventory.buildId === buildId ||
             inventory.buildId === previousBuildId
           )
             continue;
           if (
-            object.metadata?.name !== retentionName(releaseName, inventory.buildId) ||
-            object.metadata?.labels?.["app.kubernetes.io/name"] !== releaseName
+            !object.metadata?.name ||
+            object.metadata.name !== retentionName(releaseName, inventory.buildId) ||
+            object.metadata.labels?.["app.kubernetes.io/name"] !== releaseName
           )
             continue;
           await execCapture(
@@ -468,11 +532,11 @@ export async function gcSupersededResources(opts: {
             ["delete", "configmap", object.metadata.name, "-n", namespace],
             { timeoutMs: EXEC_TIMEOUTS.kubectl },
           );
+        } catch {
+          console.warn(
+            "  ! Could not verify an old retention inventory ConfigMap; skipping it and continuing cleanup",
+          );
         }
-      } catch {
-        console.warn(
-          "  ! Could not verify old retention inventories; keeping them for a later cleanup",
-        );
       }
     }
     const keepSnapshots = new Set([
@@ -496,7 +560,13 @@ export async function gcSupersededResources(opts: {
     );
     if (snapshots.exitCode === 0) {
       for (const cmName of snapshots.stdout.trim().split("\n")) {
-        if (!cmName || keepSnapshots.has(cmName)) continue;
+        if (
+          !cmName ||
+          keepSnapshots.has(cmName) ||
+          !displaced ||
+          cmName !== routingManifestSnapshotName(releaseName, displaced)
+        )
+          continue;
         console.log(`  → Deleting old routing-manifest snapshot: ${cmName}`);
         await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
           timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -525,7 +595,13 @@ export async function gcSupersededResources(opts: {
       );
       if (plans.exitCode === 0) {
         for (const cmName of plans.stdout.trim().split("\n")) {
-          if (!cmName || keepPlans.has(cmName)) continue;
+          if (
+            !cmName ||
+            keepPlans.has(cmName) ||
+            !displaced ||
+            cmName !== compositionPlanConfigMapName(releaseName, displaced)
+          )
+            continue;
           console.log(`  → Deleting old composition plan: ${cmName}`);
           await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
             timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -559,11 +635,83 @@ export async function gcSupersededResources(opts: {
     );
     if (emitMetas.exitCode === 0) {
       for (const cmName of emitMetas.stdout.trim().split("\n")) {
-        if (!cmName || keepEmitMeta.has(cmName)) continue;
+        if (
+          !cmName ||
+          keepEmitMeta.has(cmName) ||
+          !displaced ||
+          cmName !== emitMetadataConfigMapName(releaseName, displaced)
+        )
+          continue;
         console.log(`  → Deleting old emit-metadata ConfigMap: ${cmName}`);
         await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
           timeoutMs: EXEC_TIMEOUTS.kubectl,
         });
+      }
+    }
+
+    // Completed/failed cutover Jobs have NO ttlSecondsAfterFinished so re-syncs stay
+    // idempotent (cutover-job.ts). Sweep finished Jobs belonging to neither the current nor
+    // the previous build (keeping both base and `-force` names) and never deleting any active
+    // or non-terminal Job.
+    const currentCutoverJob = cutoverJobName(releaseName, buildId);
+    const previousCutoverJob = cutoverJobName(releaseName, previousBuildId);
+    const keepCutoverJobs = new Set([
+      currentCutoverJob,
+      `${currentCutoverJob}-force`,
+      previousCutoverJob,
+      `${previousCutoverJob}-force`,
+    ]);
+    const cutoverJobs = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "jobs",
+        "-n",
+        namespace,
+        "-l",
+        `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=${CUTOVER_JOB_COMPONENT}`,
+        "-o",
+        "json",
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (cutoverJobs.exitCode === 0 && cutoverJobs.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(cutoverJobs.stdout) as {
+          items?: Array<{
+            metadata?: { name?: string; labels?: Record<string, string> };
+            status?: {
+              active?: number;
+              conditions?: Array<{ type?: string; status?: string }>;
+            };
+          }>;
+        };
+        for (const job of Array.isArray(parsed?.items) ? parsed.items : []) {
+          const jobName = job.metadata?.name;
+          if (!jobName || keepCutoverJobs.has(jobName)) continue;
+          if (
+            job.metadata?.labels?.["app.kubernetes.io/name"] !== releaseName ||
+            job.metadata?.labels?.["app.kubernetes.io/component"] !== CUTOVER_JOB_COMPONENT
+          ) {
+            continue;
+          }
+          if ((job.status?.active ?? 0) > 0) continue;
+          const conditions = Array.isArray(job.status?.conditions) ? job.status.conditions : [];
+          const isTerminal = conditions.some(
+            (c) => (c?.type === "Complete" || c?.type === "Failed") && c?.status === "True",
+          );
+          if (!isTerminal) continue;
+          console.log(`  → Deleting old cutover Job: ${jobName}`);
+          await execCapture(
+            "kubectl",
+            ["delete", "job", jobName, "-n", namespace, "--ignore-not-found"],
+            {
+              timeoutMs: EXEC_TIMEOUTS.kubectl,
+            },
+          );
+        }
+      } catch {
+        console.warn("  ! Could not parse old cutover Job list; keeping them for a later cleanup");
       }
     }
   }
@@ -785,6 +933,7 @@ export async function readLiveCapacity(
 // discovery-loop note in rollback.ts) or the autoscaler immediately rescales the parked
 // build back to minReplicas.
 export async function scaleDownCurrentBuild(opts: {
+  stillCurrent: () => Promise<boolean>;
   namespace: string;
   currentDeploys: PoolDeploy[];
   replicas?: number;
@@ -792,11 +941,13 @@ export async function scaleDownCurrentBuild(opts: {
   const { namespace, currentDeploys } = opts;
   for (const currentDeploy of currentDeploys) {
     console.log(`  → Scaling down current build: ${currentDeploy.name}`);
+    if (!(await opts.stillCurrent())) return;
     await execOrThrow(
       "kubectl",
       ["delete", "hpa", currentDeploy.hpa, "-n", namespace, "--ignore-not-found"],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
+    if (!(await opts.stillCurrent())) return;
     await execOrThrow(
       "kubectl",
       [

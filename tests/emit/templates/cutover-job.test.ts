@@ -20,6 +20,7 @@ import {
   renderEmitMetadataConfigMap,
 } from "../../../src/emit/templates/cutover-job.js";
 import { sanitizeK8sName } from "../../../src/emit/templates/utils.js";
+import { retentionCleanupServiceAccountName } from "../../../src/emit/templates/retention-cleanup.js";
 
 const RELEASE = "my-app";
 const BUILD = "buildn";
@@ -118,6 +119,16 @@ describe("cutoverJobName / emitMetadataConfigMapName — per-build naming is the
     // still get different Job names.
     const long = "b".repeat(120);
     expect(cutoverJobName(RELEASE, `${long}1`)).not.toBe(cutoverJobName(RELEASE, `${long}2`));
+    // Even with a max-length 40-char releaseName, appending `-force` stays inside 63 chars,
+    // and two 40-char releases sharing the first 36 chars still produce distinct Job names.
+    const maxReleaseA = `${"r".repeat(36)}-web`;
+    const maxReleaseB = `${"r".repeat(36)}-api`;
+    const baseNameA = cutoverJobName(maxReleaseA, BUILD);
+    const baseNameB = cutoverJobName(maxReleaseB, BUILD);
+    expect(baseNameA.length).toBeLessThanOrEqual(57);
+    expect(`${baseNameA}-force`.length).toBeLessThanOrEqual(63);
+    expect(baseNameB.length).toBeLessThanOrEqual(57);
+    expect(baseNameA).not.toBe(baseNameB);
   });
 
   it("names the mounted metadata ConfigMap per build (a fresh NAME, never an update)", () => {
@@ -251,13 +262,20 @@ describe("renderCutoverJob", () => {
 /** Parse the rendered Role's rules into `apiGroup/resource -> verbs`. */
 function roleRules(yaml: string): Map<string, string[]> {
   const out = new Map<string, string[]>();
-  const re = /- apiGroups: \[(.*)\]\n\s+resources: \[(.*)\]\n\s+verbs: \[(.*)\]/g;
+  const re =
+    /- apiGroups: \[(.*)\]\n\s+resources: \[(.*)\]\n(?:\s+resourceNames: \[.*\]\n)?\s+verbs: \[(.*)\]/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(yaml))) {
     const groups = JSON.parse(`[${m[1]}]`) as string[];
     const resources = JSON.parse(`[${m[2]}]`) as string[];
     const verbs = JSON.parse(`[${m[3]}]`) as string[];
-    for (const g of groups) for (const r of resources) out.set(g ? `${g}/${r}` : r, verbs);
+    for (const g of groups) {
+      for (const r of resources) {
+        const key = g ? `${g}/${r}` : r;
+        const existing = out.get(key);
+        out.set(key, existing ? [...existing, ...verbs] : verbs);
+      }
+    }
   }
   return out;
 }
@@ -294,22 +312,21 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
       // D1/D2 rollout waits (get/list/watch), N64 live replica read, edge revert patch,
       // E6 deletes.
       "apps/replicasets": ["list"],
-      "apps/deployments": ["get", "list", "watch", "patch", "delete"],
+      "apps/deployments": ["get", "list", "watch", "delete", "patch"],
       // kubectl scale (D6 capacity match, E5 park-at-zero) hits the scale subresource.
       "apps/deployments/scale": ["patch", "update"],
       // D6 warm-up patch, E5 delete, the revert path's `kubectl autoscale` create.
       "autoscaling/horizontalpodautoscalers": ["get", "list", "create", "patch", "delete"],
-      // D7 lists pods and reads Ready; the diagnostics exec /readyz and read logs.
+      // D7 lists pods and reads Ready; pods/exec is omitted by default (CWE-266).
       pods: ["get", "list", "patch"],
-      "pods/exec": ["create"],
       "pods/log": ["get"],
       // D3 waits on the route-ext Job; E6 GCs superseded ones.
       "batch/jobs": ["get", "list", "watch", "delete"],
       // The state ConfigMap (create/replace under the N23 precondition), snapshot
       // retention (annotate/label = patch), E6 pruning.
       configmaps: ["get", "list", "create", "update", "patch", "delete"],
-      // The edge revert probes the target build's dispatch Secret by name (N87); E6 prunes.
-      secrets: ["get", "list", "delete"],
+      // CWE-266: Secrets are constrained to `get` on known release dispatch Secrets by name.
+      secrets: ["get"],
       // E6's retained stable-resource sweep lists PDBs by label, reads each to confirm it
       // selects the pool it claims to, and deletes the obsolete ones.
       "policy/poddisruptionbudgets": ["get", "list", "delete"],
@@ -325,6 +342,59 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
     });
     for (const verbs of rules.values()) expect(verbs).not.toContain("*");
     expect(out).not.toContain('resources: ["*"]');
+    expect(out).toContain("automountServiceAccountToken: false");
+    expect(out).not.toContain('resources: ["pods/exec"]');
+  });
+
+  it("constrains all write verbs via resourceNames when emit inventory is provided and omits pods/exec by default (CWE-266 / H3)", () => {
+    const scoped = renderCutoverRbac({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      hasRoutingTier: true,
+      knownSecretNames: ["my-app-ihs-build1-aaaaaaaa", "my-app-internal-header-secret"],
+      stableServiceNames: ["my-app-ssr", "my-app-origin"],
+      knownDeletableServiceNames: ["my-app-ssr-prev"],
+      knownScaleDeploymentNames: ["my-app-ssr-curr", "my-app-ssr-prev"],
+      knownDeletableDeploymentNames: ["my-app-ssr-prev"],
+      knownHpaNames: ["my-app-ssr-curr-hpa", "my-app-ssr-prev-hpa"],
+      knownConfigMapNames: ["my-app-adapter-state", "my-app-routing-manifest-curr"],
+      knownDeletableJobNames: ["my-app-route-ext-prev"],
+      hasRetention: false,
+    });
+    expect(scoped).toContain(
+      'resourceNames: ["my-app-ihs-build1-aaaaaaaa","my-app-internal-header-secret"]',
+    );
+    expect(scoped).toContain('resourceNames: ["my-app-origin","my-app-ssr"]');
+    expect(scoped).toContain('resourceNames: ["my-app-ssr-prev"]');
+    expect(scoped).toContain('resourceNames: ["my-app-routing-service"]');
+    expect(scoped).toContain('resourceNames: ["my-app-ssr-curr","my-app-ssr-prev"]');
+    expect(scoped).toContain('resourceNames: ["my-app-ssr-curr-hpa","my-app-ssr-prev-hpa"]');
+    expect(scoped).toContain(
+      'resourceNames: ["my-app-adapter-state","my-app-routing-manifest-curr"]',
+    );
+    expect(scoped).toContain('resourceNames: ["my-app-route-ext-prev"]');
+    expect(scoped).not.toContain('resources: ["pods/exec"]');
+
+    // Without routing tier and without retention, deployments patch is omitted completely.
+    const noRouting = renderCutoverRbac({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      hasRoutingTier: false,
+      knownDeletableDeploymentNames: [],
+      hasRetention: false,
+    });
+    expect(roleRules(noRouting).get("apps/deployments")).toEqual(["get", "list", "watch"]);
+
+    const withRetention = renderCutoverRbac({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      hasRetention: true,
+    });
+    expect(withRetention).toContain('resources: ["pods/exec"]');
+    expect(withRetention).toContain(
+      `resources: ["roles"]\n    resourceNames: ["${retentionCleanupServiceAccountName(RELEASE)}"]\n    verbs: ["get", "patch"]`,
+    );
+    expect(noRouting).not.toContain('resources: ["roles"]');
   });
 
   it("never grants WRITE on the objects the Job only reads", () => {
@@ -398,7 +468,11 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
   });
 
   it("rejects readiness outside the namespace-scoped Job's authority", () => {
-    const condition = READINESS[0]!;
+    const condition = READINESS[0];
+    if (!condition || condition.kind !== "kubernetes-condition") {
+      throw new Error("expected kubernetes-condition readiness entry");
+    }
+    const { apiVersion, resource, name } = condition.object;
     expect(() =>
       renderCutoverRbac({
         releaseName: RELEASE,
@@ -410,7 +484,7 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
       renderCutoverRbac({
         releaseName: RELEASE,
         namespace: NAMESPACE,
-        readiness: [{ ...condition, object: { ...condition.object, namespace: undefined } }],
+        readiness: [{ ...condition, object: { apiVersion, resource, name } }],
       }),
     ).toThrow(/has no namespace.*cluster-scoped/i);
   });
@@ -422,6 +496,14 @@ describe("renderCutoverRbac — namespace-scoped, verb-minimal", () => {
     expect(() => renderCutoverRbac({ releaseName: RELEASE, namespace: "Bad_NS" })).toThrow(
       /Invalid namespace/,
     );
+  });
+
+  it("supports optional .Values.cutover.serviceAccount.annotations for Workload Identity", () => {
+    const out = renderCutoverRbac({ releaseName: RELEASE, namespace: NAMESPACE });
+    expect(out).toContain(
+      "{{- if and .Values.cutover .Values.cutover.serviceAccount .Values.cutover.serviceAccount.annotations }}",
+    );
+    expect(out).toContain("{{- toYaml .Values.cutover.serviceAccount.annotations | nindent 4 }}");
   });
 });
 

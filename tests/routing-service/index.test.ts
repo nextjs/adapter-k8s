@@ -2,7 +2,12 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { assertManifestMatchesImage, ensureTlsIdentity } from "../../src/routing-service/index.js";
+import {
+  assertManifestMatchesImage,
+  ensureTlsIdentity,
+  loadVerifiedRoutingManifest,
+  parseBoundedEnvInt,
+} from "../../src/routing-service/index.js";
 
 // ensureTlsIdentity: a routing service that can't mint its TLS identity must CRASH
 // (throw) rather than start plaintext — an h2c server passes the health probes while
@@ -252,5 +257,73 @@ describe("assertManifestMatchesImage (S1)", () => {
     const baked = write("baked", MANIFEST);
     process.env.BAKED_CONFIG_DIR = path.join(dir, "baked");
     expect(() => assertManifestMatchesImage(baked)).not.toThrow();
+  });
+
+  it("verifies reformatted manifests from a single read via loadVerifiedRoutingManifest (no TOCTOU)", () => {
+    const validManifest = {
+      buildId: "b1",
+      basePath: "",
+      pathnames: ["/"],
+      poolAssignments: { "/": "default" },
+      pprRoutes: {},
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [],
+        afterFiles: [],
+        dynamicRoutes: [],
+        onMatch: [],
+        fallback: [],
+        shouldNormalizeNextData: false,
+      },
+      i18n: null,
+      trailingSlash: false,
+      middleware: null,
+      nextVersion: "16.3.8",
+    };
+    const mounted = write("config", JSON.stringify(validManifest));
+    process.env.BAKED_CONFIG_DIR = path.join(dir, "baked");
+    write("baked", validManifest);
+    const loaded = loadVerifiedRoutingManifest(mounted);
+    expect(loaded.buildId).toBe("b1");
+
+    // Passing pre-parsed tampered data fails even if the file on disk matches baked.
+    expect(() =>
+      assertManifestMatchesImage(mounted, { ...validManifest, buildId: "swapped" }),
+    ).toThrow(/Routing manifest mismatch/);
+  });
+});
+
+describe("PR 1b startup env & TLS identity validation", () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    process.env = { ...saved };
+  });
+
+  it("validates integer bounds strictly in parseBoundedEnvInt", () => {
+    expect(parseBoundedEnvInt("PORT", undefined, 8443, 1, 65535)).toBe(8443);
+    expect(parseBoundedEnvInt("PORT", "9443", 8443, 1, 65535)).toBe(9443);
+    expect(parseBoundedEnvInt("ROUTING_REQUEST_TIMEOUT_MS", "0", 4000, 0, 600_000)).toBe(0);
+    for (const bad of ["", "abc", "8443abc", "-1", "0", "70000", "8443.5"]) {
+      expect(() => parseBoundedEnvInt("PORT", bad, 8443, 1, 65535)).toThrow(/Invalid PORT/);
+    }
+  });
+
+  it("rejects unsafe RELEASE_NAME and NAMESPACE before invoking openssl", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tls-validate-"));
+    try {
+      process.env.ROUTING_TRANSPORT = "tls";
+      process.env.TLS_CERT_FILE = path.join(dir, "cert.pem");
+      process.env.TLS_KEY_FILE = path.join(dir, "key.pem");
+      process.env.ADAPTER_K8S_ROUTING_INSECURE_PLAINTEXT = "1";
+      process.env.RELEASE_NAME = "bad/O=evil";
+      process.env.NAMESPACE = "default";
+      expect(() => ensureTlsIdentity()).toThrow();
+
+      process.env.RELEASE_NAME = "good-app";
+      process.env.NAMESPACE = "ns,DNS:evil.com";
+      expect(() => ensureTlsIdentity()).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

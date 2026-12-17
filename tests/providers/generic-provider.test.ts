@@ -74,7 +74,6 @@ describe("generic provider", () => {
     const files = provider().emitExtProcTemplates({
       ...ctx(cfg({ gateway: { hosts: HOSTS } })),
       buildId: "b1",
-      routeExtDocumentDigest: () => "digest",
     });
     expect(Object.keys(files)).toEqual(["templates/envoy-extension-policy.yaml"]);
     expect(files["templates/envoy-extension-policy.yaml"]).toContain("EnvoyExtensionPolicy");
@@ -132,20 +131,18 @@ describe("generic provider", () => {
   it("contributes nothing when no gateway is configured", () => {
     const p = resolveProvider(cfg({}));
     expect(p.emitIngressTemplates(ctx(cfg({})))).toEqual({});
-    expect(
-      p.emitExtProcTemplates({ ...ctx(cfg({})), buildId: "b1", routeExtDocumentDigest: () => "d" }),
-    ).toEqual({});
+    expect(p.emitExtProcTemplates({ ...ctx(cfg({})), buildId: "b1" })).toEqual({});
   });
 
   it("defaults the GatewayClass to Envoy Gateway's", () => {
     const files = provider().emitIngressTemplates(ctx(cfg({ gateway: { hosts: HOSTS } })));
-    expect(files["templates/gateway.yaml"]).toContain("gatewayClassName: eg");
+    expect(files["templates/gateway.yaml"]).toContain('gatewayClassName: "eg"');
   });
 
   it("honours an explicit GatewayClass", () => {
     const c = cfg({ gateway: { hosts: HOSTS, className: "custom-eg" } });
     const files = resolveProvider(c).emitIngressTemplates(ctx(c));
-    expect(files["templates/gateway.yaml"]).toContain("gatewayClassName: custom-eg");
+    expect(files["templates/gateway.yaml"]).toContain('gatewayClassName: "custom-eg"');
   });
 });
 
@@ -167,7 +164,6 @@ describe("generic provider — policy/route coupling", () => {
     const policy = provider.emitExtProcTemplates({
       ...base,
       buildId: "b1",
-      routeExtDocumentDigest: () => "d",
     })["templates/envoy-extension-policy.yaml"]!;
 
     // The name the HTTPRoute document actually declares.

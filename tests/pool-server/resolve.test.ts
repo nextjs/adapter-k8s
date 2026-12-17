@@ -36,6 +36,7 @@ function makeManifest(overrides: Partial<RoutingManifest> = {}): RoutingManifest
     pathnames: ["/", "/about", "/api/hello", "/old-page"],
     i18n: null,
     buildId: "test123",
+    builtAt: "2026-01-01T00:00:00.000Z",
     basePath: "",
     middleware: null,
     poolAssignments: { "/": "ssr", "/about": "ssr", "/api/hello": "api" },
@@ -943,6 +944,28 @@ describe("createLocalResolver", () => {
     }
   });
 
+  it.each([undefined, "/blog/article", "/blog/$nxtPslug", "/blog/%24nxtPslug"])(
+    "does not invent a Flight invocation path for a query-only or unresolved target %s",
+    async (pathname) => {
+      const manifest = makeManifest();
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        resolvedPathname: "/blog/[slug]",
+        invocationTarget: { ...(pathname ? { pathname } : {}), query: { view: "compact" } },
+      } as Awaited<ReturnType<typeof resolveRoutes>>);
+      const result = await createLocalResolver(manifest).resolve(
+        new URL("http://localhost/blog/article"),
+        new Headers({ rsc: "1" }),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      expect(result.kind).toBe("route");
+      if (result.kind === "route") {
+        expect(result.invokePath).toBeUndefined();
+        expect(result.invocationQuery).toEqual({ view: "compact" });
+      }
+    },
+  );
+
   it("emits x-nextjs-rewritten-path/-query for an RSC middleware rewrite", async () => {
     const manifest = makeManifest();
     // rsc config so isRscReq is detected from the header.
@@ -1098,6 +1121,201 @@ describe("createLocalResolver", () => {
       new ReadableStream<Uint8Array>(),
     );
     expect(mw).toHaveBeenCalledOnce();
+  });
+
+  it("preserves middlewareRequestHeaders and merges resolvedHeaders when a same-deployment rewrite chains into an external-rewrite", async () => {
+    const manifest = makeManifest();
+    const mw = vi.fn().mockResolvedValue({
+      response: new Response(null, {
+        status: 200,
+        headers: [
+          ["x-middleware-rewrite", "http://localhost/internal-proxy"],
+          ["x-middleware-override-headers", "x-tenant"],
+          ["x-middleware-request-x-tenant", "sanitized"],
+          ["set-cookie", "mw=1; Path=/"],
+          ["x-from-mw", "yes"],
+        ],
+      }),
+      waitUntil: Promise.resolve(),
+    });
+    let call = 0;
+    (resolveRoutes as any).mockImplementation(async (options: any) => {
+      call += 1;
+      if (call === 1) {
+        await options.invokeMiddleware({
+          url: new URL("http://localhost/start"),
+          headers: new Headers({ "x-client-spoof": "evil", "x-tenant": "raw" }),
+          requestBody: new ReadableStream<Uint8Array>(),
+        });
+        const firstHeaders = new Headers({ "x-from-mw": "yes" });
+        firstHeaders.append("set-cookie", "mw=1; Path=/");
+        return {
+          externalRewrite: new URL("http://localhost/internal-proxy"),
+          resolvedHeaders: firstHeaders,
+        };
+      }
+      const secondHeaders = new Headers({ "x-from-config": "1" });
+      secondHeaders.append("set-cookie", "cfg=2; Path=/");
+      return {
+        externalRewrite: new URL("https://upstream.example.com/target"),
+        resolvedHeaders: secondHeaders,
+      };
+    });
+
+    const resolver = createLocalResolver(manifest, { default: mw, middleware: () => {} });
+    const result = await resolver.resolve(
+      new URL("http://localhost/start"),
+      new Headers({ "x-client-spoof": "evil", "x-tenant": "raw" }),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+
+    expect(result.kind).toBe("external-rewrite");
+    if (result.kind === "external-rewrite") {
+      expect(result.url.href).toBe("https://upstream.example.com/target");
+      expect(result.middlewareRequestHeaders?.get("x-tenant")).toBe("sanitized");
+      expect(result.middlewareRequestHeaders?.get("x-client-spoof")).toBeNull();
+      expect(result.resolvedHeaders?.get("x-from-mw")).toBe("yes");
+      expect(result.resolvedHeaders?.get("x-from-config")).toBe("1");
+      expect(result.resolvedHeaders?.getSetCookie()).toEqual(["mw=1; Path=/", "cfg=2; Path=/"]);
+    }
+  });
+
+  it("preserves multiple Set-Cookie headers across same-deployment rewrite continuation to a route, redirect, or not-found", async () => {
+    const manifest = makeManifest();
+    const mw = vi.fn().mockResolvedValue({
+      response: new Response(null, {
+        status: 200,
+        headers: [["x-middleware-rewrite", "http://localhost/about"]],
+      }),
+      waitUntil: Promise.resolve(),
+    });
+
+    // 1. Route continuation preserves Set-Cookie from both passes without comma-joining.
+    let call = 0;
+    (resolveRoutes as any).mockImplementation(async (options: any) => {
+      call += 1;
+      if (call === 1) {
+        await options.invokeMiddleware({
+          url: new URL("http://localhost/start"),
+          headers: new Headers(),
+          requestBody: new ReadableStream<Uint8Array>(),
+        });
+        const firstHeaders = new Headers();
+        firstHeaders.append("set-cookie", "a=1; Path=/");
+        firstHeaders.append("set-cookie", "b=2; Path=/");
+        return {
+          externalRewrite: new URL("http://localhost/about"),
+          resolvedHeaders: firstHeaders,
+        };
+      }
+      const secondHeaders = new Headers();
+      secondHeaders.append("set-cookie", "c=3; Path=/");
+      secondHeaders.append("set-cookie", "d=4; Path=/");
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about" },
+        resolvedHeaders: secondHeaders,
+      };
+    });
+
+    const resolver = createLocalResolver(manifest, { default: mw, middleware: () => {} });
+    const routeResult = await resolver.resolve(
+      new URL("http://localhost/start"),
+      new Headers(),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(routeResult.kind).toBe("route");
+    if (routeResult.kind === "route") {
+      expect(routeResult.resolvedHeaders?.getSetCookie()).toEqual([
+        "a=1; Path=/",
+        "b=2; Path=/",
+        "c=3; Path=/",
+        "d=4; Path=/",
+      ]);
+    }
+
+    // 2. Redirect continuation merges pass-1 middleware Set-Cookie.
+    call = 0;
+    (resolveRoutes as any).mockImplementation(async (options: any) => {
+      call += 1;
+      if (call === 1) {
+        await options.invokeMiddleware({
+          url: new URL("http://localhost/start"),
+          headers: new Headers(),
+          requestBody: new ReadableStream<Uint8Array>(),
+        });
+        const firstHeaders = new Headers({ "x-mw": "1" });
+        firstHeaders.append("set-cookie", "mw=1; Path=/");
+        return {
+          externalRewrite: new URL("http://localhost/old-page"),
+          resolvedHeaders: firstHeaders,
+        };
+      }
+      const redirectHeaders = new Headers({ "x-redir": "1" });
+      redirectHeaders.append("set-cookie", "redir=2; Path=/");
+      return {
+        redirect: { url: new URL("http://localhost/new-page"), status: 308 },
+        resolvedHeaders: redirectHeaders,
+      };
+    });
+
+    const redirectResult = await resolver.resolve(
+      new URL("http://localhost/start"),
+      new Headers(),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(redirectResult.kind).toBe("redirect");
+    if (redirectResult.kind === "redirect") {
+      expect(redirectResult.resolvedHeaders?.get("x-mw")).toBe("1");
+      expect(redirectResult.resolvedHeaders?.get("x-redir")).toBe("1");
+      expect(redirectResult.resolvedHeaders?.getSetCookie()).toEqual([
+        "mw=1; Path=/",
+        "redir=2; Path=/",
+      ]);
+    }
+  });
+
+  it("merges pass-1 resolvedHeaders across an i18n trailing-slash retry", async () => {
+    const manifest = makeManifest({
+      i18n: { locales: ["en", "fr"], defaultLocale: "en" },
+    });
+    let call = 0;
+    (resolveRoutes as any).mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        const firstHeaders = new Headers({ "x-from-pass1": "yes" });
+        firstHeaders.append("set-cookie", "p1=1; Path=/");
+        return {
+          redirect: { url: new URL("http://localhost/en/"), status: 308 },
+          resolvedHeaders: firstHeaders,
+        };
+      }
+      const secondHeaders = new Headers({ "x-from-pass2": "yes" });
+      secondHeaders.append("set-cookie", "p2=2; Path=/");
+      return {
+        resolvedPathname: "/",
+        invocationTarget: { pathname: "/", query: {} },
+        resolvedHeaders: secondHeaders,
+      };
+    });
+
+    const resolver = createLocalResolver(manifest, null);
+    const result = await resolver.resolve(
+      new URL("http://localhost/"),
+      new Headers(),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(call).toBe(2);
+    expect(result.kind).toBe("route");
+    if (result.kind === "route") {
+      expect(result.resolvedHeaders?.get("x-from-pass1")).toBe("yes");
+      expect(result.resolvedHeaders?.get("x-from-pass2")).toBe("yes");
+      expect(result.resolvedHeaders?.getSetCookie()).toEqual(["p1=1; Path=/", "p2=2; Path=/"]);
+    }
   });
 });
 

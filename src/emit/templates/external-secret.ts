@@ -60,8 +60,8 @@ export function renderExternalSecrets({
   // rest of the bundle.
   const header = `{{- if and .Values.externalSecrets .Values.externalSecrets.storeName }}`;
   const storeRef = `  secretStoreRef:
-    name: {{ .Values.externalSecrets.storeName }}
-    kind: {{ .Values.externalSecrets.storeKind | default "ClusterSecretStore" }}`;
+    name: {{ .Values.externalSecrets.storeName | quote }}
+    kind: {{ .Values.externalSecrets.storeKind | default "ClusterSecretStore" | quote }}`;
 
   const dispatch = `apiVersion: external-secrets.io/v1
 kind: ExternalSecret

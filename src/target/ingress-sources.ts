@@ -2,6 +2,7 @@ import {
   assertSafeAnnotationName,
   assertSafeCidr,
   assertSafeKubernetesObjectName,
+  assertSafeLabelValue,
   assertSafeNamespace,
 } from "../emit/templates/utils.js";
 import type { IngressSourceSet } from "./types.js";
@@ -15,18 +16,6 @@ export const GKE_GFE_PROXY_CIDRS = [
 
 /** Google health-check prober ranges for GFE-based load balancers. */
 export const GKE_HEALTH_CHECK_PROBE_CIDRS = ["35.191.0.0/16", "2600:2d00:1:b029::/64"] as const;
-
-function assertSafeLabelValue(value: unknown, field: string): asserts value is string {
-  if (
-    typeof value !== "string" ||
-    value.length > 63 ||
-    (value.length > 0 && !/^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(value))
-  ) {
-    throw new Error(
-      `Invalid ${field} ${JSON.stringify(value)}: expected a Kubernetes label value.`,
-    );
-  }
-}
 
 /** Copy and validate a source set before it crosses into target composition. */
 export function normalizeIngressSources(sources: IngressSourceSet): IngressSourceSet {

@@ -5,7 +5,7 @@ import {
 } from "../../../src/emit/templates/route-ext-update-job.js";
 import {
   renderRouteExtConfigMap,
-  routeExtDocumentDigest,
+  renderRouteExtConfigMapWithDigest,
 } from "../../../src/emit/templates/route-ext-configmap.js";
 
 // A minimal, valid extension chain — the same shape extension-chain.ts generates.
@@ -134,22 +134,30 @@ describe("renderRouteExtUpdateJob", () => {
       projectId: "my-project",
       buildId: "abc123",
     });
-    // Finished Jobs are swept after an hour.
+    // Finished Jobs are swept after an hour, and total wall-clock execution is bounded.
     expect(yaml).toContain("ttlSecondsAfterFinished: 3600");
-    // Pod runs as nobody (65534) with seccomp.
+    expect(yaml).toContain("activeDeadlineSeconds: 2400");
+    // Pod template carries app/component labels and runs as nobody (65534) with seccomp.
+    expect(yaml).toMatch(
+      /template:\n\s+metadata:\n\s+labels:\n\s+app\.kubernetes\.io\/name: "my-app"\n\s+app\.kubernetes\.io\/component: route-ext-job/,
+    );
     expect(yaml).toContain("runAsNonRoot: true");
     expect(yaml).toContain("runAsUser: 65534");
+    expect(yaml).toContain("runAsGroup: 65534");
     expect(yaml).toContain("fsGroup: 65534");
     expect(yaml).toContain("seccompProfile:");
     expect(yaml).toContain("type: RuntimeDefault");
-    // Container: no privilege escalation, read-only root FS, all caps dropped.
+    // Container: no privilege escalation, read-only root FS, read-only /config, bounded resources.
     expect(yaml).toContain("allowPrivilegeEscalation: false");
     expect(yaml).toContain("readOnlyRootFilesystem: true");
     expect(yaml).toContain('drop: ["ALL"]');
-    // gcloud needs a writable config home as non-root; /tmp is an emptyDir.
+    expect(yaml).toMatch(/mountPath: \/config\n\s+readOnly: true/);
+    expect(yaml).toContain("memory: 256Mi");
+    expect(yaml).toContain("memory: 512Mi");
+    // gcloud needs a writable config home as non-root; /tmp is a size-bounded emptyDir.
     expect(yaml).toMatch(/- name: CLOUDSDK_CONFIG\n\s+value: \/tmp\/\.config\/gcloud/);
     expect(yaml).toMatch(/volumeMounts:[\s\S]*?name: tmp\n\s+mountPath: \/tmp/);
-    expect(yaml).toMatch(/volumes:[\s\S]*?name: tmp\n\s+emptyDir: \{\}/);
+    expect(yaml).toMatch(/volumes:[\s\S]*?name: tmp\n\s+emptyDir:\n\s+sizeLimit: 128Mi/);
   });
 
   it("keeps the Workload Identity SA automounted (no automountServiceAccountToken: false)", () => {
@@ -291,7 +299,7 @@ describe("renderRouteExtConfigMap", () => {
     const match = yaml.match(/^ +celExpression: '((?:[^']|'')*)'$/m);
     expect(match).not.toBeNull();
     // Un-doubling the YAML escape must yield the exact CEL text (round-trip).
-    expect(match![1].replace(/''/g, "'")).toBe(celExpression);
+    expect(match![1]!.replace(/''/g, "'")).toBe(celExpression);
     // And the raw CEL quote sequence must not appear un-doubled.
     expect(yaml).not.toContain(`celExpression: "${celExpression}"`);
   });
@@ -479,8 +487,10 @@ describe("S9: whole-document verification", () => {
   };
 
   it("embeds the rendered document's digest and compares it before importing", () => {
-    renderRouteExtConfigMap({ releaseName: "my-app", extensionChainJson: MINIMAL_CHAIN_JSON });
-    const digest = routeExtDocumentDigest();
+    const { digest } = renderRouteExtConfigMapWithDigest({
+      releaseName: "my-app",
+      extensionChainJson: MINIMAL_CHAIN_JSON,
+    });
     expect(digest).toMatch(/^[a-f0-9]{64}$/);
     const job = renderRouteExtUpdateJob({ ...args, documentDigest: digest });
     expect(job).toContain(`EXPECT_DIGEST="${digest}"`);
@@ -499,17 +509,91 @@ describe("S9: whole-document verification", () => {
     // Same release/project — so `service`, `authority` and `name` are all IDENTICAL — but a
     // different CEL match condition. The old checks passed this; the digest must not.
     const base = { releaseName: "my-app" };
-    renderRouteExtConfigMap({ ...base, extensionChainJson: MINIMAL_CHAIN_JSON });
-    const before = routeExtDocumentDigest();
+    const { digest: before } = renderRouteExtConfigMapWithDigest({
+      ...base,
+      extensionChainJson: MINIMAL_CHAIN_JSON,
+    });
     const tampered = JSON.parse(MINIMAL_CHAIN_JSON);
     tampered[0].matchCondition.celExpression = "false";
-    renderRouteExtConfigMap({ ...base, extensionChainJson: JSON.stringify(tampered, null, 2) });
-    expect(routeExtDocumentDigest()).not.toBe(before);
+    const { digest: after } = renderRouteExtConfigMapWithDigest({
+      ...base,
+      extensionChainJson: JSON.stringify(tampered, null, 2),
+    });
+    expect(after).not.toBe(before);
+  });
+
+  it("rejects malformed documentDigest values before interpolating into the Job shell script", () => {
+    expect(() => renderRouteExtUpdateJob({ ...args, documentDigest: '"; echo pwned #' })).toThrow(
+      /Invalid route-extension documentDigest/,
+    );
+    expect(() => renderRouteExtUpdateJob({ ...args, documentDigest: "A".repeat(64) })).toThrow(
+      /Invalid route-extension documentDigest/,
+    );
+  });
+
+  it("escapes Helm template actions in route-extension.yaml and hashes raw pre-escape bytes", () => {
+    const withBraces = JSON.parse(MINIMAL_CHAIN_JSON);
+    withBraces[0].matchCondition.celExpression = "request.path != '/{{ mul 6 7 }}'";
+    const { yaml, digest } = renderRouteExtConfigMapWithDigest({
+      releaseName: "my-app",
+      extensionChainJson: JSON.stringify(withBraces, null, 2),
+    });
+    expect(yaml).toContain('{{ "{{" }} mul 6 7 }}');
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
   });
 
   it("still renders (with the field checks as a floor) when no digest is supplied", () => {
     const job = renderRouteExtUpdateJob(args);
     expect(job).toContain('EXPECT_DIGEST=""');
     expect(job).toContain("route-extension.yaml service mismatch");
+  });
+
+  it("omits ttlSecondsAfterFinished under cutover.mode=job or explicit null while defaulting to 3600 under mode=none", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { default: os } = await import("node:os");
+    const { default: path } = await import("node:path");
+    const chartDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-route-ext-ttl-"));
+    try {
+      mkdirSync(path.join(chartDir, "templates"), { recursive: true });
+      writeFileSync(
+        path.join(chartDir, "Chart.yaml"),
+        "apiVersion: v2\nname: test\nversion: 0.1.0\n",
+      );
+      writeFileSync(
+        path.join(chartDir, "values.yaml"),
+        JSON.stringify({
+          global: { targetArchitecture: "amd64" },
+          cutover: { mode: "none" },
+        }),
+      );
+      writeFileSync(
+        path.join(chartDir, "templates/route-ext-update-job.yaml"),
+        renderRouteExtUpdateJob(args),
+      );
+      const render = (extraArgs: string[] = []) =>
+        execFileSync("helm", ["template", "my-app", chartDir, ...extraArgs], {
+          encoding: "utf-8",
+        });
+      expect(render()).toMatch(/^\s*ttlSecondsAfterFinished:\s*3600$/m);
+      expect(render(["--set", "cutover.mode=job"])).not.toMatch(/^\s*ttlSecondsAfterFinished:/m);
+      expect(render(["--set", "routeExt.ttlSecondsAfterFinished=null"])).not.toMatch(
+        /^\s*ttlSecondsAfterFinished:/m,
+      );
+      expect(
+        render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=600"]),
+      ).toMatch(/^\s*ttlSecondsAfterFinished:\s*600$/m);
+      expect(
+        render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=0"]),
+      ).toMatch(/^\s*ttlSecondsAfterFinished:\s*0$/m);
+      expect(
+        render(["--set", "cutover.mode=job", "--set", "routeExt.ttlSecondsAfterFinished=1000000"]),
+      ).toMatch(/^\s*ttlSecondsAfterFinished:\s*1000000$/m);
+      expect(() => render(["--set", "routeExt.ttlSecondsAfterFinished=-5"])).toThrow();
+      expect(() => render(["--set", "routeExt.ttlSecondsAfterFinished=abc"])).toThrow();
+      expect(() => render(["--set", "routeExt.ttlSecondsAfterFinished=1.5"])).toThrow();
+    } finally {
+      rmSync(chartDir, { recursive: true, force: true });
+    }
   });
 });

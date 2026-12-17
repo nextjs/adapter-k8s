@@ -3,11 +3,13 @@ import {
   sanitizeK8sName,
   assertSafeBuildId,
   assertSafeImageRegistry,
+  assertSafeNodeArchitecture,
   assertSafeQuantity,
   assertSafeReleaseName,
   assertSafeTelemetryProviderName,
   UNCONFIGURED_IMAGE_REGISTRY,
   routingManifestSnapshotName as routingManifestSnapshotNameFor,
+  routingServiceResourceNames,
   renderImagePullSecrets,
   renderUserEnvBlocks,
   escapeHelmActions,
@@ -114,6 +116,18 @@ export function renderRoutingServiceDeployment({
   if (imageRegistry !== UNCONFIGURED_IMAGE_REGISTRY) assertSafeImageRegistry(imageRegistry);
   if (imageDigest !== undefined) assertSafeImageDigest(imageDigest);
   if (providerName !== undefined) assertSafeTelemetryProviderName(providerName);
+  assertSafeNodeArchitecture(nodeArchitecture);
+  if (transport !== "tls" && transport !== "h2c") {
+    throw new Error(
+      `Invalid routingService transport ${JSON.stringify(transport)}: expected "tls" or "h2c".`,
+    );
+  }
+  if (failOpen !== undefined && typeof failOpen !== "boolean") {
+    throw new Error(
+      `Invalid routingService failOpen ${JSON.stringify(failOpen)}: expected a boolean.`,
+    );
+  }
+  const routingNames = routingServiceResourceNames(releaseName);
 
   const safeBuildId = sanitizeK8sName(buildId);
   const cpuReq = resources?.cpu ?? DEFAULT_ROUTING_RESOURCES.cpu;
@@ -132,10 +146,13 @@ export function renderRoutingServiceDeployment({
   assertSafeQuantity(memReq, "routingService.resources.memory");
   assertSafeQuantity(cpuLim, "routingService.resources.cpuLimit");
   assertSafeQuantity(memLim, "routingService.resources.memoryLimit");
-  if (requestTimeoutMs !== undefined && !Number.isInteger(requestTimeoutMs)) {
+  if (
+    requestTimeoutMs !== undefined &&
+    (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 0)
+  ) {
     throw new Error(
       `Invalid routingService.requestTimeoutMs ${JSON.stringify(requestTimeoutMs)}: expected ` +
-        `an integer number of milliseconds (it is interpolated into a pod env value).`,
+        `a non-negative integer number of milliseconds (it is interpolated into a pod env value).`,
     );
   }
 
@@ -156,7 +173,9 @@ export function renderRoutingServiceDeployment({
   const internalSecretEnv = renderInternalSecretEnv(releaseName, buildId, "            ");
   // Same env blocks as the pool template (see renderUserEnvBlocks): NODE-runtime middleware
   // executes in THIS container and reads process.env at request time.
-  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom);
+  const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom, {
+    hasDeploymentId: Boolean(deploymentId),
+  });
   const deploymentIdEnv = deploymentId
     ? `\n            - name: NEXT_DEPLOYMENT_ID\n              value: ${escapeHelmActions(JSON.stringify(deploymentId))}`
     : "";
@@ -173,7 +192,7 @@ export function renderRoutingServiceDeployment({
   return `apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ${releaseName}-routing-service
+  name: ${routingNames.deployment}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service
@@ -216,6 +235,7 @@ ${pullSecretsBlock}      nodeSelector:
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
+        runAsGroup: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
@@ -263,6 +283,8 @@ ${pullSecretsBlock}      nodeSelector:
           env:
             - name: NODE_ENV
               value: production
+            - name: ADAPTER_K8S_INITIAL_BUILD_MISMATCH
+              value: "{{ if eq .Values.cutover.mode "job" }}{{ ne .Values.previousBuildId "${safeBuildId}" }}{{ else }}{{ ne .Values.activeBuildId "${safeBuildId}" }}{{ end }}"
             - name: NEXT_BUILD_ID
               value: "${buildId}"
             - name: PORT
@@ -279,6 +301,10 @@ ${pullSecretsBlock}      nodeSelector:
               value: "${requestTimeoutMs ?? 4000}"
             - name: CONFIG_DIR
               value: /config
+            # Pin BAKED_CONFIG_DIR explicitly in pod env (not only Dockerfile ENV) so user
+            # envFrom ConfigMaps/Secrets cannot override it and weaken S1 manifest verification.
+            - name: BAKED_CONFIG_DIR
+              value: /app/config
             # The per-replica TLS cert generated at container start needs the release
             # name + namespace to build its CN/SAN (cert lands in /tmp/tls).
             - name: RELEASE_NAME
@@ -289,8 +315,12 @@ ${pullSecretsBlock}      nodeSelector:
                   fieldPath: metadata.namespace
 ${retention ? retentionEnv : ""}${internalSecretEnv}${deploymentIdEnv}${providerNameEnv}${userEnv}${userEnvFrom}
           volumeMounts:
+            - name: committed-build
+              mountPath: /committed
+              readOnly: true
 ${retention ? retentionMount : ""}            - name: routing-manifest
               mountPath: /config
+              readOnly: true
             # readOnlyRootFilesystem makes / read-only; the runtime TLS cert
             # generation writes under /tmp/tls, backed by this emptyDir. NOT in-memory
             # (that needs \`medium: Memory\`) — node disk, bounded by the sizeLimit below.
@@ -326,10 +356,19 @@ ${retention ? retentionMount : ""}            - name: routing-manifest
             requests:
               cpu: "${cpuReq}"
               memory: "${memReq}"
+              ephemeral-storage: "64Mi"
             limits:
               cpu: "${cpuLim}"
               memory: "${memLim}"
+              ephemeral-storage: "128Mi"
       volumes:
+        - name: committed-build
+          configMap:
+            name: ${releaseName}-adapter-state
+            optional: true
+            items:
+              - key: committed-build
+                path: build-id
 ${retention ? retentionVolume(releaseName) : ""}        - name: routing-manifest
           configMap:
             # PER-BUILD, deliberately (2026-07-30): mounting the stable mutable CM raced
@@ -345,7 +384,7 @@ ${retention ? retentionVolume(releaseName) : ""}        - name: routing-manifest
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: ${releaseName}-routing-service-pdb
+  name: ${routingNames.pdb}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service
@@ -354,6 +393,7 @@ spec:
   # the eviction API at once. With middleware present the callout is fail-closed, so that
   # is a total 500 for the release — the one tier where "degraded" is not an option.
   minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: "${releaseName}"

@@ -21,6 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import { factorSharedPoolFiles } from "../src/pool-image-layout.js";
 import {
+  BuildStager,
   stageFile,
   stagingFailures,
   assertNoStagingFailures,
@@ -731,5 +732,143 @@ describe("resolveSharpDepDir", () => {
 
   it("returns undefined for an unresolvable package", () => {
     expect(resolveSharpDepDir("@img/sharp-testonly-absent", tmpDir)).toBeUndefined();
+  });
+});
+
+describe("canonical source containment and symlink validation (CWE-59)", () => {
+  let outsideDir: string;
+
+  beforeEach(() => {
+    outsideDir = mkdtempSync(path.join(os.tmpdir(), "adapter-outside-secret-"));
+  });
+
+  afterEach(() => {
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  it("rejects a traced file symlink pointing to an outside build-host secret", async () => {
+    const hostSecret = path.join(outsideDir, "credentials.json");
+    writeFileSync(hostSecret, '{"private_key":"secret"}');
+    const linkInApp = path.join(tmpDir, "app", "leak.json");
+    mkdirSync(path.dirname(linkInApp), { recursive: true });
+    symlinkSync(hostSecret, linkInApp);
+
+    const stager = new BuildStager({ allowedSourceRoots: [tmpDir] });
+    await expect(
+      stager.stageOutputAssets(tmpDir, { assets: { "app/leak.json": linkInApp } }, "ssr", false),
+    ).rejects.toThrow(/resolves outside the approved project and tracing roots/);
+  });
+
+  it("rejects a direct outside-root traced asset (../ host file)", async () => {
+    const hostSecret = path.join(outsideDir, "passwd");
+    writeFileSync(hostSecret, "root:x:0:0");
+    const stager = new BuildStager({ allowedSourceRoots: [tmpDir] });
+    await expect(
+      stager.stageOutputAssets(
+        tmpDir,
+        { assets: { "../../etc/passwd": hostSecret } },
+        "ssr",
+        false,
+      ),
+    ).rejects.toThrow(/resolves outside the approved project and tracing roots/);
+  });
+
+  it("rejects a nested directory symlink escape inside stageFile and resolveAndCopyExternals", async () => {
+    const hostSecret = path.join(outsideDir, "id_rsa");
+    writeFileSync(hostSecret, "PRIVATE KEY");
+
+    // 1. Nested symlink inside a directory staged via stageFile
+    const dir = path.join(tmpDir, "assets");
+    mkdirSync(path.join(dir, "nested"), { recursive: true });
+    symlinkSync(hostSecret, path.join(dir, "nested", "key"));
+    await expect(stageFile(tmpDir, dir, "assets", "ssr")).rejects.toThrow(
+      /resolves outside the approved project and tracing roots/,
+    );
+
+    // 2. Escaping symlink inside Turbopack externals (.next/node_modules)
+    const extSrc = path.join(tmpDir, ".next", "node_modules");
+    mkdirSync(extSrc, { recursive: true });
+    symlinkSync(hostSecret, path.join(extSrc, "evil-ext"));
+    await expect(
+      resolveAndCopyExternals(extSrc, path.join(tmpDir, "staged-ext"), {
+        projectDir: tmpDir,
+        allowedSourceRoots: [tmpDir],
+      }),
+    ).rejects.toThrow(/resolves outside the approved project and tracing roots/);
+  });
+
+  it("rejects tracing .k8s-adapter/internal-secret.key while still allowing .k8s-adapter/cache-handler.cjs", async () => {
+    const keyFile = write(".k8s-adapter/internal-secret.key", "a".repeat(64));
+    const cacheHandler = write(".k8s-adapter/cache-handler.cjs", "module.exports = {};");
+    const stager = new BuildStager({ allowedSourceRoots: [tmpDir] });
+
+    await expect(
+      stager.stageOutputAssets(
+        tmpDir,
+        { assets: { ".k8s-adapter/internal-secret.key": keyFile } },
+        "ssr",
+        false,
+      ),
+    ).rejects.toThrow(/Refusing to stage operator state or secret file/);
+
+    await expect(
+      stager.stageOutputAssets(
+        tmpDir,
+        { assets: { ".k8s-adapter/cache-handler.cjs": cacheHandler } },
+        "ssr",
+        false,
+      ),
+    ).resolves.toBeUndefined();
+    expect(
+      existsSync(
+        path.join(tmpDir, ".k8s-adapter/output/pools/ssr/context/.k8s-adapter/cache-handler.cjs"),
+      ),
+    ).toBe(true);
+  });
+
+  it("blocks sibling app .k8s-adapter secrets in a monorepo and arbitrary outside node_modules targets (L2)", async () => {
+    const repoRoot = mkdtempSync(path.join(os.tmpdir(), "adapter-monorepo-"));
+    try {
+      const appA = path.join(repoRoot, "apps", "app-a");
+      const siblingKey = path.join(
+        repoRoot,
+        "apps",
+        "app-b",
+        ".k8s-adapter",
+        "internal-secret.key",
+      );
+      mkdirSync(appA, { recursive: true });
+      mkdirSync(path.dirname(siblingKey), { recursive: true });
+      writeFileSync(siblingKey, "c".repeat(64));
+
+      const stager = new BuildStager({ allowedSourceRoots: [appA, repoRoot] });
+      await expect(
+        stager.stageOutputAssets(
+          appA,
+          { assets: { "../app-b/.k8s-adapter/internal-secret.key": siblingKey } },
+          "ssr",
+          false,
+        ),
+      ).rejects.toThrow(/Refusing to stage operator state or secret file/);
+
+      // An arbitrary outside host directory named `node_modules` must NOT bypass containment.
+      const fakeHostNodeModules = path.join(outsideDir, "node_modules", "host-secret.txt");
+      mkdirSync(path.dirname(fakeHostNodeModules), { recursive: true });
+      writeFileSync(fakeHostNodeModules, "top-secret");
+      const linkInsideNodeModules = path.join(appA, "node_modules", "evil-pkg", "secret.txt");
+      mkdirSync(path.dirname(linkInsideNodeModules), { recursive: true });
+      symlinkSync(fakeHostNodeModules, linkInsideNodeModules);
+
+      await expect(
+        stager.stageOutputAssets(
+          appA,
+          { assets: { "node_modules/evil-pkg/secret.txt": linkInsideNodeModules } },
+          "ssr",
+          false,
+        ),
+      ).rejects.toThrow(/resolves outside the approved project and tracing roots/);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
   });
 });

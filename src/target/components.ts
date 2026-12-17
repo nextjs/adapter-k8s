@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { cacheInstanceName } from "../cli/provision-cache.js";
 import {
   NATIVE_POOL_ROUTING_ANNOTATION,
   NATIVE_POOL_ROUTING_CANDIDATE,
@@ -14,6 +15,7 @@ import {
   assertSafeHostname,
   assertSafeAnnotationName,
   assertSafeGcpResourceName,
+  assertSafeGkeClusterName,
   assertSafeKubernetesObjectName,
   assertSafeNamespace,
   assertSafeProjectId,
@@ -22,7 +24,9 @@ import {
   assertSafePoolName,
   assertSafeServiceName,
   assertSafeSecretName,
+  routingServiceResourceNames,
   sanitizeK8sName,
+  UNCONFIGURED_IMAGE_REGISTRY,
 } from "../emit/templates/utils.js";
 import type {
   ClusterBuildResult,
@@ -260,12 +264,51 @@ export function kubernetesCluster(options: KubernetesClusterOptions = {}): Clust
   });
 }
 
+const SAFE_SUFFIX_RE = /^[A-Za-z0-9._-]{1,63}$/;
+const ARTIFACT_REGISTRY_RE =
+  /^([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)-docker\.pkg\.dev\/([^/]+)\/([^/]+)(?:\/.*)?$/;
+
+function assertSafePrintableOption(value: unknown, field: string, maxLength = 253): string {
+  if (typeof value !== "string" || value.length === 0 || value.length > maxLength) {
+    throw new Error(`${field} must be a non-empty string of at most ${maxLength} characters`);
+  }
+  const hasControl = [...value].some((character) => {
+    const codePoint = character.codePointAt(0)!;
+    return codePoint <= 0x1f || codePoint === 0x7f;
+  });
+  if (hasControl) {
+    throw new Error(`${field} must not contain control characters`);
+  }
+  return value;
+}
+
+function assertSafeNameSuffix(value: unknown, field: string): string {
+  if (typeof value !== "string" || !SAFE_SUFFIX_RE.test(value)) {
+    throw new Error(
+      `${field} must be 1-63 characters matching [A-Za-z0-9._-], got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
+  if (options.projectId !== undefined) assertSafeProjectId(options.projectId);
+  if (options.region !== undefined) assertSafeRegion(options.region);
+  if (options.clusterName !== undefined) assertSafeGkeClusterName(options.clusterName);
+  const configuredProjectId = options.projectId;
+  const configuredRegion = options.region;
+  const configuredClusterName = options.clusterName;
+  const configuredAuth = options.registry?.authentication
+    ? { ...options.registry.authentication }
+    : undefined;
+  const configuredDigestLookup = options.registry?.digestLookup
+    ? { ...options.registry.digestLookup }
+    : undefined;
   return defineClusterComponent({
     name: "gke",
     build(context) {
-      const projectId = options.projectId ?? context.infrastructure?.projectId;
-      const region = options.region ?? context.infrastructure?.region;
+      const projectId = configuredProjectId ?? context.infrastructure?.projectId;
+      const region = configuredRegion ?? context.infrastructure?.region;
       if (!projectId || !region) {
         throw new Error("gkeCluster requires projectId and region from options or infrastructure");
       }
@@ -288,10 +331,36 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
         }
         if (managedCache.region !== undefined) assertSafeRegion(managedCache.region);
       }
-      const clusterName = options.clusterName ?? `${context.releaseName}-cluster`;
+      const clusterName = configuredClusterName ?? `${context.releaseName}-cluster`;
+      assertSafeGkeClusterName(clusterName);
       const registryHost = context.imageRegistry.split("/")[0]!;
-      const usesArtifactRegistry = registryHost.endsWith(".pkg.dev");
-      const registryRepository = context.imageRegistry.split("/").at(-1)!;
+      let artifactRegistry:
+        | { host: string; location: string; projectId: string; repository: string }
+        | undefined;
+      if (
+        context.imageRegistry !== UNCONFIGURED_IMAGE_REGISTRY &&
+        registryHost.endsWith(".pkg.dev")
+      ) {
+        const match = ARTIFACT_REGISTRY_RE.exec(context.imageRegistry);
+        if (!match) {
+          throw new Error(
+            `Invalid Artifact Registry path ${JSON.stringify(context.imageRegistry)}: ` +
+              `expected "<location>-docker.pkg.dev/<project-id>/<repository>"`,
+          );
+        }
+        const arLocation = match[1]!;
+        const arProjectId = match[2]!;
+        const arRepository = match[3]!;
+        assertSafeRegion(arLocation);
+        assertSafeProjectId(arProjectId);
+        assertSafeGcpResourceName(arRepository, "Artifact Registry repository name");
+        artifactRegistry = {
+          host: registryHost,
+          location: arLocation,
+          projectId: arProjectId,
+          repository: arRepository,
+        };
+      }
       return {
         identity: {
           kind: "gke-resource",
@@ -308,14 +377,14 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
         registry: {
           repository: context.imageRegistry,
           authentication:
-            options.registry?.authentication ??
-            (usesArtifactRegistry
-              ? { kind: "gcloud-docker-helper", registryHost }
+            configuredAuth ??
+            (artifactRegistry
+              ? { kind: "gcloud-docker-helper", registryHost: artifactRegistry.host }
               : { kind: "ambient-credentials" }),
           digestLookup:
-            options.registry?.digestLookup ??
-            (usesArtifactRegistry
-              ? { kind: "gcp-artifact-registry", projectId }
+            configuredDigestLookup ??
+            (artifactRegistry
+              ? { kind: "gcp-artifact-registry", projectId: artifactRegistry.projectId }
               : { kind: "oci-distribution" }),
         },
         network: {
@@ -339,7 +408,12 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
                 kind: "gcp-memorystore" as const,
                 projectId,
                 region: managedCache.region ?? region,
-                name: `${context.releaseName}-cache`,
+                name: cacheInstanceName(context.releaseName, {
+                  projectId,
+                  clusterName,
+                  namespace: context.namespace,
+                  releaseName: context.releaseName,
+                }),
                 network: "default",
                 sizeGb: managedCache.sizeGb,
                 tier: managedCache.tier,
@@ -358,26 +432,26 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
             clusterName,
             location: { kind: "region", name: region },
           },
-          ...(usesArtifactRegistry
+          ...(artifactRegistry
             ? [
                 {
                   kind: "gcp-artifact-registry" as const,
-                  projectId,
-                  region,
-                  repository: registryRepository,
+                  projectId: artifactRegistry.projectId,
+                  region: artifactRegistry.location,
+                  repository: artifactRegistry.repository,
                 },
               ]
             : []),
         ],
         diagnostics: [
           { kind: "gcp-auth", projectId },
-          ...(usesArtifactRegistry
+          ...(artifactRegistry
             ? [
                 {
                   kind: "gcp-artifact-registry" as const,
-                  projectId,
-                  region,
-                  repository: registryRepository,
+                  projectId: artifactRegistry.projectId,
+                  region: artifactRegistry.location,
+                  repository: artifactRegistry.repository,
                 },
               ]
             : []),
@@ -607,9 +681,78 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
     "gatewayApiExposure.annotations",
   );
   if (options.tlsSecretName !== undefined) assertSafeSecretName(options.tlsSecretName);
-  if (options.controllerManagedCertificate) {
-    assertSafeAnnotationName(options.controllerManagedCertificate.annotation);
+  if (
+    options.controllerManagedTls !== undefined &&
+    typeof options.controllerManagedTls !== "boolean"
+  ) {
+    throw new Error("gatewayApiExposure.controllerManagedTls must be a boolean");
   }
+  let controllerManagedCertificate: { annotation: string; nameSuffix: string } | undefined;
+  if (options.controllerManagedCertificate !== undefined) {
+    if (
+      !options.controllerManagedCertificate ||
+      typeof options.controllerManagedCertificate !== "object" ||
+      Array.isArray(options.controllerManagedCertificate)
+    ) {
+      throw new Error("gatewayApiExposure.controllerManagedCertificate must be an object");
+    }
+    assertSafeAnnotationName(options.controllerManagedCertificate.annotation);
+    controllerManagedCertificate = {
+      annotation: options.controllerManagedCertificate.annotation,
+      nameSuffix: assertSafeNameSuffix(
+        options.controllerManagedCertificate.nameSuffix,
+        "gatewayApiExposure.controllerManagedCertificate.nameSuffix",
+      ),
+    };
+  }
+  let configuredAddresses: Array<{ type: string; value: string }> | undefined;
+  if (options.addresses !== undefined) {
+    if (!Array.isArray(options.addresses)) {
+      throw new Error("gatewayApiExposure.addresses must be an array");
+    }
+    configuredAddresses = options.addresses.map((address, index) => {
+      if (!address || typeof address !== "object" || Array.isArray(address)) {
+        throw new Error(`gatewayApiExposure.addresses[${index}] must be an object`);
+      }
+      return {
+        type: assertSafePrintableOption(
+          address.type,
+          `gatewayApiExposure.addresses[${index}].type`,
+          63,
+        ),
+        value: assertSafePrintableOption(
+          address.value,
+          `gatewayApiExposure.addresses[${index}].value`,
+          253,
+        ),
+      };
+    });
+  }
+  let configuredReleaseAddresses: Array<{ type: string; nameSuffix: string }> | undefined;
+  if (options.releaseAddresses !== undefined) {
+    if (!Array.isArray(options.releaseAddresses)) {
+      throw new Error("gatewayApiExposure.releaseAddresses must be an array");
+    }
+    configuredReleaseAddresses = options.releaseAddresses.map((address, index) => {
+      if (!address || typeof address !== "object" || Array.isArray(address)) {
+        throw new Error(`gatewayApiExposure.releaseAddresses[${index}] must be an object`);
+      }
+      return {
+        type: assertSafePrintableOption(
+          address.type,
+          `gatewayApiExposure.releaseAddresses[${index}].type`,
+          63,
+        ),
+        nameSuffix: assertSafeNameSuffix(
+          address.nameSuffix,
+          `gatewayApiExposure.releaseAddresses[${index}].nameSuffix`,
+        ),
+      };
+    });
+  }
+  const configuredClassName = options.className;
+  const configuredTlsSecretName = options.tlsSecretName;
+  const configuredControllerManagedTls = options.controllerManagedTls;
   if (
     options.backendHealth !== undefined &&
     options.backendHealth.kind !== "gke-health-check-policy"
@@ -624,12 +767,17 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
       "gatewayApiExposure cannot mix TLS and plaintext hosts in one exposure; compose separate releases or use matching TLS settings",
     );
   }
-  if (wantsTls && !options.tlsSecretName && !options.controllerManagedTls && !options.certManager) {
+  if (
+    wantsTls &&
+    !configuredTlsSecretName &&
+    !configuredControllerManagedTls &&
+    !options.certManager
+  ) {
     throw new Error(
       "gatewayApiExposure requires tlsSecretName, certManager, or controllerManagedTls when TLS is enabled",
     );
   }
-  if (options.certManager && options.controllerManagedTls) {
+  if (options.certManager && configuredControllerManagedTls) {
     throw new Error(
       "gatewayApiExposure cannot combine certManager with controllerManagedTls: the " +
         "controller already provisions the listener certificate",
@@ -644,7 +792,7 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
     build(context) {
       const gatewayName = sanitizeK8sName(`${context.releaseName}-gateway`);
       const tlsSecretName =
-        options.tlsSecretName ??
+        configuredTlsSecretName ??
         (options.certManager ? sanitizeK8sName(`${context.releaseName}-tls`) : undefined);
       const certManaged = options.certManager
         ? certManagerContribution(
@@ -657,16 +805,15 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
       const routeName = sanitizeK8sName(`${context.releaseName}-routes`);
       const annotations = {
         ...configuredAnnotations,
-        ...(wantsTls && options.controllerManagedCertificate
+        ...(wantsTls && controllerManagedCertificate
           ? {
-              [options.controllerManagedCertificate.annotation]:
-                `${context.releaseName}${options.controllerManagedCertificate.nameSuffix}`,
+              [controllerManagedCertificate.annotation]: `${context.releaseName}${controllerManagedCertificate.nameSuffix}`,
             }
           : {}),
       };
       const addresses = [
-        ...(options.addresses ?? []),
-        ...(options.releaseAddresses ?? []).map((address) => ({
+        ...(configuredAddresses ?? []).map((address) => ({ ...address })),
+        ...(configuredReleaseAddresses ?? []).map((address) => ({
           type: address.type,
           value: `${context.releaseName}${address.nameSuffix}`,
         })),
@@ -688,7 +835,7 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
           protocol: "HTTPS",
           port: 443,
           ...listenerHostname,
-          ...(!options.controllerManagedTls
+          ...(!configuredControllerManagedTls
             ? {
                 tls: {
                   mode: "Terminate",
@@ -707,7 +854,7 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
         context.namespace,
         {
           spec: {
-            gatewayClassName: options.className,
+            gatewayClassName: configuredClassName,
             ...(addresses.length > 0 ? { addresses } : {}),
             listeners,
           },
@@ -844,7 +991,7 @@ export function gatewayApiExposure(options: GatewayApiExposureOptions): Exposure
         capabilities: [
           {
             kind: "gateway-api",
-            className: options.className,
+            className: configuredClassName,
             gateway: gatewayReady.object,
             applicationRoutes: [routeRef],
           },
@@ -934,14 +1081,22 @@ export function httpRouteExposure(options: HttpRouteExposureOptions): ExposureCo
   if (!Array.isArray(options.parentRefs) || options.parentRefs.length === 0) {
     throw new Error("httpRouteExposure requires at least one parentRef naming an existing Gateway");
   }
-  const parentRefs = options.parentRefs.map((ref) => {
+  const parentRefs = options.parentRefs.map((ref, index) => {
+    if (!ref || typeof ref !== "object" || Array.isArray(ref)) {
+      throw new Error(`httpRouteExposure.parentRefs[${index}] must be an object`);
+    }
     try {
       assertSafeKubernetesObjectName(ref.name, "parentRef Gateway name");
     } catch {
       throw new Error(`Invalid parentRef Gateway name ${JSON.stringify(ref.name)}`);
     }
     if (ref.namespace !== undefined) assertSafeNamespace(ref.namespace);
-    if (ref.sectionName !== undefined && !SECTION_NAME_RE.test(ref.sectionName)) {
+    if (
+      ref.sectionName !== undefined &&
+      (typeof ref.sectionName !== "string" ||
+        ref.sectionName.length > 253 ||
+        !SECTION_NAME_RE.test(ref.sectionName))
+    ) {
       throw new Error(`Invalid parentRef sectionName ${JSON.stringify(ref.sectionName)}`);
     }
     return {
@@ -1121,7 +1276,7 @@ export function ingressExposure(options: IngressExposureOptions): ExposureCompon
             {
               spec: {
                 ingressClassName: options.className,
-                ...(tlsSecretName
+                ...(wantsTls && tlsSecretName
                   ? {
                       tls: [
                         {
@@ -1205,16 +1360,61 @@ export function portableRouting(): RoutingComponent {
 export function envoyNativeRouting(
   options: {
     gatewayClassName?: string;
+    /** GatewayClass.spec.controllerName used to identify Envoy's policy status. */
+    controllerName?: string;
     messageTimeoutMs?: number;
     escapedSlashes?: "policy" | "external";
   } = {},
 ): RoutingComponent {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new Error("envoyNativeRouting options must be an object");
+  }
+  const className = options.gatewayClassName ?? "eg";
+  assertSafeKubernetesObjectName(className, "GatewayClass name");
+  // GatewayClass names and controller identities are independent. In particular,
+  // multiple Envoy installations can publish status under distinct controller names.
+  const { controllerName = "gateway.envoyproxy.io/gatewayclass-controller" } = options;
+  // Gateway API GatewayController is a domain-prefixed path, not a DNS label.
+  if (
+    typeof controllerName !== "string" ||
+    controllerName.length > 253 ||
+    !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*\/[A-Za-z0-9/._~%!$&'()*+,;=:-]+$/.test(
+      controllerName,
+    )
+  ) {
+    throw new Error(
+      "Invalid envoyNativeRouting controllerName: expected a domain-prefixed path of at most 253 characters",
+    );
+  }
+  const configuredMessageTimeoutMs = options.messageTimeoutMs;
+  if (
+    configuredMessageTimeoutMs !== undefined &&
+    (typeof configuredMessageTimeoutMs !== "number" ||
+      !Number.isFinite(configuredMessageTimeoutMs) ||
+      configuredMessageTimeoutMs <= 0 ||
+      configuredMessageTimeoutMs > 600_000)
+  ) {
+    throw new Error(
+      `Invalid envoyNativeRouting messageTimeoutMs ${JSON.stringify(configuredMessageTimeoutMs)}: ` +
+        `expected a positive finite number up to 600000 ms`,
+    );
+  }
+  const configuredEscapedSlashes = options.escapedSlashes;
+  if (
+    configuredEscapedSlashes !== undefined &&
+    configuredEscapedSlashes !== "policy" &&
+    configuredEscapedSlashes !== "external"
+  ) {
+    throw new Error(
+      `Invalid envoyNativeRouting escapedSlashes ${JSON.stringify(configuredEscapedSlashes)}: ` +
+        `expected "policy" or "external"`,
+    );
+  }
   return {
     componentType: "routing",
     name: "envoy-native",
     origin: (context) => ({ ...origin(context), poolHeaderRouting: true }),
     build(context): RoutingBuildResult {
-      const className = options.gatewayClassName ?? "eg";
       const exposure = gatewayCapability(context, "envoy-native", className);
       const policyName = sanitizeK8sName(`${context.releaseName}-routing-extproc`);
       const clientPolicyName = sanitizeK8sName(`${context.releaseName}-client-traffic`);
@@ -1227,7 +1427,7 @@ export function envoyNativeRouting(
       const gatewayIsCrossNamespace =
         exposure.gateway.namespace !== undefined &&
         exposure.gateway.namespace !== context.namespace;
-      if (gatewayIsCrossNamespace && options.escapedSlashes === "policy") {
+      if (gatewayIsCrossNamespace && configuredEscapedSlashes === "policy") {
         throw new Error(
           `envoyNativeRouting cannot emit a ClientTrafficPolicy for Gateway ` +
             `"${exposure.gateway.namespace}/${exposure.gateway.name}": ClientTrafficPolicy ` +
@@ -1238,7 +1438,7 @@ export function envoyNativeRouting(
         );
       }
       const emitsClientPolicy =
-        !gatewayIsCrossNamespace && (options.escapedSlashes ?? "policy") === "policy";
+        !gatewayIsCrossNamespace && (configuredEscapedSlashes ?? "policy") === "policy";
       const readiness: RoutingReadiness[] = [
         {
           kind: "kubernetes-condition",
@@ -1250,7 +1450,7 @@ export function envoyNativeRouting(
           },
           conditionsAt: {
             kind: "ancestors",
-            controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+            controllerName,
           },
           condition: {
             type: "Accepted",
@@ -1260,7 +1460,16 @@ export function envoyNativeRouting(
           timeoutSeconds: 600,
         },
       ];
-      const timeoutSeconds = Math.max(1, Math.round((options.messageTimeoutMs ?? 4000) / 1000));
+      // Explicit component messageTimeoutMs wins; otherwise inherit positive
+      // routingService.requestTimeoutMs from adapter config (matching legacy generic),
+      // falling back to 4000ms.
+      const effectiveTimeoutMs =
+        configuredMessageTimeoutMs ??
+        (context.routingRequestTimeoutMs !== undefined && context.routingRequestTimeoutMs > 0
+          ? context.routingRequestTimeoutMs
+          : undefined) ??
+        4000;
+      const timeoutSeconds = Math.max(1, Math.round(effectiveTimeoutMs / 1000));
       const policy = object(
         "gateway.envoyproxy.io/v1alpha1",
         "EnvoyExtensionPolicy",
@@ -1276,7 +1485,9 @@ export function envoyNativeRouting(
             })),
             extProc: [
               {
-                backendRefs: [{ name: `${context.releaseName}-routing-service`, port: 8443 }],
+                backendRefs: [
+                  { name: routingServiceResourceNames(context.releaseName).service, port: 8443 },
+                ],
                 processingMode: { request: {} },
                 failOpen: context.failurePolicy === "open",
                 messageTimeout: `${timeoutSeconds}s`,
@@ -1327,7 +1538,7 @@ export function envoyNativeRouting(
         },
         conditionsAt: {
           kind: "ancestors",
-          controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+          controllerName,
         },
         condition: {
           type: "Accepted",
@@ -1383,21 +1594,32 @@ export function gkeNativeRouting(
     gatewayClassName?: string;
   } = {},
 ): RoutingComponent {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new Error("gkeNativeRouting options must be an object");
+  }
+  const configuredGatewayClassName = options.gatewayClassName ?? "gke-l7-global-external-managed";
+  assertSafeKubernetesObjectName(configuredGatewayClassName, "GatewayClass name");
+  if (options.projectId !== undefined) assertSafeProjectId(options.projectId);
+  if (options.extensionName !== undefined) {
+    assertSafeGcpResourceName(options.extensionName, "traffic extension name");
+  }
+  if (options.addressName !== undefined) {
+    assertSafeGcpResourceName(options.addressName, "global address name");
+  }
+  const configuredProjectId = options.projectId;
+  const configuredAddressName = options.addressName;
+  const configuredExtensionName = options.extensionName;
   return {
     componentType: "routing",
     name: "gke-native",
     origin,
     build(context): RoutingBuildResult {
-      gatewayCapability(
-        context,
-        "gke-native",
-        options.gatewayClassName ?? "gke-l7-global-external-managed",
-      );
-      const projectId = options.projectId ?? context.infrastructure?.projectId;
+      gatewayCapability(context, "gke-native", configuredGatewayClassName);
+      const projectId = configuredProjectId ?? context.infrastructure?.projectId;
       if (!projectId) throw new Error("gkeNativeRouting requires a projectId");
       assertSafeProjectId(projectId);
-      const extensionName = options.extensionName ?? `${context.releaseName}-traffic-ext`;
-      const addressName = options.addressName ?? `${context.releaseName}-ip`;
+      const extensionName = configuredExtensionName ?? `${context.releaseName}-traffic-ext`;
+      const addressName = configuredAddressName ?? `${context.releaseName}-ip`;
       assertSafeGcpResourceName(extensionName, "traffic extension name");
       assertSafeGcpResourceName(addressName, "global address name");
       const readiness: RoutingReadiness[] = [
@@ -1444,7 +1666,7 @@ export function gkeNativeRouting(
           {
             kind: "gcp-backend-service",
             projectId,
-            name: `${context.releaseName}-routing-service`,
+            name: routingServiceResourceNames(context.releaseName).service,
             scope: "global",
           },
           {
@@ -1472,7 +1694,7 @@ export function gkeNativeRouting(
           {
             kind: "gcp-backend-service-shape",
             projectId,
-            name: `${context.releaseName}-routing-service`,
+            name: routingServiceResourceNames(context.releaseName).service,
             loadBalancingScheme: "EXTERNAL_MANAGED",
             requireBackend: true,
           },
@@ -1531,17 +1753,28 @@ export function defineTarget(options: DefineTargetOptions): KubernetesTargetDefi
   };
 }
 
-export function targetFingerprint(value: unknown): `sha256:${string}` {
+export function canonicalTargetJson(value: unknown): string {
   const canonical = (entry: unknown): string => {
+    if (entry === undefined) return "null";
     if (entry === null || typeof entry !== "object") return JSON.stringify(entry);
-    if (Array.isArray(entry)) return `[${entry.map(canonical).join(",")}]`;
+    // Preserve array order: Kubernetes manifest arrays (HTTPRoute rules, Gateway listeners,
+    // parentRefs, addresses) are semantically ordered. Callers sort set-like operational
+    // collections explicitly before fingerprinting.
+    if (Array.isArray(entry)) {
+      return `[${entry.map((item) => (item === undefined ? "null" : canonical(item))).join(",")}]`;
+    }
     const record = entry as Record<string, unknown>;
     return `{${Object.keys(record)
+      .filter((key) => record[key] !== undefined)
       .sort()
       .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
       .join(",")}}`;
   };
-  return `sha256:${createHash("sha256").update(canonical(value)).digest("hex")}`;
+  return canonical(value);
+}
+
+export function targetFingerprint(value: unknown): `sha256:${string}` {
+  return `sha256:${createHash("sha256").update(canonicalTargetJson(value)).digest("hex")}`;
 }
 
 export function validateTargetContext(context: TargetBuildContext): void {
@@ -1549,5 +1782,16 @@ export function validateTargetContext(context: TargetBuildContext): void {
   assertSafeNamespace(context.namespace);
   if (context.pools.length === 0 || !context.pools.includes(context.defaultPool)) {
     throw new Error("Target compilation requires a default pool present in pools");
+  }
+  if (
+    context.routingRequestTimeoutMs !== undefined &&
+    (!Number.isInteger(context.routingRequestTimeoutMs) ||
+      context.routingRequestTimeoutMs < 0 ||
+      context.routingRequestTimeoutMs > 600_000)
+  ) {
+    throw new Error(
+      `Invalid routingRequestTimeoutMs ${JSON.stringify(context.routingRequestTimeoutMs)}: ` +
+        `expected an integer from 0 to 600000`,
+    );
   }
 }

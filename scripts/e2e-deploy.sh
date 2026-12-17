@@ -25,12 +25,19 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/e2e-setup-common.sh"
 # unrelated Next.js test process could claim it, even when adapter deploy lanes serialized.
 PORT=0
 export PORT POOL_NAME=default NEXT_BUILD_ID="${BUILD_ID}" CONFIG_DIR="$(pwd)/config" NODE_ENV=production
+# Upstream Next.js e2e fixtures spawn mock external-rewrite servers on 127.0.0.1.
+export ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK=1
 
 echo "[adapter-k8s] Starting on an ephemeral loopback port..." >&2
 echo "[adapter-k8s] Pool server CJS at: ${POOL_SERVER_CJS_LOCAL}" >&2
 echo "[adapter-k8s] CONFIG_DIR=${CONFIG_DIR}" >&2
 ls config/ >&2
-node "${POOL_SERVER_CJS_LOCAL}" > .adapter-server.log 2>&1 &
+if [[ "${ADAPTER_K8S_E2E_RUNTIME_LOGS:-}" == 1 ]]; then
+  : > .adapter-server.log
+  node "${POOL_SERVER_CJS_LOCAL}" > >(node "$ADAPTER_DIR/scripts/e2e-runtime-logs.cjs" > .adapter-server.log 2> .adapter-log-reader.err) 2>&1 &
+else
+  node "${POOL_SERVER_CJS_LOCAL}" > .adapter-server.log 2>&1 &
+fi
 SERVER_PID=$!
 echo $SERVER_PID > .adapter-server.pid
 echo "[adapter-k8s] Server PID: ${SERVER_PID}" >&2
@@ -38,7 +45,7 @@ echo "[adapter-k8s] Server PID: ${SERVER_PID}" >&2
 # --- 6. Wait for ready ---
 BOUND_PORT=""
 for i in $(seq 1 60); do
-  BOUND_PORT="$(sed -n 's/^Pool server listening on port \([0-9][0-9]*\)$/\1/p' .adapter-server.log | tail -n 1)"
+  BOUND_PORT="$(sed -nE 's/^([0-9]+ )?Pool server listening on port ([0-9]+)$/\2/p' .adapter-server.log | tail -n 1)"
   if [ -n "$BOUND_PORT" ] && node -e "const socket=require('net').createConnection(Number(process.argv[1]),'127.0.0.1');socket.on('connect',()=>{socket.destroy();process.exit(0)});socket.on('error',()=>process.exit(1));setTimeout(()=>{socket.destroy();process.exit(1)},400)" "$BOUND_PORT" 2>/dev/null; then
     PORT="$BOUND_PORT"
     export PORT
@@ -64,4 +71,6 @@ for i in $(seq 1 60); do
 done
 
 # --- 7. URL on stdout ---
-echo "http://127.0.0.1:${PORT}"
+# NextURL canonicalizes loopback IPs to localhost. Use that same browser
+# origin so absolute redirect destinations receive the initial host's cookies.
+echo "http://localhost:${PORT}"

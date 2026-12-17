@@ -403,7 +403,11 @@ describe("applyDefaults", () => {
     };
     const result = applyDefaults(config);
     expect(result.containerStrategy).toBe("traced-assets");
-    expect(result.provider.gke.cdn?.enabled).toBe(false);
+    expect(result.provider).toBeDefined();
+    expect("gke" in result.provider!).toBe(true);
+    if (result.provider && "gke" in result.provider) {
+      expect(result.provider.gke.cdn?.enabled).toBe(false);
+    }
     expect(result.cache?.enabled).toBe(false);
   });
 });
@@ -655,6 +659,65 @@ describe("networkPolicy CIDR config surface", () => {
   it("rejects a non-array CIDR list", () => {
     expect(() => validateConfig(withNetworkPolicy({ nodeCidrs: "10.0.0.0/16" }))).toThrow(
       /must be an array of CIDR strings/,
+    );
+  });
+
+  it("rejects routing-tier security control env vars in user env (ROUTING_FAIL_OPEN, BAKED_CONFIG_DIR, etc.)", () => {
+    for (const reserved of [
+      "ROUTING_FAIL_OPEN",
+      "BAKED_CONFIG_DIR",
+      "ROUTING_TRANSPORT",
+      "ROUTING_REQUEST_TIMEOUT_MS",
+      "TLS_CERT_FILE",
+      "TLS_KEY_FILE",
+      "HEALTH_PORT",
+      "NAMESPACE",
+    ]) {
+      expect(() =>
+        validateConfig({
+          pools: { ssr: { routes: ["appPages"] } },
+          env: { [reserved]: "override" },
+          provider: {
+            gke: {
+              gateway: {
+                type: "gateway-api",
+                className: "gke",
+                hosts: [{ hostname: "test.com", tls: { enabled: true } }],
+              },
+            },
+          },
+        }),
+      ).toThrow(/reserved/i);
+    }
+  });
+
+  it("validates externalRewrites SSRF policy config", () => {
+    const base = {
+      pools: { ssr: { routes: ["appPages"] } },
+      provider: {
+        gke: {
+          gateway: {
+            type: "gateway-api",
+            className: "gke",
+            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
+          },
+        },
+      },
+    };
+    expect(() =>
+      validateConfig({ ...base, externalRewrites: { blockPrivateAddresses: true } }),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig({ ...base, externalRewrites: { allowLoopback: true } }),
+    ).not.toThrow();
+    expect(() => validateConfig({ ...base, externalRewrites: "invalid" })).toThrow(
+      /externalRewrites must be an object/,
+    );
+    expect(() =>
+      validateConfig({ ...base, externalRewrites: { blockPrivateAddresses: "yes" } }),
+    ).toThrow(/externalRewrites\.blockPrivateAddresses must be a boolean/);
+    expect(() => validateConfig({ ...base, externalRewrites: { allowLoopback: 1 } })).toThrow(
+      /externalRewrites\.allowLoopback must be a boolean/,
     );
   });
 });

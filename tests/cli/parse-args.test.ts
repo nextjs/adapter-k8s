@@ -1,6 +1,6 @@
 // tests/cli/parse-args.test.ts
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { parseArgs, resolveCliReleaseName } from "../../src/cli/index.js";
+import { parseArgs, resolveCliReleaseName, validateEmitCliFlags } from "../../src/cli/index.js";
 
 const argv = (...args: string[]) => ["node", "adapter-k8s", ...args];
 
@@ -119,6 +119,17 @@ describe("parseArgs", () => {
     expect(() => parseArgs(argv("emit", "--cutover-image"))).toThrow(/requires a value/);
   });
 
+  it("rejects --dry-run on emit and deploy --render-only rather than silently running build/push", () => {
+    const emitParsed = parseArgs(argv("emit", "--dry-run"));
+    expect(() => validateEmitCliFlags(emitParsed.command, emitParsed.flags)).toThrow(
+      /--dry-run is not supported with emit/,
+    );
+    const renderOnlyParsed = parseArgs(argv("deploy", "--render-only", "--dry-run"));
+    expect(() => validateEmitCliFlags(renderOnlyParsed.command, renderOnlyParsed.flags)).toThrow(
+      /--dry-run is not supported with deploy --render-only/,
+    );
+  });
+
   it("boolean flags reject an inline value with a warning but stay enabled", () => {
     // `--dry-run=false` must NOT disable dry-run — failing safe beats guessing intent.
     const { flags } = parseArgs(argv("destroy", "--dry-run=false"));
@@ -186,4 +197,17 @@ describe("resolveCliReleaseName", () => {
       }),
     ).toBe("selected-release");
   });
+});
+
+it("requires a specific interrupted rollback for --resume-warmup", () => {
+  const key = "adapter-k8s.io/warm-" + "a".repeat(32);
+  expect(parseArgs(argv("rollback", "--resume-warmup", key)).flags["resume-warmup"]).toBe(key);
+  for (const args of [
+    ["rollback", "--resume-warmup"],
+    ["deploy", "--resume-warmup", key],
+    ["rollback", "--resume-warmup", "true"],
+    ["rollback", "--resume-warmup", key, "--dry-run"],
+  ]) {
+    expect(() => parseArgs(argv(...args))).toThrow(/resume-warmup/);
+  }
 });

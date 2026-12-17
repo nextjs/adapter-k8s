@@ -48,6 +48,13 @@ export interface EdgeRecovery {
 export interface CutoverDeps {
   restoreEdgeToPreviousBuild: EdgeRecovery["restoreEdgeToPreviousBuild"];
   edgeStatusLines: EdgeRecovery["edgeStatusLines"];
+  /**
+   * Optional lifecycle callback invoked once active Service selectors have been switched
+   * (or partially switched without rollback) to the new build. Callers like the in-cluster
+   * cutover Job use this to guarantee a live serving build is never recorded as a failed
+   * promotion (poison pill) on post-cutover errors (state commit, retention, GC).
+   */
+  onTrafficSwitched?: () => void;
 }
 
 /**
@@ -87,6 +94,9 @@ export interface CutoverInputs {
   hasRoutingTier: boolean;
   /** Build chart owns GKE HealthCheckPolicy objects in this namespace. */
   hasHealthCheckPolicy: boolean;
+  /** Absent for legacy bundles and imperative deployments that probe live inventories. */
+  hasRetentionCleanup?: boolean;
+  scaling?: import("../cli/build-policy.js").PoolScaling;
   /**
    * N64: the LIVE replica count of the build being replaced, per pool — read from the
    * cluster before `helm upgrade` (the keep-transfer loop's fail-closed `spec.replicas`
@@ -109,8 +119,15 @@ export interface CutoverInputs {
   hasRouteExtJob: boolean;
   /** Chart renders envoy-extension-policy.yaml (D4/D5 gate applies). */
   hasEnvoyExtensionPolicy: boolean;
-  /** Chart renders cdn-http-filter.yaml (E4 invalidation applies). */
+  /** The installed CDN filter requests invalidation on cutover. */
   cdnEnabled: boolean;
+  /**
+   * True when a retried in-cluster cutover Job discovers that active Service selectors
+   * ALREADY point at `buildId` (a prior attempt switched traffic and failed before committing
+   * state). `runCutover` skips pre-switch gates and selector patching and completes only
+   * post-cutover durability and cleanup (E2–E6).
+   */
+  selectorsAlreadySwitched?: boolean;
 }
 
 /**
@@ -127,10 +144,11 @@ export interface PoolDeploy {
 
 /**
  * Everything runRevert (rollback's cutover-reversal sequence) needs. The CLI resolves the
- * Deployment/HPA names and chart scaling config from the local checkout; the Job resolves
- * them from the state CM's topologies + emit-metadata.
+ * Deployment/HPA names and scaling from recorded build state, with a matching
+ * chart as a fallback for legacy records.
  */
 export interface RevertInputs {
+  resume?: import("./service-selector.js").WarmupResume | undefined;
   /** Keep the rolled-away build and its autoscalers running after traffic reversal. */
   skipCleanup?: boolean;
   projectDir: string;

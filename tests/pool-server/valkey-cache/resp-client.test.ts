@@ -65,9 +65,10 @@ function startFakeValkey(
     sockets.add(socket);
     socket.on("error", () => undefined);
     socket.on("close", () => sockets.delete(socket));
-    let buf = Buffer.alloc(0);
+    let buf: Buffer = Buffer.alloc(0);
     socket.on("data", (chunk) => {
-      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      const chunkBuf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      buf = buf.length ? Buffer.concat([buf, chunkBuf]) : chunkBuf;
       for (;;) {
         const parsed = parseCommand(buf);
         if (!parsed) break;
@@ -1082,4 +1083,181 @@ describe("S21: RESP array element cap", () => {
       await server.close();
     }
   }, 30_000);
+
+  it("enforces cumulative MAX_ARRAY_ELEMENTS across nested arrays", async () => {
+    // 2 nested arrays of 600_000 elements each = 1_200_002 total (> 1_000_000), while every
+    // individual array header is well below the 1_000_000 cap.
+    const half = Buffer.from(`*600000\r\n${":0\r\n".repeat(600_000)}`);
+    const payload = Buffer.concat([Buffer.from("*2\r\n"), half, Buffer.from("*600000\r\n")]);
+    const server = await startFakeValkey(() => [payload]);
+    const client = createRespClient({ url: server.url });
+    try {
+      await expect(client.get("nested")).rejects.toThrow(/element cap/);
+    } finally {
+      await server.close();
+    }
+  }, 30_000);
+});
+
+describe("Wave 3 RESP2 framing, lifecycle, backpressure, and N74 reply shapes", () => {
+  it("rejects bulk strings missing trailing CRLF and invalid/unsafe RESP integers", async () => {
+    const badBulk = await startFakeValkey(() => [Buffer.from("$3\r\nabcXX")]);
+    const c1 = createRespClient({ url: badBulk.url, circuitBreakerMs: 0 });
+    try {
+      await expect(c1.get("k")).rejects.toThrow(/trailing CRLF/);
+    } finally {
+      await badBulk.close();
+    }
+
+    const badInt = await startFakeValkey(() => [Buffer.from(":notanint\r\n")]);
+    const c2 = createRespClient({ url: badInt.url, circuitBreakerMs: 0 });
+    try {
+      await expect(c2.del("k")).rejects.toThrow(/invalid integer/);
+    } finally {
+      await badInt.close();
+    }
+
+    const unsafeInt = await startFakeValkey(() => [Buffer.from(":9007199254740993\r\n")]);
+    const c3 = createRespClient({ url: unsafeInt.url, circuitBreakerMs: 0 });
+    try {
+      await expect(c3.ttl("k")).rejects.toThrow(/invalid integer/);
+    } finally {
+      await unsafeInt.close();
+    }
+  });
+
+  it("enforces N74 reply shapes on set, del, expire, ttl, and hset", async () => {
+    const server = await startFakeValkey((cmd) => {
+      switch (cmd[0]) {
+        case "SET":
+          return [Buffer.from(":42\r\n")]; // integer instead of OK/bulk/null
+        default:
+          return [Buffer.from("+NOT_AN_INT\r\n")];
+      }
+    });
+    const client = createRespClient({ url: server.url, circuitBreakerMs: 0 });
+    try {
+      await expect(client.set("k", "v")).rejects.toThrow(/SET returned a integer/);
+      await expect(client.del("k")).rejects.toThrow(/DEL returned a simple-string/);
+      await expect(client.expire("k", 10)).rejects.toThrow(/EXPIRE returned a simple-string/);
+      await expect(client.ttl("k")).rejects.toThrow(/TTL returned a simple-string/);
+      await expect(client.hset("k", "f", "v")).rejects.toThrow(/HSET returned a simple-string/);
+    } finally {
+      await client.quit();
+      await server.close();
+    }
+  });
+
+  it("destroys the socket cleanly if quit() runs mid-handshake", async () => {
+    const sockets: import("node:net").Socket[] = [];
+    let serverSawClose = false;
+    const server = (await import("node:net")).createServer((sock) => {
+      sockets.push(sock);
+      sock.resume();
+      sock.once("close", () => {
+        serverSawClose = true;
+      });
+      // Accept TCP, hold without answering AUTH so quit() races connect().
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const client = createRespClient({
+      url: `redis://127.0.0.1:${port}`,
+      password: "pw",
+      commandTimeoutMs: 5000,
+    });
+    try {
+      const first = client.get("k");
+      await vi.waitFor(() => expect(sockets.length).toBe(1));
+      await client.quit();
+      await expect(first).rejects.toThrow(/closed/i);
+      await vi.waitFor(() => expect(serverSawClose).toBe(true));
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("enforces pre-enqueue backpressure without closing the socket or tripping the circuit breaker", async () => {
+    const pendingReplies: Array<() => void> = [];
+    const server = await startFakeValkey((cmd, socket) => {
+      if (cmd[0] === "AUTH" || cmd[0] === "QUIT") return [Buffer.from("+OK\r\n")];
+      pendingReplies.push(() => socket.write("$2\r\nok\r\n"));
+      return [];
+    });
+    const client = createRespClient({
+      url: server.url,
+      password: "secret",
+      maxPendingCommands: 2,
+      circuitBreakerMs: 10_000,
+    });
+    try {
+      // Wait for AUTH to succeed and fill the 2-command queue cap.
+      const p1 = client.get("a");
+      await vi.waitFor(() => expect(pendingReplies.length).toBe(1));
+      const p2 = client.get("b");
+      await vi.waitFor(() => expect(pendingReplies.length).toBe(2));
+
+      // 3rd command hits backpressure cleanly without tearing down p1/p2 or opening breaker.
+      await expect(client.get("c")).rejects.toThrow(/backpressure/);
+      // MULTI also rejects atomically before emitting MULTI on the wire.
+      await expect(client.multi().hset("h", "f", "v").exec()).rejects.toThrow(/backpressure/);
+
+      // Drain p1 and p2 — the original socket is still alive and breaker is NOT open!
+      pendingReplies.shift()!();
+      pendingReplies.shift()!();
+      await expect(p1).resolves.toBe("ok");
+      await expect(p2).resolves.toBe("ok");
+
+      const p3 = client.get("d");
+      await vi.waitFor(() => expect(pendingReplies.length).toBe(1));
+      pendingReplies.shift()!();
+      await expect(p3).resolves.toBe("ok");
+      expect(server.commandConnectionCount()).toBe(1);
+    } finally {
+      await client.quit();
+      await server.close();
+    }
+  });
+
+  it("treats empty password string as unset (falls back to URL userinfo or no AUTH)", async () => {
+    const seen: string[][] = [];
+    const server = await startFakeValkey((cmd) => {
+      seen.push(cmd);
+      if (cmd[0] === "AUTH") return [Buffer.from("+OK\r\n")];
+      return [Buffer.from("$2\r\nok\r\n")];
+    });
+    const client = createRespClient({ url: server.url, password: "" });
+    try {
+      expect(await client.get("k")).toBe("ok");
+      expect(seen.some((c) => c[0] === "AUTH")).toBe(false);
+    } finally {
+      await client.quit();
+      await server.close();
+    }
+  });
+
+  it("enforces maxWritableBytes on multi() transactions before sending MULTI", async () => {
+    const server = await startFakeValkey((cmd) => {
+      if (cmd[0] === "QUIT") return [Buffer.from("+OK\r\n")];
+      return [Buffer.from("$2\r\nok\r\n")];
+    });
+    const client = createRespClient({
+      url: server.url,
+      maxWritableBytes: 4096,
+      circuitBreakerMs: 10_000,
+    });
+    try {
+      expect(await client.get("warm")).toBe("ok");
+      const tx = client.multi();
+      for (let i = 0; i < 8; i++) tx.hset("h", `f${i}`, Buffer.alloc(1024, 0x61));
+      await expect(tx.exec()).rejects.toThrow(/backpressure/);
+      // MULTI was never written to the wire and the connection stays healthy.
+      expect(server.commands.some((c) => c[0] === "MULTI")).toBe(false);
+      expect(await client.get("after")).toBe("ok");
+    } finally {
+      await client.quit();
+      await server.close();
+    }
+  });
 });

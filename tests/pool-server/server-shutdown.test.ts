@@ -42,7 +42,7 @@ function captureDrainLog(): () => Record<string, number> {
     if (!line) throw new Error(`no drain-complete log line in: ${JSON.stringify(lines)}`);
     const counts: Record<string, number> = {};
     for (const [, key, value] of line.matchAll(/([A-Za-z]+)=(\d+)/g)) {
-      counts[key] = Number(value);
+      if (key !== undefined) counts[key] = Number(value);
     }
     return counts;
   };
@@ -374,11 +374,11 @@ describe("createPoolServer().stop()", () => {
     expect(counts.sseEnded).toBe(0);
     expect(counts.httpForced).toBe(0);
     expect(
-      counts.completed +
-        counts.clientClosed +
-        counts.sseEnded +
-        counts.sseForced +
-        counts.httpForced,
+      counts.completed! +
+        counts.clientClosed! +
+        counts.sseEnded! +
+        counts.sseForced! +
+        counts.httpForced!,
     ).toBe(counts.http);
     socket.destroy();
     pool = null;

@@ -1,0 +1,17 @@
+# Existing K3s Gateway API CRDs stay under their current owner's management.
+crds:
+  enabled: false
+config:
+  envoyGateway:
+    gateway:
+      controllerName: adapter-k8s.dev/lab-gateway
+    provider:
+      type: Kubernetes
+      kubernetes:
+        watch:
+          type: NamespaceSelector
+          namespaceSelector:
+            matchLabels:
+              adapter-k8s.dev/gateway: lab
+topologyInjector:
+  enabled: false

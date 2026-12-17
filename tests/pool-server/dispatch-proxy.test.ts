@@ -4,11 +4,13 @@
 // hop-by-hop stripping, and the x-resolved-headers protocol.
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createDispatcher } from "../../src/pool-server/dispatch.js";
+import { parseDispatchRouteMatches } from "../../src/pool-server/dispatch-metadata.js";
 import { verifyDispatchProof } from "../../src/routing-common.js";
 import type { DispatcherOptions } from "../../src/pool-server/dispatch.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import dns from "node:dns";
+import dnsPromises from "node:dns/promises";
 import type { ResolveResult } from "../../src/pool-server/resolve.js";
 
 const NEXT_REQUEST_META = Symbol.for("NextInternalRequestMeta");
@@ -73,6 +75,8 @@ async function track<T extends { server: Server }>(s: Promise<T>): Promise<T> {
   return started;
 }
 
+const ALLOW_LOOPBACK_POLICY = { mode: "external-rewrite" as const, allowLoopback: true };
+
 describe("external-rewrite proxy hardening", () => {
   it("drops a forged content-length on GET so the upstream doesn't hang", async () => {
     let upstreamContentLength: string | undefined;
@@ -84,10 +88,13 @@ describe("external-rewrite proxy hardening", () => {
       }),
     );
     const front = await track(
-      startFront({
-        kind: "external-rewrite",
-        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
-      }),
+      startFront(
+        {
+          kind: "external-rewrite",
+          url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+        },
+        { externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
+      ),
     );
 
     // GET with a declared but never-sent body. Before the fix this forwarded the
@@ -132,10 +139,13 @@ describe("external-rewrite proxy hardening", () => {
       }),
     );
     const front = await track(
-      startFront({
-        kind: "external-rewrite",
-        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
-      }),
+      startFront(
+        {
+          kind: "external-rewrite",
+          url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+        },
+        { externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
+      ),
     );
     await fetch(`http://127.0.0.1:${front.port}/api`, {
       headers: {
@@ -150,7 +160,11 @@ describe("external-rewrite proxy hardening", () => {
   });
 
   it("restates content-length from the actual buffered body and drops transfer-encoding", async () => {
-    let seen: { contentLength?: string; transferEncoding?: string; body: string } = { body: "" };
+    let seen: {
+      contentLength?: string | undefined;
+      transferEncoding?: string | undefined;
+      body: string;
+    } = { body: "" };
     const upstream = await track(
       startServer((req, res) => {
         seen.contentLength = req.headers["content-length"];
@@ -175,6 +189,7 @@ describe("external-rewrite proxy hardening", () => {
           poolName: "ssr",
           buildId: "test123",
           staticAssets: [],
+          externalRewritePolicy: ALLOW_LOOPBACK_POLICY,
         });
         void dispatcher
           .dispatch(req, res, {
@@ -223,7 +238,7 @@ describe("external-rewrite proxy hardening", () => {
           kind: "external-rewrite",
           url: new URL(`http://127.0.0.1:${upstream.port}/api`),
         },
-        { proxyTimeoutMs: 100 },
+        { proxyTimeoutMs: 100, externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
       ),
     );
 
@@ -256,7 +271,7 @@ describe("external-rewrite proxy hardening", () => {
           url: new URL(`http://127.0.0.1:${upstream.port}/api`),
         },
         // Long enough that only the disconnect-abort can cancel the upstream request.
-        { proxyTimeoutMs: 30_000 },
+        { proxyTimeoutMs: 30_000, externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
       ),
     );
 
@@ -287,10 +302,13 @@ describe("external-rewrite proxy hardening", () => {
       }),
     );
     const front = await track(
-      startFront({
-        kind: "external-rewrite",
-        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
-      }),
+      startFront(
+        {
+          kind: "external-rewrite",
+          url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+        },
+        { externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
+      ),
     );
 
     // Raw client so we can emit hop-by-hop names fetch/undici refuses to send.
@@ -343,10 +361,13 @@ describe("external-rewrite proxy hardening", () => {
       }),
     );
     const front = await track(
-      startFront({
-        kind: "external-rewrite",
-        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
-      }),
+      startFront(
+        {
+          kind: "external-rewrite",
+          url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+        },
+        { externalRewritePolicy: ALLOW_LOOPBACK_POLICY },
+      ),
     );
 
     // Node's raw client — fetch hides these header names from Scripts.
@@ -369,6 +390,106 @@ describe("external-rewrite proxy hardening", () => {
     expect(headers["trailer"]).toBeUndefined();
     expect(headers["upgrade"]).toBeUndefined();
     expect(headers["x-should-survive"]).toBe("yes");
+  });
+
+  it("blocks metadata, loopback, and DNS-rebinding external-rewrite targets by default", async () => {
+    let upstreamHit = false;
+    const upstream = await track(
+      startServer((_req, res) => {
+        upstreamHit = true;
+        res.writeHead(200);
+        res.end("secret");
+      }),
+    );
+
+    // Default policy (no allowLoopback) must refuse 127.0.0.1 BEFORE dialing.
+    const loopbackFront = await track(
+      startFront({
+        kind: "external-rewrite",
+        url: new URL(`http://127.0.0.1:${upstream.port}/api`),
+      }),
+    );
+    const loopbackRes = await fetch(`http://127.0.0.1:${loopbackFront.port}/api`);
+    expect(loopbackRes.status).toBe(502);
+    expect(upstreamHit).toBe(false);
+
+    // Literal cloud metadata (IPv4 & AWS IPv6 IMDS) are refused before dialing.
+    for (const target of [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[fd00:ec2::254]/latest/meta-data/",
+      "http://[::1]:3000/internal",
+    ]) {
+      const front = await track(startFront({ kind: "external-rewrite", url: new URL(target) }));
+      const res = await fetch(`http://127.0.0.1:${front.port}/`);
+      expect(res.status).toBe(502);
+    }
+
+    // DNS rebinding to metadata or private IP (under blockPrivateAddresses: true) is blocked at dial time.
+    vi.spyOn(dnsPromises, "lookup").mockResolvedValue([
+      { address: "169.254.169.254", family: 4 },
+    ] as any);
+    const rebindFront = await track(
+      startFront({
+        kind: "external-rewrite",
+        url: new URL("http://rebind.example.test/secret"),
+      }),
+    );
+    const rebindRes = await fetch(`http://127.0.0.1:${rebindFront.port}/`);
+    expect(rebindRes.status).toBe(502);
+
+    vi.mocked(dnsPromises.lookup).mockResolvedValue([{ address: "10.0.0.5", family: 4 }] as any);
+    const privateBlockedFront = await track(
+      startFront(
+        {
+          kind: "external-rewrite",
+          url: new URL("http://internal.example.test/api"),
+        },
+        { externalRewritePolicy: { mode: "external-rewrite", blockPrivateAddresses: true } },
+      ),
+    );
+    const privRes = await fetch(`http://127.0.0.1:${privateBlockedFront.port}/`);
+    expect(privRes.status).toBe(502);
+  });
+
+  it("never reuses a pre-warmed http.globalAgent keep-alive socket to bypass SSRF pinning", async () => {
+    let rewriteHits = 0;
+    const upstream = await track(
+      startServer((req, res) => {
+        if (req.url === "/secret") rewriteHits++;
+        res.writeHead(200, { connection: "keep-alive" });
+        res.end("ok");
+      }),
+    );
+
+    const { globalAgent } = await import("node:http");
+    try {
+      // Pre-warm http.globalAgent with an idle keep-alive socket to localhost:<port>.
+      await new Promise<void>((resolve, reject) => {
+        const req = httpRequest(
+          { hostname: "localhost", port: upstream.port, path: "/warm", method: "GET" },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve());
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+      // Default policy blocks loopback — even with a warm globalAgent socket for localhost:<port>,
+      // external-rewrite must dial via createPinnedLookup (agent: false) and return 502.
+      const front = await track(
+        startFront({
+          kind: "external-rewrite",
+          url: new URL(`http://localhost:${upstream.port}/secret`),
+        }),
+      );
+      const res = await fetch(`http://127.0.0.1:${front.port}/secret`);
+      expect(res.status).toBe(502);
+      expect(rewriteHits).toBe(0);
+    } finally {
+      globalAgent.destroy();
+    }
   });
 });
 
@@ -983,12 +1104,17 @@ describe("cross-pool proxy hardening", () => {
           pool: "api",
           matchedPathname: "/api/thing",
           routeMatches: null,
-          // Middleware's final request-header set, with the dispatch vocabulary re-added.
+          resolvedHeaders: undefined,
+          // Middleware's final request-header set, with the dispatch vocabulary re-added
+          // (including optional fields like x-route-matches / x-invoke-path that this hop
+          // deliberately omits for a static route).
           middlewareRequestHeaders: new Headers({
             "x-resolved-headers": '{"set-cookie":"admin=1"}',
             "x-upstream-pool": "someone-else",
             "x-nextjs-ppr": "1",
             "x-mw-request-headers": '{"cookie":"stolen"}',
+            "x-route-matches": '{"injected":"1"}',
+            "x-invoke-path": "/injected",
           }),
         },
         { releaseName: "rel", internalSecret: "shared-secret" },
@@ -1001,6 +1127,14 @@ describe("cross-pool proxy hardening", () => {
     expect(seen["x-upstream-pool"]).toBeUndefined();
     expect(seen["x-nextjs-ppr"]).toBeUndefined();
     expect(seen["x-mw-request-headers"]).toBeUndefined();
+    expect(seen["x-invoke-path"]).toBeUndefined();
+    // Non-dynamic route omits x-route-matches (rather than stamping "" or leaking a
+    // middleware-injected value) so the receiving pool's parseDispatchRouteMatches succeeds.
+    expect(seen["x-route-matches"]).toBeUndefined();
+    expect(parseDispatchRouteMatches(seen["x-route-matches"])).toEqual({
+      ok: true,
+      value: undefined,
+    });
     // …while what this hop genuinely asserts still goes — authenticated by a per-request
     // PROOF, never the raw secret (which must not be on the wire at all anymore).
     expect(seen["x-output-id"]).toBe("/api/thing");

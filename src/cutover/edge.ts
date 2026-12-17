@@ -11,6 +11,7 @@ import {
   assertSafeBuildId,
   assertSafeImageRegistry,
   resolveK8sNamespace,
+  sanitizeK8sName,
 } from "../emit/templates/utils.js";
 import {
   ROUTING_MANIFEST_SNAPSHOT_COMPONENT,
@@ -55,6 +56,8 @@ interface RoutingServingConfig {
   internalSecretRef: string | null;
   /** Exact value of the routing pod's Kubernetes architecture selector, if present. */
   nodeArchitecture: string | null;
+  /** Exact `app.kubernetes.io/version` label on the routing pod template, if present. */
+  versionLabel: string | null;
 }
 
 /**
@@ -116,9 +119,17 @@ export async function readRoutingServingConfig(
         `JSON (${err instanceof Error ? err.message : String(err)})`,
     };
   }
-  const podSpec = (parsed as { spec?: { template?: { spec?: unknown } } })?.spec?.template?.spec as
+  const podTemplate = (
+    parsed as {
+      spec?: { template?: { metadata?: { labels?: Record<string, unknown> }; spec?: unknown } };
+    }
+  )?.spec?.template;
+  const podSpec = podTemplate?.spec as
     | { containers?: unknown; volumes?: unknown; nodeSelector?: unknown }
     | undefined;
+  const rawVersionLabel = podTemplate?.metadata?.labels?.["app.kubernetes.io/version"];
+  const versionLabel =
+    typeof rawVersionLabel === "string" && rawVersionLabel ? rawVersionLabel : null;
   const containers: unknown[] = Array.isArray(podSpec?.containers) ? podSpec.containers : [];
   const volumes: unknown[] = Array.isArray(podSpec?.volumes) ? podSpec.volumes : [];
   const routingContainer = (containers as { name?: string; image?: string; env?: unknown }[]).find(
@@ -196,6 +207,7 @@ export async function readRoutingServingConfig(
       manifestConfigMap: cmName,
       internalSecretRef,
       nodeArchitecture: typeof nodeArchitecture === "string" ? nodeArchitecture : null,
+      versionLabel,
     },
   };
 }
@@ -421,7 +433,7 @@ export async function revertRoutingServiceToBuild(opts: {
   targetImageDigest?: string | undefined;
   /** Legacy caller metadata; recovery uses the architecture in trusted workload history. */
   targetPlatform?: TargetPlatform | undefined;
-}): Promise<void> {
+}): Promise<true | void> {
   const { releaseName, targetBuildId, registry } = opts;
   const namespace = resolveK8sNamespace(opts.namespace);
   // State and emit-metadata ConfigMaps are mutable by actors who cannot deploy code.
@@ -441,10 +453,19 @@ export async function revertRoutingServiceToBuild(opts: {
         `silently skip the edge revert and report it as done.`,
     );
   }
-  if (exists.status === "absent") return; // no routing tier on this release
+  if (exists.status === "absent") {
+    // A recorded digest can veto an inconsistent rollback. It still cannot
+    // authorize an image or replace the missing workload history.
+    if (opts.targetImageDigest)
+      throw new Error(
+        `Routing Deployment ${deployName} is missing for pinned build ${targetBuildId}. Traffic was not switched.`,
+      );
+    return; // no evidence of a routing tier on this release
+  }
 
   if (registry !== undefined) assertSafeImageRegistry(registry);
   const target = await readTrustedRoutingRevision({
+    releaseName,
     deploymentName: deployName,
     deploymentUid: exists.deploymentUid,
     namespace,
@@ -467,6 +488,7 @@ export async function revertRoutingServiceToBuild(opts: {
     manifestConfigMap: exists.config.manifestConfigMap || null,
     internalSecretRef: exists.config.internalSecretRef,
     nodeArchitecture: exists.config.nodeArchitecture,
+    versionLabel: exists.config.versionLabel,
   };
 
   // Retain the manifest we are about to roll AWAY from, so the symmetric roll-forward
@@ -519,6 +541,14 @@ export async function revertRoutingServiceToBuild(opts: {
   const patch = {
     spec: {
       template: {
+        // Restore app.kubernetes.io/version alongside image/NEXT_BUILD_ID/manifest so
+        // pod-version queries (retention propagation, logs, diagnostics) reflect the
+        // build the routing tier actually serves after rollback or abort recovery.
+        metadata: {
+          labels: {
+            "app.kubernetes.io/version": sanitizeK8sName(targetBuildId),
+          },
+        },
         spec: {
           ...(restoreNodeArchitecture
             ? {
@@ -650,6 +680,7 @@ export async function revertRoutingServiceToBuild(opts: {
         `\n  Traffic was NOT switched.`,
     );
   }
+  return true;
 }
 
 /**
@@ -669,6 +700,8 @@ interface RoutingSpecSnapshot {
   internalSecretRef: string | null;
   /** Exact prior selector value; null means the key was absent and must be removed. */
   nodeArchitecture: string | null;
+  /** Exact prior `app.kubernetes.io/version` pod template label, if present. */
+  versionLabel: string | null;
 }
 
 /**
@@ -683,9 +716,20 @@ async function restoreRoutingSpec(
   restoreNodeArchitecture: boolean,
 ): Promise<boolean> {
   if (!prior.image) return false;
+  const restoredVersionLabel =
+    prior.versionLabel ?? (prior.buildId ? sanitizeK8sName(prior.buildId) : null);
   const patch = {
     spec: {
       template: {
+        ...(restoredVersionLabel
+          ? {
+              metadata: {
+                labels: {
+                  "app.kubernetes.io/version": restoredVersionLabel,
+                },
+              },
+            }
+          : {}),
         spec: {
           // Restore only fields this invocation changed; an unchanged selector needs no patch.
           // A historical revision without this key removes it, and restoration puts it back.

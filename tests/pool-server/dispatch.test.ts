@@ -8,7 +8,7 @@ import {
 } from "../../src/pool-server/dispatch.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ResolveResult } from "../../src/pool-server/resolve.js";
-import { writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -127,6 +127,8 @@ describe("createDispatcher", () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const handlerLoader = {
       load: vi.fn().mockResolvedValue(handler),
+      storedKey: async (_id: string, pathname: string) => (pathname === "/" ? "/index" : pathname),
+      loadUpgrade: vi.fn().mockResolvedValue(undefined),
       has: vi.fn().mockReturnValue(true),
       get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
     };
@@ -899,6 +901,8 @@ describe("createDispatcher", () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const handlerLoader = {
       load: vi.fn().mockResolvedValue(handler),
+      storedKey: async (_id: string, pathname: string) => (pathname === "/" ? "/index" : pathname),
+      loadUpgrade: vi.fn().mockResolvedValue(undefined),
       has: vi.fn().mockReturnValue(true),
       get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
     };
@@ -1063,7 +1067,7 @@ describe("createDispatcher", () => {
 
       const revalidated = mockRes();
       await dispatcher.dispatch(
-        mockReq(resolution.matchedPathname, { "if-none-match": first._headers.etag }),
+        mockReq(resolution.matchedPathname, { "if-none-match": first._headers.etag! }),
         revalidated,
         resolution,
       );
@@ -1639,6 +1643,59 @@ describe("createDispatcher", () => {
       expect(localHandlerInvoker).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["filesystem", true],
+      ["shared", true],
+      ["filesystem", false],
+      ["shared", false],
+    ] as const)(
+      "lets the %s cache owner specialize a root segment (partial prefetching %s)",
+      async (owner, partialPrefetching) => {
+        const template = "/[lang]/post/[id]";
+        const output = template + ".segments/__PAGE__.segment.rsc";
+        writeFileSync(path.join(tmpDir, "seed.rsc"), "seed");
+        const invoker = vi.fn().mockResolvedValue(undefined);
+        const d = createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: (p: string) => p === template,
+            get: () => ({ runtime: "nodejs", type: "APP_PAGE" }),
+          } as unknown as import("../../src/pool-server/handler-loader.js").HandlerLoader,
+          poolName: "ssr",
+          buildId: "test",
+          staticAssets: [
+            { pathname: output, filePath: "seed.rsc", cacheControl: "no-cache", prerender: true },
+          ],
+          rscConfig: {
+            header: "rsc",
+            suffix: ".rsc",
+            prefetchSegmentHeader: "next-router-segment-prefetch",
+            prefetchSegmentDirSuffix: ".segments",
+            prefetchSegmentSuffix: ".segment.rsc",
+          },
+          entrypointOwnsPprShell: owner === "filesystem",
+          incrementalCacheShared: owner === "shared",
+          partialPrefetching,
+          pprCapableRoutes: partialPrefetching ? {} : { [template]: { rootParams: ["lang"] } },
+          localHandlerInvoker: invoker,
+        });
+        const req = mockReq("/fr/post/1", {
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/__PAGE__",
+        });
+        await d.dispatch(req, mockRes(), {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: output,
+          resolvedHeaders: undefined,
+          routeMatches: { lang: "fr", id: "1" },
+        });
+        expect(invoker).toHaveBeenCalledTimes(1);
+        expect(invoker.mock.calls[0]![0].discardResponse).not.toBe(true);
+      },
+    );
+
     it("schedules an E2E filesystem shell fill after serving a seeded segment prefetch", async () => {
       mkdirSync(path.join(tmpDir, "index.segments"), { recursive: true });
       writeFileSync(
@@ -1881,8 +1938,10 @@ describe("createDispatcher", () => {
         "build-era-segment",
       );
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const storedKey = vi.fn().mockResolvedValue("/owner-scoped-root");
       const dispatcher = createDispatcher({
         handlerLoader: {
+          storedKey,
           load: vi.fn().mockResolvedValue(vi.fn()),
           has: vi.fn((pathname: string) => pathname === "/"),
           get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
@@ -1940,6 +1999,7 @@ describe("createDispatcher", () => {
         },
       );
 
+      expect(storedKey).toHaveBeenCalledWith("/", "/");
       expect(res._status).toBe(200);
       expect(res._body).toBe("materialized-segment");
       expect(res._headers["x-nextjs-postponed"]).toBe("2");
@@ -2044,6 +2104,46 @@ describe("createDispatcher", () => {
       expect(localHandlerInvoker).not.toHaveBeenCalled();
     });
 
+    it.each(["/blog/[...rest]", "/blog/[...rest].rsc", "/base/blog/[...rest]"])(
+      "honors the alternate handler selected by routing for %s after a closed matcher declined",
+      async (matchedPathname) => {
+        const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+        const basePath = matchedPathname.startsWith("/base/") ? "/base" : "";
+        const dispatcher = createDispatcher({
+          basePath,
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: (p: string) => p === basePath + "/blog/[...rest]" || p === "/blog/[slug]",
+            get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+          } as unknown as import("../../src/pool-server/handler-loader.js").HandlerLoader,
+          poolName: "ssr",
+          buildId: "test123",
+          staticAssets: [],
+          localHandlerInvoker,
+          rscConfig: { header: "rsc", suffix: ".rsc" },
+          strictDynamicRoutes: [{ template: "/blog/[slug]", pageRegex: /^\/blog\/[^/]+\/?$/ }],
+          prerenderedPaths: new Set(["/blog/known"]),
+        });
+        const res = mockRes();
+        await dispatcher.dispatch(
+          mockReq(
+            basePath + "/blog/unlisted/",
+            matchedPathname.endsWith(".rsc") ? { rsc: "1" } : {},
+          ),
+          res,
+          {
+            kind: "route",
+            pool: "ssr",
+            matchedPathname,
+            routeMatches: { rest: "unlisted" },
+            resolvedHeaders: undefined,
+          },
+        );
+        expect(res._status).toBe(200);
+        expect(localHandlerInvoker).toHaveBeenCalledOnce();
+      },
+    );
+
     it("404s a fallback:false path not in the prerendered set", async () => {
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
       const dispatcher = createDispatcher({
@@ -2056,7 +2156,7 @@ describe("createDispatcher", () => {
         buildId: "test123",
         staticAssets: [],
         localHandlerInvoker,
-        strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
+        strictDynamicRoutes: [{ template: "/blog/[slug]", pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
         prerenderedPaths: new Set(["/blog/first", "/blog/[first]"]),
         buildIdForData: "test123",
       });
@@ -2115,7 +2215,9 @@ describe("createDispatcher", () => {
           poolName: "ssr",
           buildId: "test123",
           staticAssets: [],
-          localHandlerInvoker,
+          localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+            Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+          >,
           strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
           prerenderedPaths: new Set(["/blog/first"]),
           buildIdForData: "test123",
@@ -2296,7 +2398,9 @@ describe("createDispatcher", () => {
           poolName: "ssr",
           buildId: "test123",
           staticAssets: [],
-          localHandlerInvoker,
+          localHandlerInvoker: localHandlerInvoker as unknown as NonNullable<
+            Parameters<typeof createDispatcher>[0]["localHandlerInvoker"]
+          >,
           strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
           prerenderedPaths: new Set(["/blog/first"]),
           buildIdForData: "test123",
@@ -2604,44 +2708,56 @@ describe("createDispatcher", () => {
       expect(res._body).toBe("");
     });
 
-    it("normalizes origin cache headers on a prerender artifact for the Valkey-owned cache", async () => {
-      writeFileSync(path.join(tmpDir, "ssg.html"), "<html>ssg</html>");
-      const dispatcher = createDispatcher({
-        handlerLoader: {
-          load: vi.fn(),
-          has: vi.fn().mockReturnValue(false),
-          get: vi.fn(),
-        } as any,
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [
-          {
-            pathname: "/ssg-page",
-            filePath: "ssg.html",
-            cacheControl: "public, max-age=0, must-revalidate",
-            headers: {
-              "cache-control": "s-maxage=60, stale-while-revalidate=31535940",
-              "cache-tag": "must-not-reach-cdn",
-              "x-next-cache-tags": "internal-route-tag",
+    it.each([
+      ["s-maxage=60, stale-while-revalidate=31535940", "public, max-age=0, must-revalidate"],
+      ["private, no-store", "private, no-store"],
+      ["private, max-age=300", "private, max-age=0, must-revalidate"],
+      [
+        ["no-cache, s-maxage=600", "no-transform, must-revalidate"],
+        "no-cache, max-age=0, must-revalidate, no-transform",
+      ],
+    ])(
+      "normalizes origin cache policy %s for Valkey-owned prerenders",
+      async (policy, expected) => {
+        writeFileSync(path.join(tmpDir, "ssg.html"), "<html>ssg</html>");
+        const dispatcher = createDispatcher({
+          handlerLoader: {
+            load: vi.fn(),
+            has: vi.fn().mockReturnValue(false),
+            get: vi.fn(),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          staticAssets: [
+            {
+              pathname: "/ssg-page",
+              filePath: "ssg.html",
+              cacheControl: "public, max-age=0, must-revalidate",
+              headers: {
+                "Cache-Control": policy,
+                "cache-tag": "must-not-reach-cdn",
+                "x-next-cache-tags": "internal-route-tag",
+              },
+              prerender: true,
             },
-            prerender: true,
-          },
-        ],
-      });
-      const res = mockRes();
+          ],
+        });
+        const res = mockRes();
 
-      await dispatcher.dispatch(mockReq("/ssg-page"), res as unknown as ServerResponse, {
-        kind: "route",
-        pool: "ssr",
-        matchedPathname: "/ssg-page",
-        routeMatches: null,
-        resolvedHeaders: undefined,
-      });
+        await dispatcher.dispatch(mockReq("/ssg-page"), res as unknown as ServerResponse, {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/ssg-page",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        });
 
-      expect(res._headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
-      expect(res._headers["cache-tag"]).toBeUndefined();
-      expect(res._headers["x-next-cache-tags"]).toBeUndefined();
-    });
+        expect(res._headers["cache-control"]).toBe(expected);
+        expect(res._headers["Cache-Control"]).toBeUndefined();
+        expect(res._headers["cache-tag"]).toBeUndefined();
+        expect(res._headers["x-next-cache-tags"]).toBeUndefined();
+      },
+    );
 
     it("invokes the dynamic handler for a seeded Pages data request instead of serving HTML", async () => {
       writeFileSync(path.join(tmpDir, "first.html"), "<html>wrong protocol</html>");
@@ -3383,7 +3499,7 @@ describe("createDispatcher", () => {
       });
 
       expect(localHandlerInvoker).toHaveBeenCalledOnce();
-      expect(localHandlerInvoker.mock.calls[0][0].matchedPathname).toBe("/page");
+      expect(localHandlerInvoker.mock.calls[0]![0].matchedPathname).toBe("/page");
     });
 
     it("strips the .rsc suffix before deriving route params for a concrete prerender variant", async () => {
@@ -3420,7 +3536,7 @@ describe("createDispatcher", () => {
       });
 
       expect(localHandlerInvoker).toHaveBeenCalledOnce();
-      expect(localHandlerInvoker.mock.calls[0][0].routeParamPathname).toBe("/prerendered");
+      expect(localHandlerInvoker.mock.calls[0]![0].routeParamPathname).toBe("/prerendered");
     });
 
     it("forwards middleware redirect response headers (NextResponse.redirect with headers)", async () => {
@@ -3604,6 +3720,9 @@ describe("createDispatcher", () => {
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
       const handlerLoader = {
         load: vi.fn().mockResolvedValue(handler),
+        storedKey: async (_id: string, pathname: string) =>
+          pathname === "/" ? "/index" : pathname,
+        loadUpgrade: vi.fn().mockResolvedValue(undefined),
         has: vi.fn().mockReturnValue(true),
         get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
       };
@@ -3633,6 +3752,29 @@ describe("createDispatcher", () => {
           matchedPathname: "/dynamic-page",
         }),
       );
+    });
+
+    it("does not relativize same-origin redirect whose pathname starts with // (open redirect guard)", async () => {
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn(),
+          has: vi.fn().mockReturnValue(false),
+          get: vi.fn(),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+      });
+      const req = mockReq("/go");
+      req.headers.host = "example.com";
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "redirect",
+        status: 307,
+        url: new URL("http://example.com//evil.com"),
+      });
+      expect(res._status).toBe(307);
+      expect(res._headers.location).toBe("http://example.com//evil.com");
     });
   });
 });
@@ -3666,4 +3808,239 @@ describe("getContentType", () => {
       expect(getContentType(p)).toBe(expected);
     });
   }
+});
+
+describe("PR 2b dispatch parity, stale ISR, basePath strictDynamicRoutes, edge https & direct-serve", () => {
+  it("checks all mixed-case seed tags before serving a fresh build artifact", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dispatch-stale-isr-"));
+    try {
+      const seedFile = path.join(tmpDir, "post.html");
+      writeFileSync(seedFile, "<html>build-seed</html>");
+      const invoked = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          has: (p: string) => p === "/post",
+          get: () => ({ id: "/post", pathname: "/post", filePath: "post.js", type: "APP_PAGE" }),
+          load: vi.fn().mockResolvedValue(vi.fn()),
+        } as any,
+        poolName: "default",
+        buildId: "b1",
+        staticAssets: [
+          {
+            pathname: "/post",
+            filePath: seedFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+            revalidate: false,
+            headers: { "X-Next-Cache-Tags": ["layout, product", "price"] },
+          },
+        ],
+        localHandlerInvoker: invoked,
+        checkShellStale: async (tags) => tags.includes("price"),
+        platformCache: {
+          read: vi.fn().mockResolvedValue(null),
+          readStored: vi.fn().mockResolvedValue(null),
+        },
+      });
+
+      const req = mockReq("/post");
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "route",
+        pool: "default",
+        matchedPathname: "/post",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+
+      expect(invoked).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("bypasses stored + seed direct-serve when stored ISR prerender is stale so live handler regenerates", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dispatch-stale-isr-"));
+    try {
+      const seedFile = path.join(tmpDir, "post.html");
+      writeFileSync(seedFile, "<html>build-seed</html>");
+      const invoked = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          has: (p: string) => p === "/post",
+          get: () => ({ id: "/post", pathname: "/post", filePath: "post.js", type: "APP_PAGE" }),
+          load: vi.fn().mockResolvedValue(vi.fn()),
+        } as any,
+        poolName: "default",
+        buildId: "b1",
+        staticAssets: [
+          {
+            pathname: "/post",
+            filePath: seedFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+            revalidate: false,
+          },
+        ],
+        localHandlerInvoker: invoked,
+        platformCache: {
+          read: vi.fn().mockResolvedValue(null),
+          readStored: vi.fn().mockResolvedValue({
+            isStale: true,
+            value: { kind: "APP_PAGE", html: "<html>stale-stored</html>", status: 200 },
+          }),
+        },
+      });
+
+      const req = mockReq("/post");
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "route",
+        pool: "default",
+        matchedPathname: "/post",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+
+      expect(invoked).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces strictDynamicRoutes under basePath by stripping basePath before regex check", async () => {
+    const invoked = vi.fn().mockResolvedValue(undefined);
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        has: (p: string) => p === "/docs/blog/[slug]",
+        get: () => ({
+          id: "/blog/[slug]",
+          pathname: "/docs/blog/[slug]",
+          filePath: "b.js",
+          type: "APP_PAGE",
+        }),
+        load: vi.fn().mockResolvedValue(vi.fn()),
+      } as any,
+      poolName: "default",
+      buildId: "b1",
+      basePath: "/docs",
+      staticAssets: [],
+      strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
+      prerenderedPaths: new Set(["/blog/known"]),
+      localHandlerInvoker: invoked,
+    });
+
+    const req = mockReq("/docs/blog/unknown");
+    const res = mockRes();
+    await dispatcher.dispatch(req, res, {
+      kind: "route",
+      pool: "default",
+      matchedPathname: "/docs/blog/[slug]",
+      routeMatches: { slug: "unknown" },
+      resolvedHeaders: undefined,
+    });
+
+    expect(invoked).not.toHaveBeenCalled();
+    expect(res._status).toBe(404);
+  });
+
+  it("passes https protocol from x-forwarded-proto to edge route runners", async () => {
+    let seenUrl = "";
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        has: (p: string) => p === "/api/edge",
+        get: () => ({
+          id: "/api/edge",
+          pathname: "/api/edge",
+          filePath: "edge.js",
+          type: "APP_ROUTE",
+          runtime: "edge",
+        }),
+        load: vi.fn(),
+      } as any,
+      poolName: "default",
+      buildId: "b1",
+      staticAssets: [],
+      edgeRouteRunner: async (params) => {
+        seenUrl = String(params.request.url);
+        return { response: new Response("ok", { status: 200 }), waitUntil: Promise.resolve() };
+      },
+    });
+
+    const req = mockReq("/api/edge?foo=1", {
+      host: "app.example.com",
+      "x-forwarded-proto": "https",
+    });
+    const res = mockRes();
+    await dispatcher.dispatch(req, res, {
+      kind: "route",
+      pool: "default",
+      matchedPathname: "/api/edge",
+      routeMatches: null,
+      resolvedHeaders: undefined,
+    });
+
+    expect(seenUrl).toBe("https://app.example.com/api/edge?foo=1");
+  });
+
+  it("sets content-length, strips cache-tag, and omits body on HEAD for direct-served stored prerenders", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dispatch-head-stored-"));
+    try {
+      const seedFile = path.join(tmpDir, "about.html");
+      writeFileSync(seedFile, "<html>seed</html>");
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          has: () => false,
+          get: () => undefined,
+          load: vi.fn(),
+        } as any,
+        poolName: "default",
+        buildId: "b1",
+        staticAssets: [
+          {
+            pathname: "/about",
+            filePath: seedFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+          },
+        ],
+        platformCache: {
+          read: vi.fn().mockResolvedValue(null),
+          readStored: vi.fn().mockResolvedValue({
+            isStale: false,
+            value: {
+              kind: "APP_PAGE",
+              html: "<html>fresh</html>",
+              status: 200,
+              headers: {
+                "Cache-Control": "s-maxage=7200",
+                "cache-tag": "stale-tag",
+                "x-next-cache-tags": "_N_T_/about",
+              },
+            },
+          }),
+        },
+      });
+
+      const req = Object.assign(mockReq("/about"), { method: "HEAD" });
+      const res = mockRes();
+      await dispatcher.dispatch(req, res, {
+        kind: "route",
+        pool: "default",
+        matchedPathname: "/about",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+
+      expect(res._status).toBe(200);
+      expect(res._headers["content-length"]).toBe(String(Buffer.byteLength("<html>fresh</html>")));
+      expect(res._headers["Cache-Control"]).toBeUndefined();
+      expect(res._headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
+      expect(res._headers["cache-tag"]).toBeUndefined();
+      expect(res._headers["x-next-cache-tags"]).toBeUndefined();
+      expect(res._body).toBe("");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

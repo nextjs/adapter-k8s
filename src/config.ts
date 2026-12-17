@@ -11,6 +11,8 @@ import {
   assertSafeReplicaCount,
   assertSafeSecretName,
   assertSafeTargetCPU,
+  ENV_NAME_RE,
+  RESERVED_ENV_NAMES,
 } from "./emit/templates/utils.js";
 
 // N60 (SECURITY). Resource quantities and scaling numbers from `next.config` reach the
@@ -60,32 +62,8 @@ function validateScaling(
 // cutover cannot tolerate (see the collision guard in adapter.ts).
 const MIN_SURVIVING_BUILD_ID_CHARS = 8;
 
-// Names the pod template already emits, or that the runtime derives identity from. Letting
-// user config shadow one is never what the author meant: NEXT_BUILD_ID in particular is what
-// the pool reports as its build and what namespaces its Valkey entries (`k8s:<buildId>:`), so
-// overriding it would silently cross-wire two builds' caches.
-const RESERVED_ENV_NAMES = new Set([
-  "ROUTING_DRAIN_DELAY_MS",
-  "NODE_ENV",
-  "NEXT_BUILD_ID",
-  "POOL_NAME",
-  "RELEASE_NAME",
-  "ADAPTER_K8S_PROVIDER_NAME",
-  "ADAPTER_K8S_LISTEN_HOST",
-  "ADAPTER_K8S_MIDDLE_CACHE",
-  "ADAPTER_K8S_RETENTION_FILE",
-  "INTERNAL_HEADER_SECRET",
-  "VALKEY_URL",
-  "VALKEY_AUTH",
-  "VALKEY_CA_CERT",
-  "PORT",
-  "CONFIG_DIR",
-]);
-
-// POSIX-ish, and the subset Kubernetes accepts for an env var name. Deliberately excludes
-// lowercase: a lowercase name is almost always a typo for the uppercase one, and admitting
-// both invites a pair that differs only by case.
-const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
+// RESERVED_ENV_NAMES and ENV_NAME_RE are imported from emit/templates/utils.ts so config
+// validation and renderUserEnvBlocks enforce the exact same reserved-name contract.
 
 /**
  * Validate one `env` map. `where` names the location for the error message — an error that
@@ -183,8 +161,20 @@ export function assertSafeCidrList(cidrs: unknown, where: string): asserts cidrs
 }
 
 export function validateConfig(input: unknown, releaseName?: string): void {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("adapter config must be a plain object");
+  }
   const config = input as K8sAdapterConfig;
   const inputRecord = input as Record<string, unknown>;
+  if (
+    config.containerStrategy !== undefined &&
+    config.containerStrategy !== "traced-assets" &&
+    config.containerStrategy !== "shared-image"
+  ) {
+    throw new Error(
+      `containerStrategy must be "traced-assets" or "shared-image", got ${JSON.stringify(config.containerStrategy)}`,
+    );
+  }
   if (
     config.compression !== undefined &&
     (!config.compression ||
@@ -257,7 +247,30 @@ export function validateConfig(input: unknown, releaseName?: string): void {
       assertSafeCidrList(config.networkPolicy.nodeCidrs, "networkPolicy.nodeCidrs");
     }
   }
-  if (!config.pools) {
+  if (config.externalRewrites !== undefined) {
+    if (
+      typeof config.externalRewrites !== "object" ||
+      config.externalRewrites === null ||
+      Array.isArray(config.externalRewrites)
+    ) {
+      throw new Error(
+        "externalRewrites must be an object with optional boolean blockPrivateAddresses/allowLoopback fields",
+      );
+    }
+    if (
+      config.externalRewrites.blockPrivateAddresses !== undefined &&
+      typeof config.externalRewrites.blockPrivateAddresses !== "boolean"
+    ) {
+      throw new Error("externalRewrites.blockPrivateAddresses must be a boolean");
+    }
+    if (
+      config.externalRewrites.allowLoopback !== undefined &&
+      typeof config.externalRewrites.allowLoopback !== "boolean"
+    ) {
+      throw new Error("externalRewrites.allowLoopback must be a boolean");
+    }
+  }
+  if (!config.pools || typeof config.pools !== "object" || Array.isArray(config.pools)) {
     throw new Error("pools is required in adapter config");
   }
 
@@ -282,6 +295,9 @@ export function validateConfig(input: unknown, releaseName?: string): void {
     // label value and DNS-1123 name component). assertSafePoolName is the same validator
     // the templates now call at each consumption point.
     assertSafePoolName(name);
+    if (!pool || typeof pool !== "object" || Array.isArray(pool)) {
+      throw new Error(`pool "${name}" must be an object`);
+    }
     validateEnvMap(pool.env, `pool "${name}"`);
     validateEnvFrom(pool.envFrom, `pool "${name}"`);
     // "routing-service" is the reserved routing-tier name: the chart renders the
@@ -341,8 +357,12 @@ export function validateConfig(input: unknown, releaseName?: string): void {
         );
       }
     }
-    if (!pool.routes || pool.routes.length === 0) {
-      throw new Error(`pool "${name}" must have at least one route`);
+    if (
+      !Array.isArray(pool.routes) ||
+      pool.routes.length === 0 ||
+      !pool.routes.every((route) => typeof route === "string" && route.length > 0)
+    ) {
+      throw new Error(`pool "${name}" must have at least one route (non-empty strings)`);
     }
     // N60: pod-spec / HPA-spec injection sinks.
     validateResources(pool.resources, `pool "${name}"`);
@@ -367,8 +387,39 @@ export function validateConfig(input: unknown, releaseName?: string): void {
   // N60: the routing tier's quantities are interpolated UNQUOTED
   // (routing-service-deployment.ts) and its scaling numbers as bare scalars
   // (routing-service-hpa.ts) — the least-escaped sinks in the chart.
-  validateResources(config.routingService?.resources, "routingService");
-  validateScaling(config.routingService?.scaling, "routingService");
+  if (config.routingService !== undefined) {
+    if (
+      !config.routingService ||
+      typeof config.routingService !== "object" ||
+      Array.isArray(config.routingService)
+    ) {
+      throw new Error("routingService must be an object");
+    }
+    if (
+      config.routingService.failureMode !== undefined &&
+      config.routingService.failureMode !== "auto" &&
+      config.routingService.failureMode !== "open" &&
+      config.routingService.failureMode !== "closed"
+    ) {
+      throw new Error(
+        `routingService.failureMode must be "auto", "open", or "closed", got ` +
+          `${JSON.stringify(config.routingService.failureMode)}`,
+      );
+    }
+    if (
+      config.routingService.requestTimeoutMs !== undefined &&
+      (!Number.isInteger(config.routingService.requestTimeoutMs) ||
+        config.routingService.requestTimeoutMs < 0 ||
+        config.routingService.requestTimeoutMs > 600_000)
+    ) {
+      throw new Error(
+        `routingService.requestTimeoutMs must be an integer from 0 to 600000, got ` +
+          `${JSON.stringify(config.routingService.requestTimeoutMs)}`,
+      );
+    }
+    validateResources(config.routingService.resources, "routingService");
+    validateScaling(config.routingService.scaling, "routingService");
+  }
 
   const target = resolveConfiguredTarget(config).definition;
   const gatewayHosts = [...target.exposure.hosts];
@@ -387,6 +438,40 @@ export function validateConfig(input: unknown, releaseName?: string): void {
     assertSafeHostname(hostConfig.hostname);
   }
 
+  if (config.cache !== undefined) {
+    if (!config.cache || typeof config.cache !== "object" || Array.isArray(config.cache)) {
+      throw new Error("cache must be an object with a boolean enabled field");
+    }
+    if (typeof config.cache.enabled !== "boolean") {
+      throw new Error("cache.enabled must be a boolean");
+    }
+    if (
+      config.cache.provider !== undefined &&
+      config.cache.provider !== "valkey" &&
+      config.cache.provider !== "redis"
+    ) {
+      throw new Error(
+        `cache.provider must be "valkey" or "redis", got ${JSON.stringify(config.cache.provider)}`,
+      );
+    }
+  }
+
+  if (config.provider && "gke" in config.provider) {
+    const routeExtTimeout = config.provider.gke?.serviceExtensions?.routeExtension?.timeout;
+    if (
+      routeExtTimeout !== undefined &&
+      (typeof routeExtTimeout !== "number" ||
+        !Number.isFinite(routeExtTimeout) ||
+        routeExtTimeout <= 0 ||
+        routeExtTimeout > 3600)
+    ) {
+      throw new Error(
+        `provider.gke.serviceExtensions.routeExtension.timeout must be a positive finite number ` +
+          `up to 3600 seconds, got ${JSON.stringify(routeExtTimeout)}`,
+      );
+    }
+  }
+
   // A generic provider terminates TLS from a Kubernetes Secret (cert-manager, or one you
   // create) — there is no Certificate Manager to resolve it implicitly the way GKE has. Asking
   // for TLS without naming that Secret used to DEGRADE to an HTTP-only listener, which is the
@@ -394,6 +479,10 @@ export function validateConfig(input: unknown, releaseName?: string): void {
   // serves credentials over plaintext. Someone who wrote `tls: { enabled: true }` has stated
   // their intent; refuse rather than quietly serve something less safe than they asked for.
   if (config.provider && "generic" in config.provider) {
+    const g = config.provider.generic;
+    if (g?.nodeCidrs !== undefined) {
+      assertSafeCidrList(g.nodeCidrs, "provider.generic.nodeCidrs");
+    }
     // Managed cache provisioning is Memorystore, i.e. GCP-only. `cacheManaged` is derived from
     // "enabled with no url", so a generic config that just says `cache: { enabled: true }` would
     // either fail late in the deploy or actually provision a Google resource for a cluster that
@@ -407,7 +496,6 @@ export function validateConfig(input: unknown, releaseName?: string): void {
           `becomes per-replica).`,
       );
     }
-    const g = config.provider.generic;
     const wantsTls = (g?.gateway?.hosts ?? []).some((h) => h.tls?.enabled);
     if (wantsTls && !g?.gateway?.tlsSecretName) {
       throw new Error(
@@ -422,7 +510,7 @@ export function validateConfig(input: unknown, releaseName?: string): void {
 
   if (config.cache?.enabled) {
     const url = config.cache.url;
-    if (url && !/^rediss?:\/\//.test(url)) {
+    if (url !== undefined && (typeof url !== "string" || !/^rediss?:\/\//.test(url))) {
       throw new Error(
         "cache.url must be a redis:// or rediss:// connection string (or omit it to provision managed Memorystore)",
       );

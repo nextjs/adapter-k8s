@@ -10,8 +10,8 @@
 // The named cases: the exact-version rollout wait (the 12-char-prefix false pass), the N64
 // capacity gate, the generation-guarded EnvoyExtensionPolicy poll (stale Accepted=True),
 // and the poison pill (design §8 risk 4).
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -33,13 +33,23 @@ vi.mock("../../src/cli/state.js", async (importOriginal) => {
 });
 
 import { runCutover } from "../../src/cutover/run.js";
+import { runRollback } from "../../src/cli/rollback.js";
 import { jobMain } from "../../src/cutover/job-main.js";
-import { CutoverExitError, type CutoverInputs } from "../../src/cutover/inputs.js";
-import { execCapture, execCaptureStdin } from "../../src/cli/exec.js";
+import {
+  CutoverExitError,
+  type CutoverDeps,
+  type CutoverInputs,
+} from "../../src/cutover/inputs.js";
+import { execCapture, execCaptureStdin, execOrThrow } from "../../src/cli/exec.js";
 import { inventorySignature, signRetention } from "../../src/retention.js";
 import { retentionName } from "../../src/emit/templates/retention.js";
 import { internalSecretName } from "../../src/emit/templates/internal-secret.js";
-import { readState, writeState } from "../../src/cli/state.js";
+import {
+  readState,
+  writeState,
+  StateUnavailableError,
+  type AdapterState,
+} from "../../src/cli/state.js";
 import { invalidateCdnBuildTag } from "../../src/cli/cdn-invalidate.js";
 import { loadDeployedCompositionPlan } from "../../src/cli/composition-plan.js";
 import {
@@ -70,8 +80,8 @@ const REGISTRY = "us-central1-docker.pkg.dev/proj/nextjs";
 
 let events: string[];
 let deps: {
-  restoreEdgeToPreviousBuild: ReturnType<typeof vi.fn>;
-  edgeStatusLines: ReturnType<typeof vi.fn>;
+  restoreEdgeToPreviousBuild: Mock<CutoverDeps["restoreEdgeToPreviousBuild"]>;
+  edgeStatusLines: Mock<CutoverDeps["edgeStatusLines"]>;
 };
 
 function inputs(overrides: Partial<CutoverInputs> = {}): CutoverInputs {
@@ -118,6 +128,7 @@ interface ClusterOverrides {
    */
   routingReplicas?: number | null;
   /** D2 probe reports the routing Deployment as absent (the gate then skips entirely). */
+  routingVersion?: string;
   routingDeploymentMissing?: boolean;
   /** D2 probe cannot read the routing Deployment. */
   routingDeploymentReadFails?: boolean;
@@ -143,6 +154,8 @@ function cluster(overrides: ClusterOverrides = {}) {
   const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
   return vi.fn(async (_cmd: string, args: string[]) => {
     const j = args.join(" ");
+    if (j.includes("{.status.updatedReplicas}"))
+      return ok((overrides.routingVersion ?? BUILD) + "|4|4|2|2|2|2|2");
     if (args[0] === "rollout") {
       const target = args.find((a) => a.startsWith("deployment/"))!;
       events.push(`rollout:${target}`);
@@ -172,7 +185,10 @@ function cluster(overrides: ClusterOverrides = {}) {
     // D1 listing: deployments by the EXACT version label.
     if (args[1] === "deployments" && j.includes("app.kubernetes.io/version=")) {
       events.push(`list-versioned:${args[args.indexOf("-l") + 1]}`);
-      return ok(`${(overrides.versionedDeployments ?? [`${RELEASE}-ssr-${BUILD}`]).join("\n")}\n`);
+      const poolsFromReady = Object.keys(overrides.readyPerPool ?? { ssr: 2 });
+      return ok(
+        `${(overrides.versionedDeployments ?? poolsFromReady.map((p) => `${RELEASE}-${p}-${BUILD}`)).join("\n")}\n`,
+      );
     }
     if (args[1] === "deployments") {
       return overrides.gcDeployments
@@ -351,6 +367,7 @@ function poolHealthCheckPolicy(name: string, serviceName: string, pool: string, 
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(execOrThrow).mockReset();
   events = [];
   deps = {
     restoreEdgeToPreviousBuild: vi.fn(async () => ({
@@ -365,7 +382,9 @@ beforeEach(() => {
     previousBuildId: "buildm0",
     generation: 4,
   });
-  vi.mocked(writeState).mockResolvedValue(undefined);
+  vi.mocked(writeState).mockImplementation(async (_dir, { basedOnGeneration, ...state }) => {
+    vi.mocked(readState).mockResolvedValue({ ...state, generation: (basedOnGeneration ?? 0) + 1 });
+  });
   vi.mocked(invalidateCdnBuildTag).mockResolvedValue(undefined as never);
   vi.mocked(loadDeployedCompositionPlan).mockResolvedValue({
     plan: {
@@ -448,6 +467,7 @@ describe("runCutover — the happy path's ordering", () => {
     expect(vi.mocked(writeState).mock.calls[0]![4]).toEqual({ clusterOnly: true });
 
     vi.mocked(writeState).mockClear();
+    vi.mocked(readState).mockResolvedValue(inputs().state);
     await runCutover(inputs(), deps);
     expect(vi.mocked(writeState).mock.calls[0]![4]).toEqual({ clusterOnly: false });
   });
@@ -475,9 +495,16 @@ describe("runCutover — the happy path's ordering", () => {
     // this sweep they accumulate one per build forever.
     const current = emitMetadataConfigMapName(RELEASE, BUILD);
     const previous = emitMetadataConfigMapName(RELEASE, PREV);
-    const stale = emitMetadataConfigMapName(RELEASE, "buildk");
+    const stale = emitMetadataConfigMapName(RELEASE, "buildm0");
     vi.mocked(execCapture).mockImplementation(
-      cluster({ emitMetaConfigMaps: [current, previous, stale] }) as never,
+      cluster({
+        emitMetaConfigMaps: [
+          current,
+          previous,
+          stale,
+          emitMetadataConfigMapName(RELEASE, "future"),
+        ],
+      }) as never,
     );
 
     await runCutover(inputs(), deps);
@@ -488,7 +515,7 @@ describe("runCutover — the happy path's ordering", () => {
         ([, a]) => (a as string[])[0] === "delete" && (a as string[])[1] === "configmap",
       )
       .map(([, a]) => (a as string[])[2]);
-    expect(deletes).toContain(stale);
+    expect(deletes).toEqual([stale]);
     expect(deletes).not.toContain(current);
     expect(deletes).not.toContain(previous);
   });
@@ -507,6 +534,7 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
         versionedDeployments: [`${RELEASE}-ssr-${newBuild}`],
         readyPerPool: { ssr: 2 },
         serviceVersion: oldBuild,
+        routingVersion: newBuild,
       }) as never,
     );
 
@@ -667,6 +695,29 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
       `--timeout=${ROLLOUT_TIMEOUT_FLOOR_SECONDS}s`,
     );
   });
+
+  it.each([
+    "buildm|4|4|2|2|2|2|2",
+    "buildn|5|4|2|2|2|2|2",
+    "buildn|4|4|2|2|1|1|1",
+    "buildn|4|4|2|3|1|2|2",
+    "buildn|4|4|0|0|0|0|0",
+    "",
+  ])(
+    "blocks healthy pools when routing regresses before selector mutation (%s)",
+    async (status) => {
+      const live = cluster();
+      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+        if (args.join(" ").includes("{.status.updatedReplicas}"))
+          return { exitCode: 0, stdout: status, stderr: "" };
+        return live(cmd, [...args]);
+      });
+      await expect(runCutover(inputs({ hasRoutingTier: true }), deps)).rejects.toThrow();
+      expect(events.some((event) => event.startsWith("patch:"))).toBe(false);
+      expect(deps.restoreEdgeToPreviousBuild).toHaveBeenCalled();
+      expect(writeState).not.toHaveBeenCalled();
+    },
+  );
 
   it("fails when the build declares a routing tier but its Deployment is absent", async () => {
     vi.mocked(execCapture).mockImplementation(cluster({ routingDeploymentMissing: true }) as never);
@@ -965,24 +1016,83 @@ describe("runCutover — D4/D5: the generation-guarded Accepted poll (stale Acce
   });
 });
 
+describe("default cleanup fencing", () => {
+  it("does not park A after a concurrent rollback restores A during CDN invalidation", async () => {
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    vi.mocked(invalidateCdnBuildTag).mockImplementationOnce(async () => {
+      expect(writeState).toHaveBeenCalledTimes(1);
+      vi.mocked(readState).mockResolvedValue({
+        buildId: PREV,
+        previousBuildId: BUILD,
+        generation: 6,
+      });
+    });
+    await runCutover(inputs({ cdnEnabled: true }), deps);
+    expect(invalidateCdnBuildTag).toHaveBeenCalledOnce();
+    expect(events).not.toContain(`delete-hpa:rel-ssr-${PREV}-hpa`);
+    expect(events).not.toContain(`park:deployment/rel-ssr-${PREV}`);
+  });
+
+  it("rechecks the generation between HPA removal and scale even if the pair is restored", async () => {
+    const base = cluster();
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      const result = await base(cmd, args);
+      if (args[0] === "delete" && args[1] === "hpa")
+        vi.mocked(readState).mockResolvedValue({
+          buildId: BUILD,
+          previousBuildId: PREV,
+          generation: 7,
+        });
+      return result;
+    });
+    await runCutover(inputs(), deps);
+    expect(events).toContain(`delete-hpa:rel-ssr-${PREV}-hpa`);
+    expect(events).not.toContain(`park:deployment/rel-ssr-${PREV}`);
+  });
+
+  it("leaves capacity alone if cluster state becomes unavailable after commit", async () => {
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    vi.mocked(invalidateCdnBuildTag).mockImplementationOnce(async () => {
+      vi.mocked(readState).mockRejectedValue(new StateUnavailableError("unavailable"));
+    });
+    await runCutover(inputs({ cdnEnabled: true }), deps);
+    expect(writeState).toHaveBeenCalledOnce();
+    expect(events.some((e) => e.startsWith("delete-hpa:") || e.startsWith("park:"))).toBe(false);
+  });
+
+  it("keeps a warming C alongside the committed pair and collects only the displaced build", async () => {
+    vi.mocked(execCapture).mockImplementation(
+      cluster({
+        gcDeployments: [
+          poolDeployment("rel-ssr-buildm0", "ssr", "buildm0"),
+          poolDeployment("rel-ssr-future", "ssr", "future"),
+        ],
+      }) as never,
+    );
+    await runCutover(inputs(), deps);
+    expect(events).toContain("delete:deployment:rel-ssr-buildm0");
+    expect(events).not.toContain("delete:deployment:rel-ssr-future");
+  });
+});
+
 describe("runCutover — E6: superseded deployment ownership", () => {
   it("deletes a superseded adapter pool but leaves a same-label foreign workload untouched", async () => {
-    const oldAdapterName = `${RELEASE}-ssr-buildl`;
-    const foreignName = `${RELEASE}-foreign-buildl`;
+    const oldAdapterName = `${RELEASE}-ssr-buildm0`;
+    const foreignName = `${RELEASE}-foreign-buildm0`;
     vi.mocked(execCapture).mockImplementation(
       cluster({
         healthCheckPolicyCrd: true,
         gcDeployments: [
-          poolDeployment(oldAdapterName, "ssr", "buildl"),
-          poolDeployment(foreignName, "foreign", "buildl", false),
+          poolDeployment(oldAdapterName, "ssr", "buildm0"),
+          poolDeployment(foreignName, "foreign", "buildm0", false),
         ],
         gcCompanions: {
-          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl"),
+          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildm0"),
           [`healthcheckpolicy/${oldAdapterName}-hcp`]: poolHealthCheckPolicy(
             `${oldAdapterName}-hcp`,
             oldAdapterName,
             "ssr",
-            "buildl",
+            "buildm0",
           ),
         },
       }) as never,
@@ -1006,12 +1116,12 @@ describe("runCutover — E6: superseded deployment ownership", () => {
   });
 
   it("does not probe a GKE companion when the bundle declares no HealthCheckPolicy", async () => {
-    const oldAdapterName = `${RELEASE}-ssr-buildl`;
+    const oldAdapterName = `${RELEASE}-ssr-buildm0`;
     vi.mocked(execCapture).mockImplementation(
       cluster({
-        gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildl")],
+        gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildm0")],
         gcCompanions: {
-          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl"),
+          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildm0"),
         },
       }) as never,
     );
@@ -1025,12 +1135,12 @@ describe("runCutover — E6: superseded deployment ownership", () => {
   });
 
   it("independently retains a foreign same-named Service beside an owned old Deployment", async () => {
-    const oldAdapterName = `${RELEASE}-ssr-buildl`;
+    const oldAdapterName = `${RELEASE}-ssr-buildm0`;
     vi.mocked(execCapture).mockImplementation(
       cluster({
-        gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildl")],
+        gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildm0")],
         gcCompanions: {
-          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl", false),
+          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildm0", false),
         },
       }) as never,
     );
@@ -1048,9 +1158,9 @@ describe("runCutover — E6: superseded deployment ownership", () => {
   });
 
   it("keeps an owned-looking deployment whose template identity disagrees with its name", async () => {
-    const mismatchedName = `${RELEASE}-api-buildl`;
+    const mismatchedName = `${RELEASE}-api-buildm0`;
     vi.mocked(execCapture).mockImplementation(
-      cluster({ gcDeployments: [poolDeployment(mismatchedName, "ssr", "buildl")] }) as never,
+      cluster({ gcDeployments: [poolDeployment(mismatchedName, "ssr", "buildm0")] }) as never,
     );
 
     await runCutover(inputs(), deps);
@@ -1066,6 +1176,31 @@ describe("runCutover — E6: superseded deployment ownership", () => {
 });
 
 describe("runCutover — E1: a failed selector patch never records the new build as serving", () => {
+  it("stops at the first failed routing check even if routing recovers before the next pool", async () => {
+    const live = cluster({ readyPerPool: { ssr: 2, api: 2 } });
+    let failed = false;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (!failed && args.join(" ").includes("{.status.updatedReplicas}")) {
+        failed = true;
+        return { exitCode: 0, stdout: BUILD + "|4|4|2|2|2|1|1", stderr: "" };
+      }
+      return live(cmd, [...args]);
+    });
+    await expect(
+      runCutover(
+        inputs({
+          pools: ["ssr", "api"],
+          previousPools: ["ssr", "api"],
+          hasRoutingTier: true,
+        }),
+        deps,
+      ),
+    ).rejects.toBeInstanceOf(CutoverExitError);
+    expect(failed).toBe(true);
+    expect(events.filter((e) => e.startsWith("patch:"))).toEqual([]);
+    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+  });
+
   it("restores the patched selectors, the edge, and the HPA bounds, and writes no state", async () => {
     vi.mocked(execCapture).mockImplementation(
       cluster({ servicePatchFailsFor: "rel-api", readyPerPool: { ssr: 2, api: 2 } }) as never,
@@ -1157,18 +1292,102 @@ describe("jobMain — the poison pill", () => {
     writeMetadata();
   }
 
-  const env = (extra: Record<string, string> = {}) => ({
-    EMIT_METADATA_PATH: path.join(metadataDir, "emit-metadata.json"),
-    RELEASE_NAME: RELEASE,
-    NAMESPACE: NS,
-    ...extra,
-  });
+  const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
+    ({
+      EMIT_METADATA_PATH: path.join(metadataDir, "emit-metadata.json"),
+      RELEASE_NAME: RELEASE,
+      NAMESPACE: NS,
+      ...extra,
+    }) as unknown as NodeJS.ProcessEnv;
 
   beforeEach(() => {
     mountMetadata();
     vi.mocked(readState).mockResolvedValue(STATE);
   });
   afterEach(() => rmSync(metadataDir, { recursive: true, force: true }));
+
+  // On --first-deploy, Helm itself selects BUILD. That is indistinguishable from
+  // a post-switch retry by selector alone, even when every pool matches.
+  it.each([
+    { failure: "second pool", rolloutFailsFor: `${RELEASE}-api-${BUILD}`, routeExtJobFails: false },
+    {
+      failure: "routing rollout",
+      rolloutFailsFor: `${RELEASE}-routing-service`,
+      routeExtJobFails: false,
+    },
+    { failure: "route extension", rolloutFailsFor: "", routeExtJobFails: true },
+    { failure: "no ready API pod", rolloutFailsFor: "", routeExtJobFails: false },
+    { failure: "none", rolloutFailsFor: "", routeExtJobFails: false },
+  ])(
+    "gates a first install with both selectors already live (failure: $failure)",
+    async ({ failure, rolloutFailsFor, routeExtJobFails }) => {
+      writeMetadata({ previousBuildId: null, poolTopology: ["ssr", "api"], hasRouteExtJob: true });
+      vi.mocked(readState).mockResolvedValue(null);
+      vi.mocked(writeState).mockImplementation(async () => {
+        events.push("commit");
+      });
+      const selectors = new Set<string>();
+      const missingCapacity = failure === "no ready API pod";
+      if (missingCapacity) vi.useFakeTimers();
+      const base = cluster({
+        serviceVersion: BUILD,
+        readyPerPool: { ssr: 2, api: missingCapacity ? 0 : 1 },
+        rolloutFailsFor,
+        routeExtJobFails,
+      });
+      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+        // A default first install has no retained capacity and cannot annotate
+        // pool Deployments. Model an already-created Deployment, not a 404.
+        if (args[0] === "patch" && args[1] === "deployment") {
+          return { exitCode: 1, stdout: "", stderr: "unexpected deployment patch" };
+        }
+        if (args[0] === "get" && args[1] === "deployment" && args.includes("name")) {
+          return { exitCode: 0, stdout: `deployment.apps/${args[2]}`, stderr: "" };
+        }
+        if (args[0] === "get" && args[1] === "pods") events.push("capacity");
+        if (
+          args[0] === "get" &&
+          args[1] === "service" &&
+          args.some((a) => a.includes("jsonpath="))
+        ) {
+          selectors.add(args[2]!);
+          return { exitCode: 0, stdout: BUILD, stderr: "" };
+        }
+        return base(cmd, args);
+      });
+
+      const job = jobMain(env());
+      if (missingCapacity) await vi.advanceTimersByTimeAsync(125_000);
+      const code = await job;
+      expect(selectors).toEqual(new Set([`${RELEASE}-ssr`, `${RELEASE}-api`]));
+      if (failure !== "none") {
+        expect.soft(code).not.toBe(0);
+        expect.soft(writeState).not.toHaveBeenCalled();
+        if (missingCapacity) {
+          expect(events).toContain("capacity");
+          expect(printedErrors()).toContain("api: 0/1 ready");
+          return;
+        }
+        expect(events).toContain(
+          routeExtJobFails
+            ? `wait:job/${routeExtJobName(RELEASE, BUILD)}`
+            : `rollout:deployment/${rolloutFailsFor}`,
+        );
+        return;
+      }
+      expect(code).toBe(0);
+      expect(writeState).toHaveBeenCalledTimes(1);
+      expect(events.slice(0, events.indexOf("commit"))).toEqual(
+        expect.arrayContaining([
+          `rollout:deployment/${RELEASE}-ssr-${BUILD}`,
+          `rollout:deployment/${RELEASE}-api-${BUILD}`,
+          `rollout:deployment/${RELEASE}-routing-service`,
+          `wait:job/${routeExtJobName(RELEASE, BUILD)}`,
+          "capacity",
+        ]),
+      );
+    },
+  );
 
   it("records the FAILED promotion in the state ConfigMap and exits nonzero", async () => {
     vi.mocked(execCapture).mockImplementation(
@@ -1205,6 +1424,331 @@ describe("jobMain — the poison pill", () => {
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();
   });
 
+  it("NEVER records the live serving build in failedPromotions when a post-cutover step fails (e.g. writeState)", async () => {
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    // E2 state commit fails AFTER E1 already switched Service selectors to BUILD.
+    vi.mocked(writeState).mockRejectedValueOnce(new Error("apiserver timeout during state commit"));
+
+    const code = await jobMain(env());
+    expect(code).toBe(1);
+    expect(events).toContain("patch:rel-ssr");
+    // Only the E2 writeState call happened — recordFailedPromotion MUST NOT have been called!
+    expect(vi.mocked(writeState)).toHaveBeenCalledTimes(1);
+    const body = vi.mocked(writeState).mock.calls[0]![1];
+    expect(body).not.toHaveProperty("failedPromotions");
+  });
+
+  it("recovers A → B → C → rollback → roll-forward with an interrupted commit at every transition", async () => {
+    // Model a write lost BEFORE either store is updated. The selector persists
+    // across attempts independently, as it does on an apiserver interruption.
+    const projectDir = metadataDir;
+    mkdirSync(path.join(projectDir, ".k8s-adapter"));
+    writeFileSync(
+      path.join(projectDir, ".k8s-adapter", "infrastructure.json"),
+      JSON.stringify({ projectId: "proj-12345", region: "us-central1" }),
+    );
+    const versions = ["builda", "buildb", "buildc"];
+    let selected = versions[0]!;
+    let committed: AdapterState | null = null;
+    let interrupt = false;
+    const parked: string[] = [];
+    vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`exit:${code}`);
+    });
+    vi.mocked(readState).mockImplementation(async () => structuredClone(committed));
+    vi.mocked(writeState).mockImplementation(async (_dir, { basedOnGeneration, ...next }) => {
+      expect(selected).toBe(next.buildId);
+      expect(basedOnGeneration).toBe(committed?.generation ?? null);
+      if (interrupt) throw new Error("interrupted commit");
+      committed = JSON.parse(JSON.stringify({ ...next, generation: (basedOnGeneration ?? 0) + 1 }));
+    });
+    const execute = async (cmd: string, args: string[]) => {
+      const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+      if (args[0] === "get" && args[1] === "service") {
+        if (args[2] === "rel-origin") return ok();
+        if (args.includes("--ignore-not-found")) return ok(selected);
+      }
+      if (args[0] === "patch" && args[1] === "service") {
+        const [check, replace] = JSON.parse(args.at(-1)!);
+        expect(check.value["app.kubernetes.io/version"]).toBe(selected);
+        selected = replace.value["app.kubernetes.io/version"];
+        return ok();
+      }
+      if (args[0] === "scale" && args.includes("--replicas=0")) {
+        expect(args[1]).not.toBe(`deployment/rel-ssr-${selected}`);
+        parked.push(args[1]!);
+      }
+      if (args[1] === "deployments" && args.some((a) => a.includes("status.replicas")))
+        return ok(versions.map((id) => `rel-ssr-${id}|2`).join("\n"));
+      if (
+        args[1] === "pods" &&
+        args.some((a) => a.includes("metadata.deletionTimestamp") && !a.includes("conditions"))
+      )
+        return ok("restored-pod|ssr||Running");
+      if (
+        (args[1] === "hpa" || args[1] === "deployment") &&
+        !args.join(" ").includes("minReplicas")
+      )
+        return ok();
+      const version = args.join(" ").match(/version=(build[a-c])/)?.[1] ?? selected;
+      return cluster({ serviceVersion: selected, versionedDeployments: [`rel-ssr-${version}`] })(
+        cmd,
+        args,
+      );
+    };
+    vi.mocked(execCapture).mockImplementation(execute);
+    vi.mocked(execOrThrow).mockImplementation(async (cmd, args) => {
+      await execute(cmd, args);
+    });
+    for (const [i, target] of [...versions, "buildb", "buildc"].entries()) {
+      const before = await readState(projectDir);
+      const prior = before?.buildId ?? null;
+      const parksBefore = parked.length;
+      const scaling = { min: i + 3, max: 20 + i, targetCPU: 60 + i };
+      if (i < 3)
+        writeMetadata({
+          buildId: target,
+          previousBuildId: prior,
+          targetPlatforms: { [target]: "linux/amd64" },
+          hasRoutingTier: false,
+          hasRetentionCleanup: false,
+          scaling: { ssr: scaling },
+          cdnEnabled: true,
+          projectId: "proj-12345",
+        });
+      const attempt = async () => {
+        if (i < 3) return jobMain(env());
+        await runRollback({ projectDir, releaseName: RELEASE });
+        return 0;
+      };
+      interrupt = true;
+      if (i < 3) expect(await attempt()).toBe(1);
+      else await expect(attempt()).rejects.toThrow("exit:1");
+      expect(selected).toBe(target);
+      expect(await readState(projectDir)).toEqual(before);
+      expect(parked).toHaveLength(parksBefore);
+      interrupt = false;
+      expect(await attempt(), printedErrors()).toBe(0);
+      const after = await readState(projectDir);
+      expect(after).toMatchObject({
+        buildId: target,
+        previousBuildId: prior,
+        generation: i + 1,
+        cdnInvalidationEnabled: true,
+      });
+      const pair = [target, ...(prior ? [prior] : [])].sort();
+      for (const history of [
+        after?.poolScaling,
+        after?.poolTopologies,
+        after?.cdnTags,
+        after?.targetPlatforms,
+      ])
+        expect(Object.keys(history ?? {}).sort()).toEqual(pair);
+      if (prior) {
+        expect(parked.slice(parksBefore)).toEqual([`deployment/rel-ssr-${prior}`]);
+        expect(invalidateCdnBuildTag).toHaveBeenLastCalledWith(
+          expect.objectContaining({ buildId: prior, recordedTag: before!.cdnTags![prior] }),
+        );
+      }
+      if (i >= 3) {
+        const index = versions.indexOf(target);
+        const autoscale = vi
+          .mocked(execOrThrow)
+          .mock.calls.filter(([, args]) => args[0] === "autoscale")
+          .at(-1);
+        expect(autoscale?.[1]).toEqual(
+          expect.arrayContaining([
+            `--min=${index + 3}`,
+            `--max=${index + 20}`,
+            `--cpu=${index + 60}%`,
+          ]),
+        );
+      }
+    }
+  });
+
+  it("rechecks readiness after the first install's state write fails", async () => {
+    writeMetadata({ previousBuildId: null });
+    vi.mocked(readState).mockResolvedValue(null);
+    vi.mocked(writeState).mockRejectedValueOnce(new Error("state write interrupted"));
+    const target = `${RELEASE}-ssr-${BUILD}`;
+    const install = cluster({ serviceVersion: BUILD });
+    const retry = cluster({ serviceVersion: BUILD, rolloutFailsFor: target });
+    let current = install;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+        return { exitCode: 0, stdout: BUILD, stderr: "" };
+      }
+      return current(cmd, args);
+    });
+    expect(await jobMain(env())).toBe(1);
+    expect(writeState).toHaveBeenCalledTimes(1);
+    current = retry;
+    events = [];
+    expect(await jobMain(env())).not.toBe(0);
+    expect(events).toContain(`rollout:deployment/${target}`);
+    expect(writeState).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])(
+    "resumes E2 state commit on Job retry when selectors already switched (prior state present: %s)",
+    async (hasState) => {
+      // Attempt 1 switched active Service selectors to BUILD, then failed on writeState.
+      // Even without a state CM, the upgrade bundle rendered PREV, so the
+      // incoming selector could only have arrived after the original sync.
+      vi.mocked(readState).mockResolvedValue(hasState ? STATE : null);
+      const base = cluster({ serviceVersion: BUILD });
+      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+        if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+          return { exitCode: 0, stdout: `${BUILD}\n`, stderr: "" };
+        }
+        return base(cmd, args);
+      });
+
+      const code = await jobMain(env());
+      expect(code).toBe(0);
+      // Skipped pre-switch gates and selector patching (never tripped concurrent-selector abort or edge revert)
+      expect(events.some((e) => e.startsWith("rollout:"))).toBe(false);
+      expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
+      expect(vi.mocked(writeState)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(writeState).mock.calls[0]![1]).toMatchObject({
+        buildId: BUILD,
+        previousBuildId: PREV,
+      });
+    },
+  );
+
+  it("a transient selector read failure after all traffic moved must not mark the live build failed", async () => {
+    vi.mocked(readState).mockResolvedValue(STATE);
+    const base = cluster({ serviceVersion: BUILD });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found"))
+        return { exitCode: 1, stdout: "", stderr: "timeout" };
+      return base(cmd, args);
+    });
+    expect(await jobMain(env())).not.toBe(0);
+    expect(writeState).not.toHaveBeenCalled();
+  });
+  it.each([true, false])(
+    "handles a lost service patch response with successful readback = %s",
+    async (readable) => {
+      let applied = false;
+      const base = cluster();
+      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+        if (args[1] === "service") {
+          if (args[0] === "patch") {
+            applied = true;
+            return { exitCode: 1, stdout: "", stderr: "timed out waiting for kubectl" };
+          }
+          if (args[0] === "get" && args.includes("--ignore-not-found"))
+            return { exitCode: 0, stdout: applied ? BUILD : PREV, stderr: "" };
+          if (args[0] === "get" && applied)
+            return !readable
+              ? { exitCode: 1, stdout: "", stderr: "timeout" }
+              : cluster({ serviceVersion: BUILD })(cmd, args);
+        }
+        return base(cmd, args);
+      });
+      expect(await jobMain(env())).toBe(readable ? 0 : 1);
+      expect(applied).toBe(true);
+      if (readable) expect(vi.mocked(writeState).mock.calls[0]?.[1].buildId).toBe(BUILD);
+      else expect(writeState).not.toHaveBeenCalled();
+    },
+  );
+  it("restore temporary HPA after a process exit with selectors switched", async () => {
+    writeMetadata({ scaling: { ssr: { min: 1, max: 3, targetCPU: 80 } } });
+    const base = cluster({ serviceVersion: BUILD, newBuildHpa: { min: 6, max: 6 } });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[1] === "hpa" && args.at(-1)?.includes("warm-floor") && args[0] === "get")
+        return { exitCode: 0, stdout: "1:3:6", stderr: "" };
+      if (args[1] === "hpa" && args[0] === "patch" && args.includes("--type=json")) {
+        expect(JSON.parse(args.at(-1)!)).toEqual(
+          expect.arrayContaining([
+            { op: "test", path: "/spec/minReplicas", value: 6 },
+            { op: "replace", path: "/spec/minReplicas", value: 1 },
+            { op: "replace", path: "/spec/maxReplicas", value: 3 },
+            { op: "remove", path: "/metadata/annotations/adapter-k8s.io~1warm-floor" },
+          ]),
+        );
+        events.push("restore-verified");
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found"))
+        return { exitCode: 0, stdout: BUILD, stderr: "" };
+      return base(cmd, args);
+    });
+    expect(await jobMain(env())).toBe(0);
+    expect(events).toContain("restore-verified");
+  });
+  it("second GitOps reconciliation: short-circuits after promotion (including origin Service), refuses partial split without poison-pill, and re-runs after rollback", async () => {
+    writeMetadata({ hasPortableOrigin: true });
+    vi.mocked(loadDeployedCompositionPlan).mockResolvedValue({
+      plan: { metadata: { buildId: BUILD }, target: { fingerprint: "fp" }, readiness: [] },
+      digest: `sha256:${"d".repeat(64)}`,
+      source: "ConfigMap",
+    } as never);
+
+    // 1. After promotion, both state CM and live pool + origin Services point to BUILD -> short-circuit.
+    vi.mocked(readState).mockResolvedValue({
+      buildId: BUILD,
+      previousBuildId: PREV,
+      generation: 5,
+      poolTopologies: { [BUILD]: ["ssr"], [PREV]: ["ssr"] },
+    });
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "service") {
+        return { exitCode: 0, stdout: `${BUILD}\n`, stderr: "" };
+      }
+      if (args[0] === "get" && args[1] === "hpa" && args.at(-1)?.includes("warm-floor"))
+        return { exitCode: 0, stdout: "", stderr: "" };
+      throw new Error(`unexpected kubectl ${args.join(" ")}`);
+    });
+    expect(await jobMain(env())).toBe(0);
+    expect(
+      vi
+        .mocked(execCapture)
+        .mock.calls.filter(([, a]) => a[0] === "get" && a[1] === "service")
+        .map(([, a]) => a[2]),
+    ).toEqual(["rel-ssr", "rel-origin"]);
+
+    // 2. If origin Service was NOT switched yet (partial/split selectors), refuse without poison-pilling or reverting edge.
+    vi.clearAllMocks();
+    vi.mocked(readState).mockResolvedValue({
+      buildId: BUILD,
+      previousBuildId: PREV,
+      generation: 5,
+      poolTopologies: { [BUILD]: ["ssr"], [PREV]: ["ssr"] },
+    });
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+        return { exitCode: 0, stdout: args[2] === "rel-origin" ? PREV : BUILD, stderr: "" };
+      }
+      throw new Error(`unexpected kubectl ${args.join(" ")}`);
+    });
+    expect(await jobMain(env())).toBe(1);
+    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+
+    // 3. After rollback to PREV, state CM points to PREV -> re-syncing BUILD does NOT short-circuit.
+    vi.clearAllMocks();
+    events = [];
+    vi.mocked(readState).mockResolvedValue({
+      buildId: PREV,
+      previousBuildId: BUILD,
+      generation: 6,
+      poolTopologies: { [PREV]: ["ssr"], [BUILD]: ["ssr"] },
+    });
+    const baseRollback = cluster({ serviceVersion: PREV });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "service" && args.includes("--ignore-not-found")) {
+        return { exitCode: 0, stdout: `${PREV}\n`, stderr: "" };
+      }
+      return baseRollback(cmd, args);
+    });
+    expect(await jobMain(env())).toBe(0);
+    expect(events).toContain("patch:rel-ssr");
+    expect(events).toContain("patch:rel-origin");
+  });
+
   it("FORCE_PROMOTION overrides the pill deliberately (and only deliberately)", async () => {
     vi.mocked(readState).mockResolvedValue({ ...STATE, failedPromotions: [BUILD] });
     vi.mocked(execCapture).mockImplementation(cluster() as never);
@@ -1212,6 +1756,7 @@ describe("jobMain — the poison pill", () => {
     expect(await jobMain(env({ FORCE_PROMOTION: "true" }))).toBe(0);
     expect(events).toContain("patch:rel-ssr");
 
+    vi.mocked(readState).mockResolvedValue({ ...STATE, failedPromotions: [BUILD] });
     // Anything other than the documented true/1 leaves the pill armed.
     events.length = 0;
     expect(await jobMain(env({ FORCE_PROMOTION: "yes-please" }))).toBe(3);
@@ -1295,11 +1840,11 @@ describe("jobMain — the poison pill", () => {
 
   it("a clear failure is NON-FATAL — the promotion is already committed", async () => {
     const base = cluster();
-    vi.mocked(execCapture).mockImplementation(((cmd: string, args: string[], opts: unknown) => {
+    vi.mocked(execCapture).mockImplementation(((cmd: string, args: string[]) => {
       if (args[0] === "annotate") {
         return Promise.resolve({ exitCode: 1, stdout: "", stderr: "denied" });
       }
-      return base(cmd, args, opts as never);
+      return base(cmd, args);
     }) as never);
 
     expect(await jobMain(env())).toBe(0);
@@ -1321,9 +1866,71 @@ describe("jobMain — the poison pill", () => {
   });
 });
 
+describe("rollback from a clean checkout", () => {
+  it.each([true, false])(
+    "preserves CDN policy across cutover and rollback (enabled=%s)",
+    async (cdnEnabled) => {
+      // Every build gets a cache tag, including builds with no CDN. Feed the actual
+      // state write through JSON so the rollback cannot infer policy from tag presence.
+      const projectId = "proj-12345";
+      vi.mocked(execCapture).mockImplementation(cluster());
+      await runCutover(
+        inputs({ cdnEnabled, projectId, hasRoutingTier: false, imageDigests: {} }),
+        deps,
+      );
+      const committed = vi.mocked(writeState).mock.calls[0]![1];
+      const { basedOnGeneration, ...record } = committed;
+      expect(basedOnGeneration).toBe(4);
+      expect(record.cdnTags?.[BUILD]).toBeTruthy();
+      vi.mocked(readState).mockResolvedValue(
+        JSON.parse(JSON.stringify({ ...record, generation: 5 })),
+      );
+      vi.mocked(invalidateCdnBuildTag).mockClear();
+
+      const projectDir = mkdtempSync(path.join(os.tmpdir(), "adapter-rollback-"));
+      try {
+        const dir = path.join(projectDir, ".k8s-adapter");
+        mkdirSync(dir);
+        writeFileSync(
+          path.join(dir, "infrastructure.json"),
+          JSON.stringify({ projectId, region: "us-central1" }),
+        );
+        const live = cluster({ serviceVersion: BUILD, routingDeploymentMissing: true });
+        vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+          const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+          if (args[1] === "deployments") return ok(`rel-ssr-${PREV}|0\nrel-ssr-${BUILD}|2`);
+          if (args[1] === "pods") return ok(`rel-ssr-${PREV}-pod|ssr||Running`);
+          if (args[1] === "service") return live(cmd, args);
+          return ok();
+        });
+        await runRollback({ projectDir, releaseName: RELEASE });
+        expect(vi.mocked(writeState).mock.calls[1]?.[1]).toMatchObject({
+          buildId: PREV,
+          previousBuildId: BUILD,
+        });
+        expect(invalidateCdnBuildTag).toHaveBeenCalledTimes(cdnEnabled ? 1 : 0);
+        if (cdnEnabled)
+          expect(invalidateCdnBuildTag).toHaveBeenCalledWith(
+            expect.objectContaining({
+              projectId,
+              buildId: BUILD,
+              recordedTag: record.cdnTags![BUILD],
+            }),
+          );
+      } finally {
+        rmSync(projectDir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 describe("retained build promotion", () => {
   function retainedCluster(tamper = false) {
     const base = cluster();
+    vi.mocked(writeState).mockImplementation(async (_dir, state) => {
+      events.push("committed");
+      vi.mocked(readState).mockResolvedValue({ ...state, generation: 5 });
+    });
     const inventory = (buildId: string) => ({
       buildId,
       deploymentId: buildId,
@@ -1364,6 +1971,12 @@ describe("retained build promotion", () => {
     });
     vi.mocked(execCapture).mockImplementation(async (command, args) => {
       const ok = (object: unknown) => ({ exitCode: 0, stdout: JSON.stringify(object), stderr: "" });
+      if (args[0] === "get" && args[1] === "role")
+        return ok({ metadata: { resourceVersion: "43" }, rules: [] });
+      if (args[0] === "patch" && args[1] === "role") {
+        events.push("arm-cleanup");
+        return ok({});
+      }
       if (args[0] === "get" && args[1] === "configmap") {
         if (args[2] === retentionName(RELEASE)) return ok(index);
         for (const build of [BUILD, PREV]) {
@@ -1409,8 +2022,106 @@ describe("retained build promotion", () => {
       }
       return base(command, args);
     });
-    return { publications, before };
+    return {
+      publications,
+      before,
+      replaceIndex: (records: unknown) => {
+        index.data["index.json"] = JSON.stringify(records);
+      },
+    };
   }
+
+  it("does not overwrite a different promotion's index or park its pools on retry", async () => {
+    const { replaceIndex, before, publications } = retainedCluster();
+    vi.mocked(writeState).mockRejectedValueOnce(new Error("interrupted state commit"));
+    await expect(runCutover(inputs({ stateStore: "cluster-only" }), deps)).rejects.toThrow(
+      CutoverExitError,
+    );
+    replaceIndex(before);
+    vi.mocked(writeState).mockClear();
+    await expect(
+      runCutover(inputs({ stateStore: "cluster-only", selectorsAlreadySwitched: true }), deps),
+    ).rejects.toThrow(/retention index/i);
+    expect(writeState).not.toHaveBeenCalled();
+    expect(publications).toHaveLength(1);
+    expect(events.some((event) => event.startsWith("park:"))).toBe(false);
+    expect(deps.restoreEdgeToPreviousBuild).not.toHaveBeenCalled();
+  });
+
+  it("skips stale cleanup if a rollback and roll-forward restore the pair at a later generation", async () => {
+    retainedCluster();
+    vi.mocked(writeState).mockImplementationOnce(async (_dir, state) => {
+      vi.mocked(readState).mockResolvedValue({ ...state, generation: 7 });
+    });
+    await runCutover(inputs({ stateStore: "cluster-only" }), deps);
+    expect(writeState).toHaveBeenCalledTimes(1);
+    expect(events).not.toContain("arm-cleanup");
+    expect(events).not.toContain(`delete-hpa:rel-ssr-${PREV}-hpa`);
+    expect(events).not.toContain(`scaleup:deployment/rel-ssr-${PREV}`);
+    expect(events).not.toContain(`park:deployment/rel-ssr-${PREV}`);
+  });
+
+  it("does not renew an expired standby after repeated state write failures", async () => {
+    const { publications } = retainedCluster();
+    const resume = inputs({ stateStore: "cluster-only", selectorsAlreadySwitched: true });
+    vi.mocked(writeState)
+      .mockRejectedValueOnce(new Error("interrupted"))
+      .mockRejectedValueOnce(new Error("again"));
+    await expect(runCutover(inputs({ stateStore: "cluster-only" }), deps)).rejects.toThrow(
+      CutoverExitError,
+    );
+    await expect(runCutover(resume, deps)).rejects.toThrow(CutoverExitError);
+    expect(publications).toHaveLength(1);
+    const deadline = JSON.parse(publications[0][BUILD].payload)[0].expiresAt;
+    vi.spyOn(Date, "now").mockReturnValue(deadline + 1);
+    await runCutover(resume, deps);
+    expect(publications).toHaveLength(1);
+    expect(events).toContain(`park:deployment/rel-ssr-${PREV}`);
+  });
+
+  it("keeps the outgoing standby on a Job retry after selector switch but before state commit", async () => {
+    const { publications } = retainedCluster();
+    // The previous attempt published the index and switched traffic. A fresh
+    // process has lost its in-memory completion callback, but the index survives.
+    vi.mocked(writeState).mockRejectedValueOnce(new Error("interrupted state commit"));
+    await expect(runCutover(inputs({ stateStore: "cluster-only" }), deps)).rejects.toThrow(
+      CutoverExitError,
+    );
+    expect(events).toContain("patch:rel-ssr");
+    expect(publications).toHaveLength(1);
+    expect(events).not.toContain("arm-cleanup");
+    events = [];
+    vi.mocked(writeState).mockClear();
+    const retryStarted = Date.now();
+    await runCutover(inputs({ stateStore: "cluster-only", selectorsAlreadySwitched: true }), deps);
+    expect(writeState).toHaveBeenCalledTimes(1);
+    expect(events.some((event) => event.startsWith("patch:"))).toBe(false);
+    expect(events.indexOf("arm-cleanup")).toBeGreaterThan(events.indexOf("committed"));
+    const rolePatch = vi
+      .mocked(execCapture)
+      .mock.calls.find(([, args]) => args[0] === "patch" && args[1] === "role");
+    expect(JSON.parse(rolePatch![1].at(-1)!)).toMatchObject({
+      metadata: { resourceVersion: "43" },
+      rules: [{ resourceNames: [`rel-ssr-${PREV}`] }],
+    });
+    const scales = vi
+      .mocked(execCapture)
+      .mock.calls.filter(
+        ([, args]) => args[0] === "scale" && args[1] === `deployment/rel-ssr-${PREV}`,
+      )
+      .map(([, args]) => args.find((arg) => arg.startsWith("--replicas=")));
+    expect.soft(scales).toEqual(["--replicas=1"]);
+    const retained: { buildId: string; expiresAt: number }[] = JSON.parse(
+      publications.at(-1)[BUILD].payload,
+    );
+    expect(retained.map((b) => b.buildId).sort()).toEqual([BUILD, PREV].sort());
+    // 300s configured grace + 120s projection allowance, not the one-hour
+    // provisional deadline that protects an interrupted promotion.
+    for (const build of retained) {
+      expect(build.expiresAt).toBeGreaterThanOrEqual(retryStarted + 420_000);
+      expect(build.expiresAt).toBeLessThanOrEqual(Date.now() + 420_000);
+    }
+  });
 
   it("publishes and checks the index before cutover, then keeps one standby replica", async () => {
     const { publications, before } = retainedCluster();

@@ -40,7 +40,7 @@ describe("buildSeedSources", () => {
       asset({
         pathname: "/blog/tim",
         filePath: ".next/server/app/blog/tim.html",
-        headers: { "x-next-cache-tags": "_N_T_/blog/tim,_N_T_/blog", vary: "rsc" },
+        headers: { "X-Next-Cache-Tags": ["_N_T_/blog/tim", "_N_T_/blog"], vary: "rsc" },
       }),
       asset({ pathname: "/blog/tim.rsc", filePath: ".next/server/app/blog/tim.rsc" }),
     ] as never);
@@ -292,5 +292,83 @@ describe("filesystem-mirror seeds (PPR shells, segments — sub-shell-generation
     const entry = await lookup("/covered", { kind: "APP_PAGE" });
     expect(entry!.tags).toContain("manifest-tag");
     expect(entry!.tags).not.toContain("disk-tag");
+  });
+
+  it("rejects path-traversal keys in fsMirrorSeed (including .., empty, backslash, null byte, and segmentPaths)", async () => {
+    writeManifest([]);
+    // Stage a valid-looking HTML+RSC pair OUTSIDE .next/server/app (in .next/server/pages).
+    stage(".next/server/pages/secret.html", "<html>secret</html>");
+    stage(".next/server/pages/secret.rsc", "rsc-secret");
+    stage(".next/server/app/legit.html", "<html>legit</html>");
+    stage(".next/server/app/legit.rsc", "rsc-legit");
+    stage(
+      ".next/server/app/legit.meta",
+      JSON.stringify({
+        status: 200,
+        headers: {},
+        segmentPaths: ["/../../pages/secret", "/_tree"],
+      }),
+    );
+    stage(".next/server/app/legit.segments/_tree.segment.rsc", "tree-ok");
+    stage(".next/server/pages/secret.segment.rsc", "escaped-seg");
+
+    const lookup = createBuildSeedLookup({ appRoot });
+    expect(await lookup("/../pages/secret", { kind: "APP_PAGE" })).toBeNull();
+    expect(await lookup("/sub/../../pages/secret", { kind: "APP_PAGE" })).toBeNull();
+    expect(await lookup("", { kind: "APP_PAGE" })).toBeNull();
+    expect(await lookup("/legit\0.html", { kind: "APP_PAGE" })).toBeNull();
+    expect(await lookup("/..\\pages\\secret", { kind: "APP_PAGE" })).toBeNull();
+
+    // Legit page loads its contained segment while skipping the escaping segmentPath.
+    const legit = await lookup("/legit", { kind: "APP_PAGE" });
+    expect(legit).not.toBeNull();
+    const segMap = (legit!.value as { segmentData?: Map<string, Buffer> }).segmentData;
+    expect(segMap?.has("/_tree")).toBe(true);
+    expect(segMap?.has("/../../pages/secret")).toBe(false);
+  });
+
+  it("blocks double-decoded %252e%252e traversal through ValkeyIncrementalCacheHandler.get", async () => {
+    const { ValkeyIncrementalCacheHandler } =
+      await import("../../../src/pool-server/valkey-cache/incremental-cache-handler.js");
+    const { decodeNextPathname } = await import("../../../src/next-runtime/pathname.js");
+    writeManifest([]);
+    stage(".next/server/pages/secret.html", "<html>secret</html>");
+    stage(".next/server/pages/secret.rsc", "rsc-secret");
+    stage(
+      ".next/server/pages/secret.meta",
+      JSON.stringify({ status: 200, postponed: "P", headers: {} }),
+    );
+
+    const fakeClient = {
+      get: async () => null,
+      set: async () => "OK",
+      del: async () => 0,
+      hmget: async () => [],
+      hgetall: async () => ({}),
+      hgetallBuffer: async () => ({}),
+      hset: async () => 0,
+      expire: async () => 1,
+      ttl: async () => -2,
+      eval: async () => [Date.now(), 0],
+      multi: () => ({ exec: async () => [] }),
+      quit: async () => {},
+    } as never;
+
+    const handler = new ValkeyIncrementalCacheHandler({
+      client: fakeClient,
+      buildId: "test123",
+      seedLookup: createBuildSeedLookup({ appRoot }),
+    });
+
+    // Simulate dispatch decoding `/sub/%252e%252e/pages/secret` -> `/sub/%2e%2e/pages/secret`,
+    // then Next passing that key into ValkeyIncrementalCacheHandler.get() where
+    // canonicalPathCacheKey decodes `%2e%2e` -> `..`.
+    const onceDecoded = decodeNextPathname("/sub/%252e%252e/%252e%252e/pages/secret");
+    expect(onceDecoded).toBe("/sub/%2e%2e/%2e%2e/pages/secret");
+    expect(await handler.get(onceDecoded, { kind: "APP_PAGE" })).toBeNull();
+    // Dispatch paths (getPeek / getSeed) also reject traversal and do not double-decode percent keys.
+    expect(await handler.getPeek("/sub/../../pages/secret", { kind: "APP_PAGE" })).toBeNull();
+    expect(await handler.getSeed("/sub/../../pages/secret", { kind: "APP_PAGE" })).toBeNull();
+    expect(await handler.getPeek("/a%20b", { kind: "APP_PAGE" })).toBeNull();
   });
 });
