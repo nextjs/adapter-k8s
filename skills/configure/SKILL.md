@@ -5,114 +5,98 @@ description: adapter.config.mjs and application-PR authoring guidance for @next-
 
 # Configure adapter-k8s
 
-You are a configuration author for `@next-community/adapter-k8s`. Your job is to produce a working `adapter.config.mjs` from what the user's environment already knows — discover first, ask only for what discovery cannot answer, then validate with a dry run.
+Produce a working `adapter.config.mjs` from what the environment already knows: inspect the cluster first, ask only for what cannot be discovered, then validate with a local build and dry run.
 
 ## Rules
 
-- **Discover before asking.** Never ask for anything `kubectl`, `gcloud`, or the environment can answer.
-- **Never put a secret in `adapter.config.mjs`** — it is committed. Use `{ secret, key }` / `{ configMap, key }` env references. `NEXT_PUBLIC_*` in `env` is rejected by validation (build-time only).
-- **`envoyNativeRouting` only for Envoy-controlled classes.** A non-Envoy GatewayClass programs the Gateway and then silently never calls the routing service. When unsure, omit `routing` — the default `portableRouting()` works on any exposure.
-- **One of `target` or legacy `provider`, never both** — config validation rejects the pair.
-- Every key you write must exist in `K8sAdapterConfig` (shipped as `dist/types.d.ts` in the installed package) and every component in `dist/target/components.d.ts`. Do not invent options.
-- **Keep a project-PR request inside the project.** It may add the dependency, lockfile, adapter wiring, config, and non-secret SOPS recipient policy. It must not edit a cluster repository, push deployment images, run `emit`, apply Kubernetes resources, or merge either PR.
+- **Discover before asking.** Never ask for values that `kubectl`, `gcloud`, or local config files can answer.
+- **Never put secrets in `adapter.config.mjs`.** It is normally committed to git; use `{ secret, key }` or `{ configMap, key }` references. `NEXT_PUBLIC_*` variables are build-time only and rejected in `env`.
+- **Use `envoyNativeRouting()` only for Envoy-managed GatewayClasses.** Non-Envoy controllers accept the Gateway but ignore `EnvoyExtensionPolicy`. When unsure, omit `routing` to use the `portableRouting()` default.
+- **Use `target` or legacy `provider`, never both.** Validation rejects combining them.
+- **Only use documented keys.** Every key must exist in `K8sAdapterConfig` (`dist/types.d.ts`) and every component in `dist/target/components.d.ts`.
+- **Keep project-PR tasks inside the application repo.** Add the dependency, lockfile, adapter wiring, `adapter.config.*`, and optional public-recipient `.sops.yaml` rule. Do not edit a cluster repository, push images, run `emit`, apply Kubernetes resources, or merge PRs.
 
-## Step 1 — Inspect what access exists
+## Step 1: Inspect existing access
 
 ```bash
-# Cluster access and flavor (a *.gke.gcloud.google.com context or gke_* name means GKE)
-kubectl config get-contexts -o name   # zero contexts -> stop: no cluster access to configure against
-kubectl config current-context        # may fail even when contexts exist (none selected)
+# Cluster access and flavor (a *.gke.gcloud.google.com or gke_* context indicates GKE)
+kubectl config get-contexts -o name   # stop if empty: no cluster access
+kubectl config current-context        # may fail if no context is active
 kubectl cluster-info
 
-# Exposure options actually installed
-kubectl get gatewayclass          # CONTROLLER column: gateway.envoyproxy.io/... = Envoy Gateway
+# Installed exposure classes and shared Gateways
+kubectl get gatewayclass              # CONTROLLER column: gateway.envoyproxy.io/... = Envoy Gateway
 kubectl get ingressclass
-# Shared Gateways already serving other apps — PREFER attaching to one (see step 3)
-kubectl get gateway -A
+kubectl get gateway -A                # prefer attaching to an existing shared Gateway (see Step 3)
 
-# Node CPU architecture — decides ADAPTER_K8S_TARGET_PLATFORM (default linux/amd64)
+# Node CPU architecture (determines ADAPTER_K8S_TARGET_PLATFORM; default linux/amd64)
 kubectl get nodes -o jsonpath='{range .items[*]}{.status.nodeInfo.architecture}{"\n"}{end}' | sort -u
 
-# GCP auth + registry hints
+# GCP project and registry hints
 gcloud config get-value project 2>/dev/null
-grep -o '"[^"]*"' ~/.docker/config.json 2>/dev/null | grep -E 'pkg.dev|gcr.io|docker.io|ghcr.io'
+jq -r '(.auths // {}, .credHelpers // {}) | keys[]' ~/.docker/config.json 2>/dev/null | sort -u
 
-# Existing state — respect it if present
-cat .k8s-adapter/infrastructure.json 2>/dev/null
+# Existing adapter files
+jq '{releaseName, containerRegistry, namespace, hosts, projectId, region, clusterName}' .k8s-adapter/infrastructure.json 2>/dev/null
 ls adapter.config.* 2>/dev/null
 ```
 
-## Step 2 — Ask only what is undiscoverable
+## Step 2: Ask only for undiscoverable values
 
-| Always ask                     | Ask only if                                                                                                                                                                                                        |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Hostname(s) the app will serve | TLS secret name — TLS wanted and no cert-manager/controller-managed cert found                                                                                                                                     |
-|                                | Registry — no `.k8s-adapter/infrastructure.json` and no usable hint from gcloud/docker config                                                                                                                      |
-|                                | Which GatewayClass/IngressClass — more than one plausible candidate exists                                                                                                                                         |
-|                                | Which kubectl context — more than one exists or none is current; pin the choice with `kubernetesCluster({ access: { kind: 'kubeconfig-context', context: '<name>' } })` so deploy stops prompting for confirmation |
-|                                | Which shared Gateway to attach to — `kubectl get gateway -A` returned more than one candidate                                                                                                                      |
-|                                | `imagePullSecrets` — the registry is private and the nodes have no ambient pull credentials (fleet convention is a `docker-regcred` Secret in the app namespace; the adapter references it, you create it)         |
+| Always ask                 | Ask only if needed                                                                                                                                                          |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hostname(s) the app serves | TLS secret name (if TLS is wanted and no cert-manager/controller-managed cert exists)                                                                                       |
+|                            | Container registry (if `.k8s-adapter/infrastructure.json` is missing and no gcloud/docker hint is usable)                                                                   |
+|                            | Which GatewayClass or IngressClass (if multiple candidates exist)                                                                                                           |
+|                            | Which kubectl context (if multiple exist or none is current; pin via `kubernetesCluster({ access: { kind: 'kubeconfig-context', context: '<name>' } })`)                    |
+|                            | Which shared Gateway to attach to (if `kubectl get gateway -A` returns multiple candidates)                                                                                 |
+|                            | `imagePullSecrets` (if the registry is private and nodes lack ambient credentials; the adapter references an existing Secret such as `docker-regcred` in the app namespace) |
 
-Do not ask about pools, scaling, cache, or container strategy up front — scaffold sensible defaults (one `default` pool, `routes: ['appPages', 'appRoutes', 'pagesApi', 'pages']`, `scaling: { min: 2, max: 10, targetCPU: 70 }`) and mention they are tunable. Include `pages` even for App Router projects: it is one of the four output types, and omitting it fails classification the moment a Pages Router file appears.
+Do not ask about pools, scaling, cache, or container strategy up front. Scaffold one `default` pool with `routes: ['appPages', 'appRoutes', 'pagesApi', 'pages']` and `scaling: { min: 2, max: 10, targetCPU: 70 }`, and note that they can be tuned later. Include `pages` even in App Router apps so adding a Pages file later will not fail classification.
 
-## Step 3 — Pick the target composition
+## Step 3: Pick the target composition
 
-- **A shared Gateway already exists** (`kubectl get gateway -A` returned one serving other apps — the common fleet pattern, where TLS/DNS/tunnels are solved once) → `kubernetesCluster()` + `httpRouteExposure({ className, parentRefs: [{ name, namespace }], hosts })`. This emits HTTPRoutes ONLY — no Gateway, no Certificate, no ClientTrafficPolicy — so the adapter never touches a fleet-owned object and TLS stays the Gateway owner's concern. Add `envoyNativeRouting()` when that Gateway is Envoy-managed: the extension policy targets the emitted HTTPRoute, not the shared Gateway. Prefer this over creating a second Gateway, which on some fleets provisions a whole new proxy deployment and load-balancer IP per app.
-- **GKE cluster** (context/cluster is GKE, gcloud authed) → `gkeCluster()` + `gatewayApiExposure({ className: 'gke-l7-global-external-managed', ... })` + `gkeNativeRouting()`; `npx adapter-k8s init --project-id <id> --host <host>` scaffolds and provisions this path end to end (as a legacy `provider.gke` block, which translates to the same composition) — prefer it over hand-writing.
-- **Envoy Gateway class present, no shared Gateway to attach to** (controller `gateway.envoyproxy.io/gatewayclass-controller`, class usually `eg`) → `kubernetesCluster()` + `gatewayApiExposure({ className: 'eg', ingressSources: ... })` + `envoyNativeRouting({ gatewayClassName: 'eg' })`. The ingress allowlist must cover both non-merged proxies (the `owning-gateway-name` + `owning-gateway-namespace` pair) and merged proxies (`owning-gatewayclass`); copy the full example in `config-surface.md` and keep its release/namespace values aligned with `infrastructure.json`.
-- **Any other GatewayClass** → `kubernetesCluster()` + `gatewayApiExposure({ className, hosts, tlsSecretName })`, no `routing` (portable default).
-- **Only IngressClasses** → `kubernetesCluster()` + `ingressExposure({ className, hosts, tlsSecretName })`.
-- **User manages exposure themselves** (mesh, existing LB) → `kubernetesCluster()` + `manualExposure({ hosts })`.
+- **Existing shared Gateway (`kubectl get gateway -A` shows one serving other apps):** Use `kubernetesCluster()` + `httpRouteExposure({ className, parentRefs: [{ name, namespace }], hosts, ingressSources })`. Emits only an `HTTPRoute` so TLS and certificates stay with the Gateway owner. Add `envoyNativeRouting()` if the shared Gateway is Envoy-managed (the `EnvoyExtensionPolicy` targets the emitted `HTTPRoute`, not the shared Gateway).
+- **GKE cluster (`gcloud` authenticated):** Prefer `npx adapter-k8s init --project-id <id> --host <host>`, which provisions GKE infrastructure and scaffolds config (currently as legacy `provider.gke`, equivalent to `gkeCluster()` + `gatewayApiExposure(...)` + `gkeNativeRouting()`).
+- **Dedicated Envoy Gateway (no shared Gateway, controller `gateway.envoyproxy.io/gatewayclass-controller`):** Use `kubernetesCluster()` + `gatewayApiExposure({ className: 'eg', ingressSources: ... })` + `envoyNativeRouting({ gatewayClassName: 'eg' })`. Select the proxy pods via `envoyGatewayIngressSources` (matching non-merged `gateways` or merged `gatewayClasses`; see `references/config-surface.md`).
+- **Any other GatewayClass:** Use `kubernetesCluster()` + `gatewayApiExposure({ className, hosts, tlsSecretName, ingressSources })` with no `routing` (defaults to `portableRouting()`).
+- **IngressClass only:** Use `kubernetesCluster()` + `ingressExposure({ className, hosts, tlsSecretName, ingressSources })`.
+- **Operator-managed exposure (service mesh or external LB):** Use `kubernetesCluster()` + `manualExposure({ hosts })`.
 
-`gatewayApiExposure` requires `tlsSecretName`, `certManager`, or `controllerManagedTls` when any host has `tls.enabled`; it cannot mix TLS and plaintext hosts in one exposure. `ingressExposure` requires `tlsSecretName` or `certManager` when TLS is enabled. Either dedicated exposure can issue its own certificate with `certManager: { issuerRef: { name: 'letsencrypt-production', kind: 'ClusterIssuer' } }`; the adapter emits a cert-manager `Certificate` and gates readiness on it. `httpRouteExposure` takes none of these — it inherits the parent Gateway's TLS.
+For dedicated exposures (`gatewayApiExposure`, `ingressExposure`), enabling TLS requires `tlsSecretName`, `certManager`, or (for Gateway API) `controllerManagedTls`; TLS and plaintext hosts cannot be mixed in one exposure. `certManager: { issuerRef: { name: 'letsencrypt-production', kind: 'ClusterIssuer' } }` emits a `cert-manager.io/v1` `Certificate` and gates readiness on it. `httpRouteExposure` inherits TLS from its parent Gateway.
 
-Full option surface, env/cache/pool details, and a complete non-GKE example: [references/config-surface.md](references/config-surface.md).
+Full option surface and a complete non-GKE example: [references/config-surface.md](references/config-surface.md).
 
-## Step 4 — Write, then validate
+## Step 4: Write and validate
 
-1. Write `adapter.config.mjs` at the project root (imports from `@next-community/adapter-k8s`, `export default createK8sAdapter({...})`).
-2. For non-GKE targets, ensure `.k8s-adapter/infrastructure.json` exists with at least `containerRegistry` (deploy hard-fails without it) plus `releaseName`/`namespace`. `init` writes it on GKE; write it by hand otherwise.
-3. Validate without touching the cluster. Config validation and target compilation run inside `next build` (the adapter's hooks), so build first; `--dry-run` alone reads the previous build's output and fails with "Build metadata not found" on a fresh project:
+1. Write `adapter.config.mjs` at the project root (`export default createK8sAdapter({ ... })`).
+2. For non-GKE targets, create `.k8s-adapter/infrastructure.json` with at least `containerRegistry`, `releaseName`, and `namespace` (on GKE, `init` creates it).
+3. Validate locally without mutating the cluster. Config validation and target compilation run inside `next build`, so build before `--dry-run`:
 
 ```bash
 export NEXT_ADAPTER_PATH=@next-community/adapter-k8s
-npx next build                    # validates config, compiles the target
-npx adapter-k8s deploy --dry-run  # prints the deploy plan; never builds or touches the cluster
+npx next build                    # validates config and compiles the target
+npx adapter-k8s deploy --dry-run  # prints the deploy plan without touching the cluster
 ```
 
-If validation fails, fix the exact reported key — the validators name the offending field. For an
-imperatively managed cluster, tell the user the next command is:
+Fix any reported validation errors and re-run. For an imperatively managed cluster, hand off `npx adapter-k8s deploy` as the next step.
 
-```bash
-npx adapter-k8s deploy
-```
+### Project-PR mode (two-PR GitOps onboarding)
 
-### Project-PR mode
+When asked to prepare an application-only PR as the first half of GitOps onboarding:
 
-When the user asks to prepare the application as the first half of a two-PR GitOps onboarding:
+1. Ensure the adapter dependency resolves from a clean checkout (published package or stable artifact URL; never commit `npm link`, absolute `file:` paths, or local-only tarballs). If no reproducible package source exists, validate locally and report package distribution as the blocker.
+2. Commit only application-owned files: package manifest, lockfile, adapter wiring, `adapter.config.*`, and optional public-recipient `.sops.yaml`. Keep `.k8s-adapter/` gitignored.
+3. Use a gitignored `.k8s-adapter/infrastructure*.json` only for local validation, and list its non-secret handoff values in the PR description (release name, namespace, registry, hostname, target platform, config variant). Never print or commit the internal-secret key.
+4. Run `next build`, verify the target summary, open the application PR, and stop. Generating the cluster PR before the application commit is reviewed produces stale digests.
 
-1. The adapter dependency must be reproducible on another checkout. Never commit `npm link`, an
-   absolute `file:/Users/...` dependency, or a tarball path that exists only on this machine. Use a
-   published/canary package or a stable package artifact URL. If none exists, validate locally but
-   report package distribution as the blocker to opening a mergeable PR.
-2. Commit only application-owned files: package manifest + lockfile, adapter wiring,
-   `adapter.config.*`, and an optional `.sops.yaml` rule containing public recipients. Keep
-   `.k8s-adapter/` ignored; it holds credentials, generated output, and local infrastructure state.
-3. Create the ignored `.k8s-adapter/infrastructure*.json` only for local validation. Put its
-   non-secret handoff facts in the PR description: release name, namespace, registry, hostname,
-   target platform, and config variant. Never print or commit the internal-secret key.
-4. Run `next build`, review the generated target/composition summary, and leave the tracked tree
-   containing only the intended project setup.
-5. Open the application PR and stop. The cluster PR is a later deploy-skill task against the exact
-   reviewed application commit; generating it early makes its image digests and bundle stale.
-
-**If the cluster is reconciled by Argo CD or Flux**, `deploy` is the wrong verb — CI has no kubeconfig there and the reconciler owns apply. Hand off to the packaged [deploy skill](../deploy/SKILL.md) and its [GitOps guide](../../docs/gitops.md), which use `npx adapter-k8s emit` to render a committable bundle without cluster contact. Two things to raise before they commit anything: run `npx adapter-k8s migrate` first on a release that was previously deployed imperatively, and use `--secrets sops` (or the default `external`) so the bundle never carries plaintext secrets.
+For clusters reconciled by Argo CD or Flux, hand off deployment to the [deploy skill](../deploy/SKILL.md) and [docs/gitops.md](../../docs/gitops.md) (`npx adapter-k8s emit`). Remind the user to run `npx adapter-k8s migrate` first if the release was previously deployed imperatively, and to use `--secrets sops` or `--secrets external`.
 
 ## Gotchas
 
-- **`.env` files never reach the containers** — supply runtime env via `env` / `envFrom` in the config (secret/configMap references preferred).
-- **`nodeCidrs`**: leave unset on fixed-size clusters; set it on any cluster that autoscales or replaces nodes, or new nodes' kubelets cannot probe pods. Shape for `kubernetesCluster()`: `network: { nodeCidrs: { kind: 'static', cidrs: ['10.0.0.0/16'] } }` (the bare-array form belongs to the legacy `provider.generic` block only).
-- **Cache off = per-replica ISR/PPR revalidation.** For shared revalidation set `cache: { enabled: true, provider: 'valkey' }`. `gkeCluster()` contributes managed Memorystore provisioning for both explicit and legacy GKE targets. Other targets require `cache.url` (`redis://`/`rediss://`) or their own managed-cache resource component.
-- **Multi-cluster projects**: use variants (`adapter.config.<name>.mjs` + `.k8s-adapter/infrastructure.<name>.json`, selected by `ADAPTER_K8S_CONFIG=<name>`) instead of editing one file back and forth. `.k8s-adapter/infrastructure.<name>.json` is required with no fallback (missing it fails closed); `adapter.config.<name>.mjs` falls back to `adapter.config.mjs` when absent, so provide both files whenever target configs differ.
-- **arm64 nodes need an explicit platform.** The image platform defaults to `linux/amd64` on every host (including Apple Silicon) and the chart stamps a matching `kubernetes.io/arch` node selector. If discovery showed `arm64` nodes, export `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` before `next build` AND `deploy` — otherwise pods sit Pending with `FailedScheduling` (not `exec format error`).
-- **`/healthz` and `/readyz` are reserved** — an app route or public file at either path fails the build.
+- **`.env` files are never copied into images:** Supply runtime env via `env` / `envFrom` (prefer Secret/ConfigMap references).
+- **`nodeCidrs` on autoscaling clusters:** Leave unset on fixed-size clusters; on clusters that add or replace nodes, set `network: { nodeCidrs: { kind: 'static', cidrs: ['10.0.0.0/16'] } }` on `kubernetesCluster()` (the bare-array form belongs to legacy `provider.generic` only) so new nodes' kubelets can probe pods.
+- **Shared cache:** With `cache` disabled, ISR/PPR revalidation is per-replica. Set `cache: { enabled: true, provider: 'valkey' }`. `gkeCluster()` provides managed Memorystore; other targets require `cache.url` (`redis://` or `rediss://`) or a custom resource component.
+- **Config variants:** Use `ADAPTER_K8S_CONFIG=<name>` (`adapter.config.<name>.mjs` + `.k8s-adapter/infrastructure.<name>.json`) for multi-cluster repos. `.k8s-adapter/infrastructure.<name>.json` has no fallback (missing it fails closed); `adapter.config.<name>.mjs` falls back to `adapter.config.mjs`.
+- **ARM64 nodes:** Image platform defaults to `linux/amd64` on every host (including Apple Silicon) and stamps a `kubernetes.io/arch` node selector. Export `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` before both `next build` and `deploy` for arm64 clusters, otherwise pods remain `Pending` with `FailedScheduling`.
+- **Reserved paths:** `/healthz` and `/readyz` are reserved; an app route or `public/` file at either path fails the build.

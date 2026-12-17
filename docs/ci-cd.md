@@ -1,40 +1,35 @@
 # CI/CD without the CLI
 
-The `adapter-k8s` CLI is a convenience wrapper: everything `deploy` does can be reproduced with a container runtime, `helm`, and (on GKE) `gcloud`. This page covers the pieces to carry over into your own pipeline, and the known runtime requirements.
+Everything `adapter-k8s deploy` performs can be run directly in CI using a container runtime, `helm`, and (on GKE) `gcloud`. This guide covers the pipeline steps, digest resolution, manual blue/green cutover, and container runtime notes.
 
-## The pipeline shape
+## Pipeline structure
 
-The adapter enables Next's experimental Turbopack filesystem cache for production builds unless
-the app explicitly sets `experimental.turbopackFileSystemCacheForBuild: false`. On a persistent
-worker, subsequent builds reuse compiler artifacts from `<distDir>/cache` automatically. On an
-ephemeral CI runner, restore that directory before `next build` and save it afterward; otherwise
-every build remains cold. For the default `distDir`, cache `.next/cache` with a key that includes
-the lockfile, Next version, Node version, operating system, and CPU architecture, and use a
-lockfile-based restore prefix so source changes can still reuse valid entries.
+Unless your app sets `experimental.turbopackFileSystemCacheForBuild: false`, the adapter enables Next.js's Turbopack filesystem build cache. On ephemeral CI runners, cache `<distDir>/cache` (`.next/cache` by default) keyed by lockfile, Next version, Node version, OS, and CPU architecture, with a lockfile restore prefix so source edits reuse compilation artifacts.
 
-This is a compilation cache, not a cross-build prerender cache. Next still evaluates
-`generateStaticParams` and generates the configured static pages on each build. Large route sets
-should use a bounded prerender subset plus on-demand generation/ISR when rebuilding every route is
-not required.
+This caches compilation only; Next.js still executes `generateStaticParams` and prerenders static pages on every build. For large route sets, prerender a bounded subset and rely on on-demand ISR for the rest.
 
-Set `ADAPTER_K8S_DISABLE_TURBOPACK_BUILD_CACHE=1` in the build environment to force the cache off
-for one build without touching `next.config`. The feature is still experimental upstream, so this
-is the escape hatch for a suspected cache-invalidation bug: re-run the build with the variable set
-and compare. It overrides `experimental.turbopackFileSystemCacheForBuild: true` as well as the
-adapter's default, so an app that has pinned the flag on can still disable it from the pipeline.
-The next build with the variable unset re-enables the cache (and repopulates `<distDir>/cache`).
+To disable the Turbopack build cache for a single build without editing `next.config` (for example, to rule out a cache-invalidation bug), set `ADAPTER_K8S_DISABLE_TURBOPACK_BUILD_CACHE=1`. It overrides both the adapter default and an explicit `true` in `next.config`.
 
 ```yaml
-# GitHub Actions example
+# GitHub Actions outline for one default pool and a routing service.
+# Supply REGISTRY and NODE_CIDR, authenticate to the registry and cluster,
+# and configure the same registry in the adapter before building.
 jobs:
   deploy:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
 
-      # 1. Build—the adapter generates .k8s-adapter/output/
+      # 1. Build (adapter emits .k8s-adapter/output/)
       - run: NEXT_ADAPTER_PATH=@next-community/adapter-k8s npx next build
 
-      # 2. Build + push images (any of docker/podman/nerdctl)
+      - run: echo "BUILD_ID=$(cat .next/BUILD_ID)" >> "$GITHUB_ENV"
+
+      # 2. Build and push images (docker, podman, or nerdctl)
       - run: |
           docker build --platform=linux/amd64 -t $REGISTRY/nextjs-app-default:$BUILD_ID \
             .k8s-adapter/output/pools/default
@@ -48,37 +43,37 @@ jobs:
       - run: |
           helm upgrade --install my-app .k8s-adapter/output/chart/ \
             --set global.image.tag=$BUILD_ID \
-            --set global.image.registry=$REGISTRY
+            --set global.image.registry="$REGISTRY" \
+            --set "global.networkPolicy.nodeCidrs={${NODE_CIDR}}"
 
       # 4. Cut traffic over (see below)
 ```
 
-The Helm chart is self-contained: it includes the traffic-extension registration Job that attaches the routing-service NEG and registers the ext_proc extension, so `helm upgrade` wires the load balancer for you.
+The Helm chart is self-contained and includes the GKE traffic-extension registration Job where applicable.
 
-> Rendering the chart in CI instead of hand-assembling this pipeline? `adapter-k8s emit` produces a committable bundle with the digests, CIDRs, and traffic pointer already pinned — see [GitOps](./gitops.md). The cutover and retention steps below still apply to it verbatim (`cutover.mode: none`).
+> If you want CI to render a committable GitOps bundle with pinned digests and CIDRs instead of scripting Helm directly, use `adapter-k8s emit`. See [docs/gitops.md](./gitops.md).
 
 ## The NetworkPolicy CIDR guard
 
-A bare `helm template chart/` (or `helm upgrade` without the CLI) exits 1 on the chart's defaults: `global.networkPolicy.strict: true` requires `global.networkPolicy.nodeCidrs`, and the template `{{- fail }}`s without it. This is deliberate — kubelet liveness/readiness probes come from the **node** IP, and a strict allowlist without the node range leaves every pod permanently unready (with Calico, silently). The CLI discovers the ranges from the cluster at deploy time; a manual pipeline must supply them:
+Running `helm template chart/` or `helm upgrade` directly with default values fails because `global.networkPolicy.strict: true` requires `global.networkPolicy.nodeCidrs` (kubelet probes come from node IPs, and omitting them leaves pods permanently unready). `deploy` discovers node CIDRs automatically; manual Helm pipelines must supply them:
 
 ```bash
-# Escape hatch 1: pass the cluster subnet range(s) explicitly
+# Option 1: pass node subnet CIDRs explicitly
 helm upgrade --install my-app chart/ \
   --set 'global.networkPolicy.nodeCidrs={10.128.0.0/20}'
 # (gcloud compute networks subnets describe SUBNET --region REGION --format='value(ipCidrRange)')
 
-# Escape hatch 2: disable the strict posture — deliberately, understanding that the
-# routing service then stays reachable from other in-cluster pods
+# Option 2: disable strict NetworkPolicy (leaves routing-service reachable from other pods)
 helm upgrade --install my-app chart/ --set global.networkPolicy.strict=false
 ```
 
-Or set `networkPolicy.nodeCidrs` in adapter config so the ranges are baked into the chart's values at build time — see [static NetworkPolicy ranges](./configuration.md#static-networkpolicy-ranges-adapter-k8s-emit).
+Alternatively, bake static ranges into the chart via `networkPolicy.nodeCidrs` in `adapter.config.mjs` (see [Static NetworkPolicy ranges](./configuration.md#static-networkpolicy-ranges-adapter-k8s-emit)).
 
 ## Deploy by digest, resolved from the registry
 
-Deploy images by immutable `@sha256:` digest, not by tag—the pods hold the internal dispatch secret, and a mutable tag lets a retag change what runs on the next restart (see [SECURITY.md](../SECURITY.md#image-provenance)).
+Always deploy images by immutable `@sha256:` digest rather than by mutable tag, since pods carry the internal dispatch secret and cache credentials (see [SECURITY.md](../SECURITY.md#image-provenance)).
 
-Resolve the digest from the registry, never from the local daemon:
+Resolve the digest from the registry rather than the local container daemon:
 
 ```bash
 DIGEST=$(gcloud artifacts docker images describe \
@@ -87,70 +82,68 @@ DIGEST=$(gcloud artifacts docker images describe \
 # deploy $REGISTRY/nextjs-app-default@$DIGEST
 ```
 
-This is a correctness requirement: podman converts the manifest on push, so its local `RepoDigest` does not match what the registry stores (measured with podman 6.0.1 against Artifact Registry). Deploying the local value yields `ImagePullBackOff`, because kubelet pulls from the registry and the registry is the authority.
+Podman converts image manifests on push, so its local `RepoDigest` can differ from the digest stored in the registry, causing `ImagePullBackOff` if deployed.
 
-## The blue/green cutover
+## Blue/green cutover
 
-The one step the CLI performs outside Helm is the traffic cutover: each pool has a stable **active Service** whose selector the CLI patches to the new build's pod label after verifying the new pods are serving. Replicate it with:
+After `helm upgrade`, verify that every new pod answers `200` on `/readyz` directly (via `kubectl exec` or port-forward, not via load-balancer health), then patch each pool's active Service selector to the new build's sanitized version label:
 
 ```bash
 kubectl patch service <release>-<pool> --type=json \
   -p '[{"op":"replace","path":"/spec/selector/app.kubernetes.io~1version","value":"<sanitized-build-id>"}]'
 ```
 
-Before patching, verify each new pod answers `/readyz` directly on the pod (e.g. `kubectl exec`/port-forward), not via load-balancer backend health—`/readyz` is the pod's own verdict and answers 503 until instrumentation registration has succeeded and at least one route module has imported.
-
-The selector flip is atomic, but the load balancer reprograms the standalone NEG asynchronously; expect a few seconds where the LB catches up to the new endpoints.
+The Service selector update is atomic, though external load balancers (such as GKE standalone NEGs) reprogram endpoints asynchronously over several seconds.
 
 ### Retention: `helm upgrade` deletes your rollback target unless you keep it
 
-The rollback story below assumes the previous build's Deployment still exists at 0 replicas — and a plain `helm upgrade` breaks that assumption. The new build's chart does not contain the previous build's Deployment or HPA, so Helm prunes both during the upgrade unless the **live** objects carry `helm.sh/resource-policy: keep`. The CLI patches that annotation onto the outgoing Deployment and HPA immediately before every upgrade (and later scales the outgoing build to zero instead of deleting it). A manual pipeline must do the same:
+Each new build's chart omits the previous build's Deployment and HPA, so `helm upgrade` deletes them unless the live objects carry `helm.sh/resource-policy: keep`. The CLI applies this annotation before upgrading; manual pipelines must do the same to retain a fast rollback target:
 
 ```bash
-# BEFORE helm upgrade: keep the serving build's workload out of Helm's prune
+# Before helm upgrade: protect the currently serving build from Helm pruning
 kubectl annotate deployment <release>-<pool>-<old-build-id> \
   helm.sh/resource-policy=keep --overwrite
 kubectl annotate hpa <release>-<pool>-<old-build-id>-hpa \
   helm.sh/resource-policy=keep --overwrite   # repeat per pool
 
-# AFTER the cutover verifies: park the old build instead of deleting it
+# After verifying cutover: scale the old build down instead of deleting it
 kubectl scale deployment <release>-<pool>-<old-build-id> --replicas=0
 ```
 
-Skipping this is a valid choice — it means **single-build rollback semantics**: the only rollback is a full redeploy of the previous build, not a seconds-fast selector flip. Choose it knowingly; do not let `helm upgrade` choose it for you. (The per-build dispatch Secret and routing-manifest snapshot ConfigMap are already rendered with `keep` by the chart itself and survive the upgrade either way. Note `keep` is a Helm semantic — Argo CD's prune does not honor it; see [GitOps](./gitops.md) before pointing a reconciler at the chart.)
+Skipping this means rollback requires a full redeploy of the previous build. Per-build dispatch Secrets and routing-manifest snapshot ConfigMaps already render with `helm.sh/resource-policy: keep` (note that Argo CD's prune does not honor Helm's `keep`; see [docs/gitops.md](./gitops.md)).
 
-To roll back, patch the selector to the previous build's label and scale that Deployment back up (it is kept at 0 replicas). Note that a full rollback also reverts the routing tier to the target build's image and manifest snapshot—the routing pod refuses to start on a manifest that doesn't match its image, so a mismatched pair fails loudly rather than serving another build's route classification. If a routing rollout is stuck after a manual rollback, that mismatch is the usual cause.
+To roll back manually, scale the previous build's Deployment back up, revert the routing tier's image and manifest snapshot together (the routing pod refuses to start if its mounted manifest does not match its image), and patch Service selectors back.
 
 ## CI service account (GKE)
 
-If your pipeline impersonates a service account, use `<release>-cli`—it holds the Artifact Registry writer and bucket permissions. Do **not** use `<release>-deploy`: `init` revokes push permissions from it on every run, so a pipeline authenticated as it breaks the next time someone runs `init`. See [SECURITY.md](../SECURITY.md#cloud-iam-two-identities-split-by-pod-assumability).
+Impersonate `<release>-cli` in CI. Do not use `<release>-deploy`: `init` revokes Artifact Registry push rights from `<release>-deploy` on every run. See [SECURITY.md](../SECURITY.md#cloud-iam-two-identities-split-by-pod-assumability).
 
 ## Container runtimes
 
-All three supported runtimes accept the same verb set (`build`, `push`, `inspect`, `run`, `rm`, `exec`) with identical flags, and all three are validated by deploying the repo's e2e fixture to a live cluster.
+`docker`, `podman`, and `nerdctl` all support the same build/push workflow and are validated against live GKE deploys.
 
-| Runtime   | Requires                                                                           |
-| --------- | ---------------------------------------------------------------------------------- |
-| `docker`  | a reachable daemon                                                                 |
-| `podman`  | a reachable daemon                                                                 |
-| `nerdctl` | containerd **and** buildkit reachable from your user—containerd alone cannot build |
+| Runtime   | Requirement                                                     |
+| --------- | --------------------------------------------------------------- |
+| `docker`  | Reachable Docker daemon                                         |
+| `podman`  | Reachable Podman daemon                                         |
+| `nerdctl` | Both `containerd` and `buildkitd` reachable by the running user |
 
-**Platform pinning.** Always pass `--platform=linux/amd64` or `--platform=linux/arm64` explicitly in a manual image pipeline. With the adapter CLI, set `ADAPTER_K8S_TARGET_PLATFORM` before `next build`; the emitted artifact records it and deploy rejects a different override. Each build publishes one platform, not a multi-architecture index, and its pods are scheduled only on matching nodes. Docker cannot convert native files already produced by `next build`: Sharp is retargeted explicitly, while detectable foreign Prisma engines, ELF/Mach-O/PE binaries, and `.node` addons abort artifact generation. Run dependency installation and `next build` on a matching Linux runner/container when the app has other native dependencies.
+**Platform pinning:** Always pass `--platform=linux/amd64` or `--platform=linux/arm64` in manual builds. With the CLI, set `ADAPTER_K8S_TARGET_PLATFORM` before `next build` (each build publishes a single platform and stamps a matching `kubernetes.io/arch` node selector). Only Sharp is cross-targeted automatically; apps with other native binaries or Prisma engines must install and build on a matching Linux architecture.
 
-**nerdctl notes.** buildkit is a separate daemon from containerd, and a `buildkitd` running as root is not reachable by rootless `nerdctl`—its socket lives at `/run/buildkit/buildkitd.sock` while nerdctl looks under `$XDG_RUNTIME_DIR`. If `nerdctl build` fails:
+**`nerdctl` BuildKit setup:** Rootless `nerdctl` looks for `buildkitd` under `$XDG_RUNTIME_DIR` rather than `/run/buildkit/buildkitd.sock`. If `nerdctl build` fails:
 
 ```bash
 containerd-rootless-setuptool.sh install-buildkit-containerd
-# on a host without CNI plugins, add: --containerd-worker-net=host
+# On hosts without CNI plugins, add: --containerd-worker-net=host
 ```
 
-`BUILDKIT_HOST` is honoured if you set it.
+`BUILDKIT_HOST` is honored when set.
 
-**Using the CLI in CI anyway.** If you'd rather script the CLI than replicate it, it is CI-friendly: `--yes` skips the unpinned-kubectl-context confirmation, the container runtime is resolved before anything with mutating side effects, and `ADAPTER_K8S_CONTAINER_CLI` forces a specific runtime. `ADAPTER_K8S_CONFIG=<name>` selects a config variant (`adapter.config.<name>.mjs` + matching state file) so one repo can deploy to several clusters without mutating files between jobs. See [config variants](./configuration.md#config-variants).
+**Using the CLI in CI:** You can also run `adapter-k8s deploy` directly in CI with `--yes` (to skip unpinned-context prompts), `ADAPTER_K8S_CONTAINER_CLI` (to pin the runtime), and `ADAPTER_K8S_CONFIG=<variant>` (to select a [config variant](./configuration.md#config-variants)).
 
 ## See also
 
-- [GitOps](./gitops.md) — `adapter-k8s emit`: rendered, committable bundles for this pipeline's inputs
-- [Lifecycle](./lifecycle.md) — what the CLI's deploy/rollback do, in full
-- [Configuration](./configuration.md) — container strategy, platforms, variants
-- [Targets](./targets.md) — what the chart contains per target
+- [GitOps](./gitops.md) — `adapter-k8s emit` for rendered GitOps bundles
+- [Lifecycle](./lifecycle.md) — full deploy and rollback behavior
+- [Configuration](./configuration.md) — container strategy, platforms, and variants
+- [Targets](./targets.md) — per-target chart resources
