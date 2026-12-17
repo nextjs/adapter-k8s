@@ -117,3 +117,22 @@ it("only submits the route resources to the test namespace for API validation", 
   ).toBe(true);
   expect(input[0]?.metadata).not.toHaveProperty("namespace");
 });
+
+it("budgets for the staged routing application alongside runtime storage", () => {
+  const app = {
+    name: "routing-service",
+    env: [{ name: "ROUTING_TRANSPORT", value: "h2c" }],
+    volumeMounts: [],
+    resources: {
+      requests: { "ephemeral-storage": "64Mi" },
+      limits: { "ephemeral-storage": "128Mi", memory: "512Mi" },
+    },
+  };
+  const pod = { containers: [app], volumes: [] };
+  prepareDeployment({ spec: { template: { spec: pod } } });
+  expect(pod.volumes).toContainEqual({ name: "app", emptyDir: { sizeLimit: "1Gi" } });
+  expect(app.resources).toEqual({
+    requests: { "ephemeral-storage": "64Mi" },
+    limits: { "ephemeral-storage": "1152Mi", memory: "512Mi" },
+  });
+});

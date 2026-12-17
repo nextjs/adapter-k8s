@@ -131,6 +131,10 @@ export function prepareDeployment({ spec }) {
     app.env.push({ name: "ENABLE_OTEL", value: process.env.ENABLE_OTEL });
   }
   if (routing) {
+    // Production ships the app in a read-only image layer. Here the staged
+    // emptyDir counts toward pod usage, so reserve its 1 GiB in addition to
+    // the routing container's normal 128 MiB for logs and temporary files.
+    app.resources.limits["ephemeral-storage"] = "1152Mi";
     single(
       app.env.filter((e) => e.name === "ROUTING_TRANSPORT"),
       "routing transport",

@@ -32,6 +32,7 @@ function upload_stage() {
         trap cleanup EXIT
         tar -C "$tmp" -xzf -
         test -f "$tmp/$1"
+        echo "Staged $1 directory (KiB): $(du -sk "$tmp" | cut -f1)"
         mv -T "$tmp" /stage/app
       fi
       touch /stage/ready
