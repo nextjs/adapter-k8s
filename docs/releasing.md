@@ -1,19 +1,19 @@
 # Releasing
 
-The release artifact is the npm tarball, not the repository checkout. Every release must pass the unit, type, lint, formatting, Kubernetes-schema, build, and packed-artifact gates:
+The release artifact is the packed npm tarball. Every release must pass unit tests, typechecks, linting, formatting, Kubernetes schema validation, build, and packed-package verification:
 
 ```bash
 npm run release:check
 ```
 
-`test:package` packs with lifecycle scripts disabled, checks the public file set, then installs the tarball and the supported Next peer in an OS-temporary consumer. It resolves and imports every public export and runs the installed CLI, with no path back to this checkout's `node_modules`.
+`npm run test:package` packs the tarball with lifecycle scripts disabled, checks the published file list, installs the tarball and supported Next.js peer in a temporary directory, imports every public export, and runs the installed CLI without access to this repository's `node_modules`.
 
-## Publish 0.1.x
+## Publishing 0.1.x
 
-1. Update `version` in the root package and every workspace-linked fixture lockfile. Run `npm run release:check` from a clean checkout.
-2. Merge the release pull request. Create and publish a GitHub Release whose tag is exactly `v<package.json version>` and points to a commit on `main`; the workflow verifies both conditions.
-3. Configure npm trusted publishing for `nextjs/adapter-k8s` and workflow `release.yml`. Protect the repository's `npm` environment with the required maintainers. The workflow uses that environment, a GitHub-hosted runner, `id-token: write`, a pinned OIDC-capable npm CLI, public access, and provenance.
-4. The package does not exist on npm yet. If npm requires a token for the one-time first publication, add a short-lived `NPM_TOKEN` repository secret owned by an authorized `@next-community` maintainer, publish the GitHub Release, then configure the trusted publisher and delete the secret. Later releases use OIDC without a stored write token.
-5. Confirm the npm artifact and provenance, then update README's unpublished wording and record the released commit in [verification](./verification.md).
+1. Bump `version` in the root `package.json` and workspace-linked fixture lockfiles, then run `npm run release:check` on a clean checkout.
+2. Merge the release PR, then create and publish a GitHub Release tagged `v<package.json version>` pointing to a commit on `main` (the release workflow verifies both).
+3. Configure npm trusted publishing for `nextjs/adapter-k8s` and `release.yml`, and require maintainer approval on the repository's `npm` environment. The workflow publishes with OIDC (`id-token: write`), public access, and provenance.
+4. For the initial publication (before the package exists on npm), if npm requires a token, configure a short-lived `NPM_TOKEN` secret owned by a `@next-community` maintainer, publish the release, switch to trusted publishing, and delete the secret.
+5. Verify the published npm artifact and provenance, update `README.md` to remove the unpublished notice, and record the released commit in [docs/verification.md](./verification.md).
 
-Do not publish from an unmerged pull-request checkout. Do not widen the Next.js peer range as part of a version bump: each Next release line needs its own compatibility receipt first.
+Never publish from an unmerged branch. Do not widen `peerDependencies.next` during a routine version bump without recording compatibility evidence for the new Next.js minor first.

@@ -1,10 +1,10 @@
 # Configuration reference
 
-Everything `createK8sAdapter` accepts, and the environment variables that shape a build or deploy. Target composition (`target: defineTarget(...)`) has its own page: [docs/targets.md](./targets.md).
+Reference for `createK8sAdapter` options and build/deploy environment variables. For `target: defineTarget(...)`, see [docs/targets.md](./targets.md).
 
 ## Pool decomposition
 
-Split routes across independently scaling groups:
+Split routes across independently scaling pools:
 
 ```js
 pools: {
@@ -14,32 +14,25 @@ pools: {
 },
 ```
 
-Routes match by output type (`appPages`, `appRoutes`, `pages`, `pagesApi`) or a glob over the build-time route template pathname, first-match-wins in config order. Next.js dynamic segments are literal: `/blog/[slug]` selects that template and `/[locale]/lab/**` selects templates below it. Dynamic segments glued to interception markers are literal too, including `(.)[user]`, `(..)[...slug]`, `(...)[[...slug]]`, and `(..)(..)[slug]`. Ordinary glob syntax remains available outside these Next-specific segment forms, such as `/api/v[12]/**`.
+Routes match by output type (`appPages`, `appRoutes`, `pages`, `pagesApi`) or by glob over the build-time route template pathname, first-match-wins in config order. Next.js dynamic segments are matched literally (`/blog/[slug]`, `/[locale]/lab/**`, and interception-prefixed segments like `(.)[user]`, `(..)[...slug]`, `(...)[[...slug]]`, `(..)(..)[slug]`). Standard glob syntax works everywhere else (such as `/api/v[12]/**`).
 
-Per-pool options beyond `routes` and `scaling`:
+Additional per-pool options:
 
-- `resources` — container requests/limits (`cpu`, `memory`, `cpuLimit`, `memoryLimit`).
-- `timeout` — pool time-to-response-headers budget in seconds. Streaming is unbounded after headers.
-- `env` / `envFrom` — merged over/appended after the top-level maps (see below).
+- `resources`: Container requests and limits (`cpu`, `memory`, `cpuLimit`, `memoryLimit`).
+- `timeout`: Time-to-response-headers budget in seconds. Streaming after headers is unbounded by this setting.
+- `env` / `envFrom`: Merged over or appended after top-level environment maps (see below).
 
-`defaultPool` names the pool that hosts the stable portable origin; it defaults to the first declared pool.
+`defaultPool` names the pool backing the stable portable origin; it defaults to the first declared pool.
 
 ## Next.js compatibility testing
 
-Set `ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT=1` to turn the adapter's Next.js version-guard
-errors into warnings. Only the exact value `1` enables the override. The warning retains
-why the version was rejected; compatibility is still unverified, and other build/runtime
-validation remains active. This also overrides the minimum-version check.
+Set `ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT=1` (exact value `1`) to downgrade Next.js version-guard errors (including the minimum-version check) to warnings. Other build and runtime validations still run, and npm peer dependency constraints still apply.
 
-Set it in the environment running `next build` and in the pool containers when testing
-unsupported artifacts. A build-time override is not persisted into the artifact. For
-containers, use `env: { ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT: "1" }` in the adapter config.
-Without the variable, the default version policy applies again. This override does not
-change npm's peer dependency constraints.
+Because this override is not persisted into build artifacts, set it both where `next build` runs and in pool containers (via `env: { ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT: "1" }`) when testing unsupported versions.
 
 ## Environment variables
 
-`.env` files are never staged into an image — they routinely hold secrets, and an image layer is a poor place for one. Runtime environment is supplied to the containers instead:
+`.env` files are never copied into container images. Supply runtime environment variables in `adapter.config.mjs`:
 
 ```js
 export default createK8sAdapter({
@@ -51,179 +44,166 @@ export default createK8sAdapter({
   envFrom: [{ secret: "app-secrets" }, { configMap: "app-config", prefix: "CFG_" }],
 
   pools: {
-    // Merged OVER the top-level map, so a pool can override a shared default.
+    // Merged over top-level env.
     worker: { routes: ["pagesApi"], env: { TIER: "worker" } },
   },
 });
 ```
 
-You manage the referenced Secret/ConfigMap; the adapter only points at them. That is the preferred shape for two reasons: `adapter.config.mjs` is committed, so a literal is the wrong home for a credential — and the chart is emitted during `next build`, so changing a _literal_ needs a rebuild while changing a referenced Secret only needs a pod restart.
+You manage the referenced Secrets and ConfigMaps. Prefer references over literals: `adapter.config.mjs` is typically committed to git, and changing a literal requires a rebuild whereas updating a referenced Secret only requires a pod restart.
 
-Precedence matches Next: the pool server calls `loadEnvConfig`, which does not overwrite an already-set variable, so anything set here wins over a `.env` file the app loads itself. Individual `env` entries win over `envFrom` sources; a pool's `envFrom` is appended after the top-level one, and later sources win, per Kubernetes.
+Precedence matches Next.js and Kubernetes: the pool server calls `loadEnvConfig` without overwriting existing variables, individual `env` entries override `envFrom`, and per-pool `envFrom` entries are appended after top-level entries (later sources win).
 
-**Not for `NEXT_PUBLIC_*`.** Those are inlined into client bundles at _build_ time; setting one as container environment produces a value the browser never sees. The build fails rather than let that pass silently — put them in `.env.production` or the build environment.
+**Do not put `NEXT_PUBLIC_*` variables here.** They are inlined into client bundles during `next build`, so container env values never reach the browser. Validation rejects them; set them in `.env.production` or the build environment instead.
 
-Names the adapter emits itself (`NODE_ENV`, `NEXT_BUILD_ID`, `POOL_NAME`, `RELEASE_NAME`, `PORT`, `CONFIG_DIR`, `HEALTH_PORT`, `NAMESPACE`, `BAKED_CONFIG_DIR`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `ROUTING_DRAIN_DELAY_MS`, `ROUTING_FAIL_OPEN`, `ROUTING_TRANSPORT`, `ROUTING_REQUEST_TIMEOUT_MS`, `ADAPTER_K8S_PROVIDER_NAME`, `ADAPTER_K8S_LISTEN_HOST`, `ADAPTER_K8S_MIDDLE_CACHE`, `ADAPTER_K8S_RETENTION_FILE`, `ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK`, `INTERNAL_HEADER_SECRET`, `VALKEY_URL`, `VALKEY_AUTH`, `VALKEY_CA_CERT`, plus `NEXT_DEPLOYMENT_ID` when `deploymentId` is configured in `next.config` or supplied by `retention`) are reserved and rejected — shadowing `NEXT_BUILD_ID` in particular would cross-wire two builds' cache namespaces. `ADAPTER_K8S_PROVIDER_NAME` is the compiler-selected, bounded provider dimension on adapter-owned OpenTelemetry signals. `ADAPTER_K8S_LISTEN_HOST` keeps local emulation on loopback without changing the Kubernetes bind address.
+Adapter-managed variable names are reserved and rejected: `NODE_ENV`, `NEXT_BUILD_ID`, `POOL_NAME`, `RELEASE_NAME`, `PORT`, `CONFIG_DIR`, `HEALTH_PORT`, `NAMESPACE`, `BAKED_CONFIG_DIR`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `ROUTING_DRAIN_DELAY_MS`, `ROUTING_FAIL_OPEN`, `ROUTING_TRANSPORT`, `ROUTING_REQUEST_TIMEOUT_MS`, `ADAPTER_K8S_PROVIDER_NAME`, `ADAPTER_K8S_LISTEN_HOST`, `ADAPTER_K8S_MIDDLE_CACHE`, `ADAPTER_K8S_RETENTION_FILE`, `ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK`, `INTERNAL_HEADER_SECRET`, `VALKEY_URL`, `VALKEY_AUTH`, `VALKEY_CA_CERT`, and `NEXT_DEPLOYMENT_ID` (when `deploymentId` is set in `next.config` or supplied by `retention`).
 
 ## Distributed cache (cache components & PPR)
 
-Next's default `use cache` store is per-process, which diverges the moment you run more than one replica: pods cache different values, and `revalidateTag` on one pod is invisible to the others. Enable a shared cache so cache components, PPR, and ISR behave correctly across replicas.
+Next's default `use cache` store is per-process, so multiple replicas cache independently and `revalidateTag` only affects the pod that ran it. Configure a shared Valkey/Redis store to share cache entries and revalidation across replicas.
 
-Set `cacheComponents: true` in `next.config`, then:
+Enable `cacheComponents: true` in `next.config`, then configure `cache`:
 
 ```js
 cache: {
   enabled: true,
-  provider: 'valkey',                 // 'valkey' | 'redis' (wire-compatible)
-  memorystore: {                      // managed (GKE): provisioned on deploy
-    region: 'us-central1',
+  provider: "valkey", // "valkey" | "redis" (wire-compatible)
+  memorystore: {      // managed (GKE): provisioned on deploy
+    region: "us-central1",
     sizeGb: 1,
-    tier: 'BASIC',
+    tier: "BASIC",
   },
-  // or bring your own:
-  // url: 'redis://my-valkey.internal:6379',
+  // Or bring your own:
+  // url: "redis://my-valkey.internal:6379",
   // password: process.env.VALKEY_PASSWORD,
 },
 ```
 
-- Managed Memorystore instances are created with AUTH + TLS by default; pods connect over `rediss://` with credentials injected from a cluster Secret. Treat one instance as one tenant—the per-build key namespace is not a security boundary. See [SECURITY.md](../SECURITY.md#cache-security) for the `auth` tri-state and why the default is what it is.
-- Never put a literal `cache.password` in `adapter.config.mjs` (it's typically committed); inject it from the environment.
-- Cross-replica PPR-shell and ISR revalidation requires Node middleware (`proxy.ts`, Next 16.2's replacement for edge `middleware.ts`). Apps still on edge middleware keep cross-replica `use cache` but fall back to per-replica shell/ISR revalidation.
-- Cache reads degrade to a miss on store failure—a cache outage slows the site; it does not take it down.
+- Managed Memorystore instances enable AUTH and TLS by default and connect over `rediss://` via a generated Secret. Do not share one cache instance across unrelated tenants. See [SECURITY.md](../SECURITY.md#cache-security) for the `auth` tri-state.
+- Never commit a literal `cache.password` in `adapter.config.mjs`; source it from the deploy environment.
+- Cross-replica PPR-shell and ISR revalidation requires Node middleware (`proxy.ts`). Apps using edge `middleware.ts` retain shared `use cache` but fall back to per-replica shell/ISR revalidation.
+- Store failures degrade to cache misses rather than taking the application down.
 
-Managed provisioning is currently supplied only by `gkeCluster()` (including the legacy `provider.gke` preset that `init` scaffolds). With an explicit `target: defineTarget(...)`, enabling the cache without `cache.url` asks the target for a managed-cache provisioning operation. `gkeCluster()` records a verified Memorystore operation in the composition plan; `kubernetesCluster()` and other targets fail the build with guidance to set `cache.url`, disable the cache, or add a component that contributes managed provisioning. Every non-managed target uses `cache.url` against an operator-managed Valkey/Redis endpoint. Disabling the cache makes ISR/PPR revalidation per-replica.
+Managed cache provisioning is currently provided only by `gkeCluster()` (and legacy `provider.gke`). With `target: defineTarget(...)`, enabling `cache` without `cache.url` requests managed provisioning and fails the build if no target component provides it (`kubernetesCluster()` requires `cache.url` or `cache.enabled: false`).
 
-Switching from managed cache to `cache.url` or disabling the cache deletes the old Memorystore only after the new build passes readiness, cuts over, and commits deploy state. The CLI verifies the outgoing build's retained composition-plan digest and requires its project/region to match the local provisioning record before spending cloud credentials. If either proof is unavailable, deployment leaves the instance in place and warns that it may still be billed. Legacy builds without an authenticated composition plan must first be rebuilt and deployed with managed cache still enabled; the following deployment can then change cache mode safely. That bridge build must declare the existing instance's actual settings, including `auth: false` when migrating an instance created before secure-by-default provisioning.
+**Switching off managed cache:** Moving from managed Memorystore to `cache.url` or disabling `cache` deletes the old Memorystore instance only after the new build passes readiness, cuts over, and commits state. The CLI checks the outgoing build's retained composition-plan digest and matches its project/region against local state before deleting; if verification fails, the instance is left in place with a billing warning. Legacy builds lacking a composition plan must first be rebuilt and deployed with managed cache enabled (matching the existing instance settings, including `auth: false` for pre-AUTH instances) before switching off in the next deploy.
 
-An existing instance is reused only when its size, tier, canonical VPC project/name, connect mode, and AUTH/TLS posture match the plan. Before the create call, deploy atomically claims the intended project/region in the release's `<release>-cache-identity` ConfigMap, then records the same coordinates with a local pending marker. The cluster claim serializes concurrent CI hosts; the local marker keeps destroy recoverable if the cloud operation times out or later credential retrieval fails. A successful retry clears the pending marker. Never edit only one cache coordinate in `infrastructure.json`: deploy and destroy reject incomplete identities instead of guessing which project owns paid state.
-
-Changing the managed-cache project or region in place is rejected because the current lifecycle records one paid instance and cannot yet replace it without orphaning the old one. Destroy and recreate intentionally for those coordinate changes.
+**Instance reuse and coordination:** An existing Memorystore instance is reused only when size, tier, VPC network, connect mode, and AUTH/TLS settings match. Before creation, `deploy` records a cluster claim in `<release>-cache-identity` (serializing concurrent CI runs) and a local pending marker (so `destroy` remains recoverable on timeout). Do not hand-edit partial cache coordinates in `infrastructure.json`. Changing the managed-cache project or region in place is rejected; destroy and recreate explicitly.
 
 ### Dragonfly (verified)
 
-[Dragonfly](https://www.dragonflydb.io/) works as the `valkey`/`redis` provider endpoint: **fully compatible, verified live on v1.40.1** across the handler's entire wire surface — GET/SET EX/SET NX EX (the revalidation lock), hashes, MULTI/EXEC transactional entry writes, binary payloads up to the handlers' 16 MiB cap, the tag-manifest Lua script (including its server-`TIME` clock rebasing and `cjson`), 1-year TTLs, and AUTH via `requirepass`. Cross-pod ISR, `revalidatePath`, and `revalidateTag` all behaved identically to Valkey in a live multi-pod app.
+[Dragonfly](https://www.dragonflydb.io/) works as a `valkey`/`redis` backend (verified live on v1.40.1 across `GET`/`SET EX`/`SET NX EX`, hashes, `MULTI`/`EXEC`, binary payloads up to the 16 MiB cap, the tag-manifest Lua script with `TIME` and `cjson`, 1-year TTLs, and `requirepass` AUTH).
 
-Operational caveats:
+Operational notes:
 
-- **Memory sizing is thread-coupled.** Dragonfly refuses to start unless `--maxmemory >= 256MiB × proactor_threads` (measured: 2 threads with `--maxmemory=256mb` crashloops with "There are 2 threads, so 512.00MiB are required. Exiting"). Pin both flags in the pod spec — e.g. `--proactor_threads=2 --maxmemory=512mb` with a 768Mi container limit.
-- **A restart is a cold cache.** The stock container has no persistence volume, so a Dragonfly pod restart returns an empty keyspace. The adapter degrades gracefully — cache reads degrade to a miss on store failure (the pods log `read failed; treating it as a miss`, then open a circuit breaker and fail fast; no pod restarts), pages re-render and re-populate the store — but on large sites that warm-up is a thundering re-render. Use the Dragonfly operator's snapshotting if that matters.
-- **Do not enable `--cluster_mode`.** The adapter's client is single-endpoint by design (no MOVED/ASK redirection). Dragonfly's emulated cluster mode is off by default, which is exactly what the client needs.
-- **Password via Secret, not config.** `redis://:pass@…` in `cache.url` works, but `adapter.config.mjs` is typically committed — keep the URL secret-free and deliver the password through the generated Valkey `Secret` / `VALKEY_AUTH` env path instead (see the note on `cache.password` above).
+- **Thread-coupled memory:** Dragonfly requires `--maxmemory >= 256MiB * proactor_threads`. Pin both flags (for example `--proactor_threads=2 --maxmemory=512mb` with a 768Mi container limit).
+- **Cold restarts:** Without persistence enabled, a Dragonfly restart empties the cache. Pods degrade to misses and open a circuit breaker on store errors, then repopulate on subsequent requests. Enable snapshotting if cold re-renders are a concern.
+- **Disable cluster mode:** Do not pass `--cluster_mode`; the adapter's RESP2 client targets a single endpoint without `MOVED`/`ASK` redirects.
+- **Credentials:** Keep passwords out of `cache.url` in committed configs; supply them via the generated Secret / `VALKEY_AUTH` path.
 
 ## Container strategy
 
 ```js
-containerStrategy: 'traced-assets',  // default: per-pool minimal images
-// containerStrategy: 'shared-image', // one image for all pools—simpler CI/CD
+containerStrategy: "traced-assets",  // default: per-pool minimal images
+// containerStrategy: "shared-image", // single image for all pools
 ```
 
 ## Container runtimes and platforms
 
-`deploy` probes for `docker`, `podman`, then `nerdctl` (force one with `ADAPTER_K8S_CONTAINER_CLI`). Each build publishes one platform, `linux/amd64` by default; set `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` while running `next build`/`adapter-k8s deploy` for ARM nodes. The platform is recorded in the build artifact, used for native Sharp packages and Docker builds, and enforced with a pod node selector. Changing it after a skipped build is rejected—rebuild instead.
+`deploy` probes `docker`, `podman`, then `nerdctl` (override with `ADAPTER_K8S_CONTAINER_CLI`). Builds target `linux/amd64` by default; export `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` during both `next build` and `deploy` for ARM64 clusters. The platform is baked into build metadata, used for Sharp native packages and image builds, and enforced via a pod `kubernetes.io/arch` node selector. Changing the platform after `--skip-build` is rejected.
 
-Sharp is the only native dependency the adapter retargets itself; staged foreign ELF, Mach-O, PE, Prisma engines, and `.node` addons fail the build. Prisma `linux-musl` engines are also rejected because the emitted runtime is Debian/glibc, even when their CPU architecture matches. Apps with other native dependencies must install and build them on a matching Linux runner/container. This does not publish a multi-architecture image index.
+Only Sharp is cross-targeted automatically. Foreign ELF, Mach-O, PE, Prisma engines (including `linux-musl` Prisma engines, since the emitted image uses Debian/glibc), and `.node` addons fail the build. Install and build apps with other native dependencies on a matching Linux architecture. Builds produce single-platform images, not multi-architecture indexes.
 
-Runtime-specific requirements (nerdctl's buildkit socket, podman's digest rewriting) are in [docs/ci-cd.md](./ci-cd.md#container-runtimes).
+For `nerdctl` BuildKit socket setup and `podman` digest behavior, see [docs/ci-cd.md](./ci-cd.md#container-runtimes).
 
 ## Build-time kill-switches
 
-Two Next features the adapter turns on by default are still experimental upstream. Both have an environment escape so an app can A/B them, or turn one off during an incident, without a `next.config` edit and a review cycle. Set them in the environment that runs `next build` (or `adapter-k8s deploy`), and read them as "off for this build only" — the next build without the variable is back on the default.
+Set these in the environment running `next build` (or `adapter-k8s deploy`) to override adapter defaults for a single build without modifying `next.config`. Each overrides an explicit `true` in `next.config` as well.
 
-| Variable                                    | Effect when set to `1`                                                                                                                                                                                                                                                  |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ADAPTER_K8S_DISABLE_IMMUTABLE_ASSETS`      | Forces `supportsImmutableAssets: false` — asset URLs stay off `/_next/static/immutable/`. For checking whether the immutable-asset split regressed client bootstrap.                                                                                                    |
-| `ADAPTER_K8S_DISABLE_TURBOPACK_BUILD_CACHE` | Forces `experimental.turbopackFileSystemCacheForBuild: false` — a fully cold compile, ignoring `<distDir>/cache`. For a suspected upstream cache-invalidation bug (see [docs/ci-cd.md](./ci-cd.md)).                                                                    |
-| `ADAPTER_K8S_KEEP_RUNTIME_SOURCE_MAPS`      | Keeps generated server and Next runtime `.map` files in image contexts. By default they are omitted because emitted containers do not enable Node source maps. Set to `1` together with source-map-aware diagnostics when stack traces must resolve through those maps. |
-
-Each one wins over an explicit `true` in `next.config`, not just over the adapter's default: an app that has pinned the flag on is exactly the app that could not otherwise disable it without changing code.
+| Variable                                    | Effect when set to `1`                                                                                                                        |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ADAPTER_K8S_DISABLE_IMMUTABLE_ASSETS`      | Forces `supportsImmutableAssets: false` so static assets are not emitted under `/_next/static/immutable/`.                                    |
+| `ADAPTER_K8S_DISABLE_TURBOPACK_BUILD_CACHE` | Forces `experimental.turbopackFileSystemCacheForBuild: false` for a cold compile ignoring `<distDir>/cache`. See [docs/ci-cd.md](./ci-cd.md). |
+| `ADAPTER_K8S_KEEP_RUNTIME_SOURCE_MAPS`      | Retains generated server and Next runtime `.map` files in image contexts (omitted by default since Node source maps are off).                 |
 
 ## Registry pull auth
 
-**Node-level credentials.** On clusters where the nodes themselves can authenticate to the registry—GKE nodes pulling from Artifact Registry in the same project, EKS with an ECR instance role, or any cluster whose kubelets carry a machine-level `config.json`—no adapter config is needed: the kubelet authenticates every pull and the chart's image references just work. This is the default assumption, and it is why the emitted pod specs carried no `imagePullSecrets` at all before this key existed.
+When cluster nodes already have ambient pull credentials (such as GKE nodes with Artifact Registry access, EKS with an ECR instance role, or node-level kubelet registry config), no adapter setting is required.
 
-**`imagePullSecrets`.** Everywhere else—a private ghcr.io image on stock Talos or k3s nodes, any registry the kubelet has no ambient credentials for—every pod is `ImagePullBackOff` without a pull secret. Set `imagePullSecrets: ['docker-regcred']` (top-level; names must be K8s-name-safe) and the adapter renders `imagePullSecrets` into **every** pod-creating template: each pool Deployment, the routing-service Deployment, and the GKE traffic-extension registration Job. The named `kubernetes.io/dockerconfigjson` Secret(s) must already exist in the app namespace (`kubectl create secret docker-registry docker-regcred --docker-server=… --docker-username=… --docker-password=…`, or your ExternalSecrets/SealedSecrets flow)—the adapter never creates or carries them, and `adapter-k8s emit` lists them in the bundle README as an operator prerequisite.
+For private registries without node-level credentials, set top-level `imagePullSecrets`:
 
 ```js
-imagePullSecrets: ['docker-regcred'],
+imagePullSecrets: ["docker-regcred"],
 ```
+
+The names are rendered into every emitted pod spec (pool Deployments, routing-service Deployment, and GKE registration Job). You must create the `kubernetes.io/dockerconfigjson` Secret in the application namespace yourself (`adapter-k8s emit` lists them as prerequisites in its bundle README).
 
 ## Routing service tuning
 
-Applies when the target hosts a routing tier (`envoyNativeRouting`, `gkeNativeRouting`):
+Applies to targets with a routing tier (`envoyNativeRouting`, `gkeNativeRouting`):
 
 ```js
 routingService: {
   scaling: { min: 2, max: 10, targetCPU: 70 },
-  resources: { cpu: '500m', memory: '512Mi', cpuLimit: '1000m', memoryLimit: '512Mi' },
-  // Omit requestTimeoutMs to use the default handler and callout budgets.
-  failureMode: 'auto',   // fails closed when the app has middleware (never bypass auth),
-                         // fails open otherwise; 'open'/'closed' force it
+  resources: { cpu: "500m", memory: "512Mi", cpuLimit: "1000m", memoryLimit: "512Mi" },
+  // Omit requestTimeoutMs to use default handler and callout deadlines.
+  failureMode: "auto", // fails closed when app has middleware, open otherwise; "open" | "closed" forces it
 },
 ```
 
-[Build mismatch handling](routing.md#during-promotion-and-rollback) is automatic.
-The routing pod reads one key from the deploy-state ConfigMap. When upgrading
-from an older release without this key, Helm's initial active selector supplies
-the startup hint. Once a valid projection arrives it supersedes that hint.
-A missing or invalid value after that restores ordinary native routing.
-Keep middleware side effects idempotent.
+[Build mismatch handling](routing.md#during-promotion-and-rollback) runs automatically. The routing pod watches the committed build ID projected from the deploy-state ConfigMap (falling back to Helm's initial active selector during upgrades from older releases). Keep middleware side effects idempotent.
 
-`requestTimeoutMs` is the per-request handler budget in milliseconds. When it is omitted,
-GKE uses a 4000ms handler budget and a 5s callout deadline, leaving one second for transport.
-Explicit settings keep their existing behavior: a configured handler budget derives a GKE
-callout deadline rounded up to whole seconds, with a minimum of 1s;
-`provider.gke.serviceExtensions.routeExtension.timeout` overrides that deadline in seconds.
-If you configure either timeout, leave room for transport between the handler budget and
-the callout deadline. Native Envoy's callout deadline is controlled separately by
-`envoyNativeRouting({ messageTimeoutMs })`.
+`requestTimeoutMs` sets the per-request handler budget in milliseconds. When omitted, GKE uses a 4000ms handler budget with a 5s callout deadline (leaving 1s for transport). Setting `requestTimeoutMs` explicitly derives a GKE callout deadline rounded up to whole seconds (minimum 1s), overridable via `provider.gke.serviceExtensions.routeExtension.timeout`. Leave headroom between handler budget and callout deadline. For Envoy native routing, configure the callout deadline with `envoyNativeRouting({ messageTimeoutMs })`.
 
 ## Multiple hosts & wildcards
 
 ```js
 gateway: {
   hosts: [
-    { hostname: 'app.example.com', tls: { enabled: true, managedCert: true } },
-    { hostname: '*.example.com',   tls: { enabled: true, managedCert: true } },
+    { hostname: "app.example.com", tls: { enabled: true, managedCert: true } },
+    { hostname: "*.example.com",   tls: { enabled: true, managedCert: true } },
   ],
 }
 ```
 
-(Shown in the legacy `provider.gke.gateway` shape; `hosts` takes the same form on `gatewayApiExposure`/`ingressExposure`, where `managedCert` is replaced by the exposure's TLS options.)
+Shown in the legacy `provider.gke.gateway` shape; `gatewayApiExposure`, `httpRouteExposure`, and `ingressExposure` accept the same `hosts` array (without `managedCert`).
 
 ## Cloud CDN (GKE)
 
 ```js
 provider: {
   gke: {
-    cdn: { enabled: true, bucket: 'my-project-nextjs-static' },
+    cdn: { enabled: true, bucket: "my-project-nextjs-static" },
     gateway: { /* ... */ },
   },
 },
 ```
 
-The adapter attaches a Cloud CDN filter to the HTTPRoute with a Next.js-aware cache key (RSC/prefetch `Vary` headers partition App Router HTML and RSC payloads correctly). Mutable cacheable responses carry a per-build `Cache-Tag`, and `deploy`/`rollback` purge the outgoing build's tag on cutover—so a new build never serves the previous build's stale content from the edge. Content-hashed `/_next/static/*` assets are shared across builds and never purged.
+Attaches a Cloud CDN filter (`USE_ORIGIN_HEADERS`, negative caching disabled) to the `HTTPRoute` with a cache key covering host, protocol, query string, and Next.js HTML/RSC/prefetch headers.
+
+Mutable cacheable responses include a per-build `Cache-Tag`. When invalidation is enabled (default), `deploy` and `rollback` issue a best-effort tag purge for the outgoing build after cutover and state commit. Content-hashed assets omit the build tag so they survive tag purges (a full path purge still evicts them). For non-GKE CDNs, see [Adding a CDN](routing.md#adding-a-cdn).
 
 ## Static NetworkPolicy ranges (`adapter-k8s emit`)
 
 ```js
 networkPolicy: {
-  nodeCidrs: ['10.0.0.0/16'],  // node/subnet range(s) the strict posture admits for kubelet probes
-  podCidrs: ['10.8.0.0/14'],   // cluster pod range(s) for the broad posture (optional)
+  nodeCidrs: ["10.0.0.0/16"], // node/subnet ranges admitted for kubelet probes under strict policy
+  podCidrs: ["10.8.0.0/14"],  // cluster pod ranges for non-strict posture (optional)
 },
 ```
 
-`deploy` discovers these ranges from the cluster at deploy time and never needs this block. `adapter-k8s emit` cannot—it renders the GitOps bundle with **no cluster contact at all**—so the ranges must come from config. With `strict: true` (the default posture) and no `nodeCidrs` configured, `emit` refuses to render; `--allow-no-network-policy` is the explicit opt-out and emits the bundle without network isolation. The legacy `provider.generic.nodeCidrs` key still maps in when `networkPolicy.nodeCidrs` is absent.
+`deploy` discovers these ranges from the cluster automatically. `adapter-k8s emit` makes no cluster contact, so strict NetworkPolicy requires `networkPolicy.nodeCidrs` in config (otherwise `emit` refuses unless `--allow-no-network-policy` is passed). Legacy `provider.generic.nodeCidrs` is mapped automatically if `networkPolicy.nodeCidrs` is unset.
 
-Static ranges do not follow node autoscale: give the enclosing subnet range, not per-node addresses, and prefer letting `deploy` discover them when you are not using `emit`.
+Because static ranges do not track node autoscaling, provide the enclosing node subnet CIDR rather than individual node IPs.
 
 ## External rewrite SSRF policy
 
-When a middleware or `next.config` rewrite proxies to an external `http:`/`https:` URL, the pool server validates both IP literals (before dialing) and DNS-pinned lookup results against an SSRF address policy:
+For middleware or `next.config` rewrites targeting external `http:` / `https:` URLs, the pool validates both IP literals and resolved DNS addresses:
 
-- Cloud metadata (`169.254.0.0/16`, `fe80::/10`, AWS IPv6 IMDS `fd00:ec2::254`), unspecified (`0.0.0.0/8`, `::`), reserved/non-global ranges, and loopback (`127.0.0.0/8`, `::1`) are blocked by default.
-- RFC1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`) private addresses are permitted by default so rewrites to cluster-internal Kubernetes Services continue to work.
+- **Blocked by default:** cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`), unspecified (`0.0.0.0/8`, `::`), reserved/non-global ranges, and loopback (`127.0.0.0/8`, `::1`).
+- **Allowed by default:** RFC1918, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`) so rewrites to cluster-internal Kubernetes Services work.
 
-To restrict external rewrites to public addresses only (blocking RFC1918/CGNAT/ULA too):
+To block RFC1918/CGNAT/ULA addresses as well:
 
 ```js
 externalRewrites: {
@@ -231,40 +211,25 @@ externalRewrites: {
 },
 ```
 
-For local development or integration testing against loopback mock upstreams, you can explicitly set `externalRewrites: { allowLoopback: true }`. Do not enable `allowLoopback` in production.
+For local testing against loopback mock upstreams, set `externalRewrites: { allowLoopback: true }`. Do not enable `allowLoopback` in production.
 
 ## Config variants
 
-`ADAPTER_K8S_CONFIG=scaleway npx adapter-k8s deploy` selects a complete target: `adapter.config.scaleway.mjs`, `.k8s-adapter/infrastructure.scaleway.json`, its own build output, and its own deploy state. One project can therefore target several clusters without editing files between deploys.
+Set `ADAPTER_K8S_CONFIG=<name>` (for example `ADAPTER_K8S_CONFIG=scaleway npx adapter-k8s deploy`) to select a variant using `adapter.config.<name>.mjs`, `.k8s-adapter/infrastructure.<name>.json`, separate build output, and separate deploy state.
 
-A requested variant must provide its own `infrastructure.<variant>.json`—there is deliberately no fallback to the default infrastructure file. Falling back would build one cluster's config against another's registry, which is silent until pods try to pull images they have no credentials for. Note the config file does fall back: when `adapter.config.<variant>.mjs` is absent, the default `adapter.config.mjs` is loaded, so provide the variant config file too if the targets differ.
+`.k8s-adapter/infrastructure.<name>.json` is required with no fallback to `infrastructure.json`, preventing accidental deploys against the wrong cluster's registry. `adapter.config.<name>.mjs` falls back to `adapter.config.mjs` when absent, so provide a variant config file whenever cluster targets differ.
 
 ## Image optimization
 
-Each pool serves `/_next/image` using the application's installed Next.js optimizer. Configure
-images through `next.config`, including allowed sources, sizes, qualities, formats, loaders,
-and `unoptimized`. A custom loader or `unoptimized: true` disables this endpoint.
+Pools serve `/_next/image` through the app's installed Next.js image optimizer using `next.config` settings (`remotePatterns`, `domains`, sizes, qualities, formats, loaders, `unoptimized`). Setting `unoptimized: true` or a custom loader disables this endpoint.
 
-Middleware and rewrites run before image handling. Local source requests also pass through
-middleware when it covers the source path. Remote sources must match `images.remotePatterns`
-or `images.domains` at every redirect. Private addresses are denied unless
-`images.dangerouslyAllowLocalIP` is explicitly enabled.
+Middleware and rewrites execute before image optimization (including for local source paths covered by middleware). Remote sources must match `images.remotePatterns` or `images.domains` across all redirects; private IPs are blocked unless `images.dangerouslyAllowLocalIP` is enabled.
 
-`images.maximumRedirects` and `images.maximumResponseBody` apply to source fetching. The
-adapter's `ADAPTER_K8S_MAX_IMAGE_BYTES` remains an upper bound even if the application asks
-for a larger response. Concurrency, memory admission, and fetch deadlines still apply.
+`images.maximumRedirects` and `images.maximumResponseBody` apply, bounded above by `ADAPTER_K8S_MAX_IMAGE_BYTES` alongside concurrency, memory admission, and fetch deadlines.
 
-Optimized images are cached per pod in `<distDir>/cache/images`. The default payload budget
-is 256 MiB; set `images.maximumDiskCacheSize` to change it, or `0` to disable disk caching.
-Eviction is asynchronous, and filesystem overhead is additional. The generated chart's 1 GiB
-cache volume also holds other Next caches, so leave room for those when raising the budget.
-Exceeding the volume limit can cause Kubernetes to evict the pod.
-Entries are scoped to the build ID. Responses report `MISS`, `HIT`, or `STALE` in
-`x-nextjs-cache`; stale entries refresh in the background under the same admission limits.
-Source paths covered by middleware bypass persistent image caching and return `Cache-Control: no-store`.
+Optimized images cache per pod in `<distDir>/cache/images` with a 256 MiB default payload cap (`images.maximumDiskCacheSize`; `0` disables disk caching). Because the generated 1 GiB `/app/.next/cache` `emptyDir` is shared with other Next caches and eviction is asynchronous, leave headroom when raising the budget to avoid Kubernetes pod eviction. Entries are scoped by build ID and report `MISS`, `HIT`, or `STALE` in `x-nextjs-cache`. Source paths covered by middleware skip persistent image caching and return `Cache-Control: no-store`.
 
-To share images across replicas, enable the adapter's Valkey cache in `adapter.config` and
-opt images into the application's cache handler in `next.config`:
+To share optimized images across replicas, enable the adapter's Valkey cache and set `images.customCacheHandler` in `next.config`:
 
 ```ts
 export default {
@@ -272,75 +237,32 @@ export default {
 };
 ```
 
-With the adapter's handler and `VALKEY_URL` configured, optimized images use Valkey. Without
-that runtime connection, the adapter uses its image disk cache. An application-provided
-`cacheHandler` is also supported and must implement Next's `IMAGE` entries, including binary
-buffers and revalidation metadata. This is the extension point for an object-store backend;
-the adapter does not currently ship an S3 image handler. Custom-handler failures degrade to
-cache misses. The disk budget does not limit a shared store; size Valkey and its eviction
-policy for the combined image and application cache workload. The adapter also caps each
-serialized Valkey entry at 16 MiB by default (`ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES`). Image buffers
-are base64-encoded in that entry, so the stored size exceeds the image byte count. Oversized
-entries are served without caching.
-
-For an external image optimization service, use Next's `images.loader: "custom"` and
-`images.loaderFile` to generate that service's URLs.
+When `VALKEY_URL` is present, optimized images store in Valkey (falling back to local disk otherwise). Custom `cacheHandler` implementations are supported if they handle Next's `IMAGE` entry type; failures degrade to misses. Valkey entries are capped at 16 MiB serialized (`ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES`, accounting for base64 overhead); oversized images are served uncached. For external image optimizers, use `images.loader: "custom"` and `images.loaderFile`.
 
 ## Middle cache for build assets
 
-Set `middleCache: { enabled: true }` in your adapter config to serve build assets through
-a Go sidecar. It works with every target and both container strategies. Middleware and
-proxy routing still run for every request, including cache hits, HEAD and conditional
-requests. The sidecar serves the resolved file and preserves the current request's
-response headers and cookies. Responses covered by middleware retain `Cache-Control:
-no-cache`, so an upstream CDN cannot skip middleware.
+Set `middleCache: { enabled: true }` to serve static build and `public/` files from an in-pod Go sidecar. Works with all targets and container strategies. Routing and middleware still run for every request (including cache hits, `HEAD`, and conditional requests); the sidecar serves the resolved file bytes while preserving per-request response headers, cookies, and middleware cache directives. An [upstream CDN](routing.md#adding-a-cdn) must still forward covered routes to the origin.
 
-The cache holds file bytes from `public/` and build-emitted static assets. It excludes
-prerenders, ISR/PPR, image optimization, dynamic responses and external proxy responses.
-Each pod caches at most 64 MiB and 4,096 files, with a 1 MiB limit per cached file. Larger
-files stream from disk. The sidecar admits at most 64 concurrent file responses and
-answers excess requests with an uncacheable 503. Cache entries belong to the pod's build;
-deploy and rollback switch the sidecar and app together through the existing Service.
-
-This option adds a Go process with a 128 MiB memory request and 256 MiB limit to each pool
-pod. It uses the same image as the pool, with a static Go binary compiled during the
-Docker build. The host does not need Go. Port 3000 remains the public pod port; the Node
-server listens on loopback port 3001. With compression enabled, Envoy owns port 3000
-and the middle cache listens on loopback port 3002. Readiness checks pass through both
-proxies to Node.
-Disable the option and rebuild to return to Node file serving. Local `emulate` continues
-to serve files through Node.
+- **Scope:** `public/` files and build-emitted static assets only (excludes prerenders, ISR/PPR, `/_next/image`, dynamic routes, and external proxies).
+- **Limits:** Per pod, up to 64 MiB total, 4,096 files, and 1 MiB per cached file (larger files stream from disk). Up to 64 concurrent file responses; excess requests receive an uncacheable `503`.
+- **Resources & ports:** Adds a Go container (`128Mi` request / `256Mi` limit) compiled inside the pool Docker build (the host does not need Go). Port `3000` remains the pod entrypoint; Node moves to loopback `3001` (with Envoy compression enabled, Envoy owns `3000` and middle cache listens on loopback `3002`). Readiness probes traverse the proxies to Node. Local `emulate` serves files directly from Node.
 
 ## Response compression
 
-The deployment adapter overrides Next's `compress` setting to `false`, including when
-the app sets it to `true`. Generated pool pods run a separate Envoy process for response
-compression by default, on every target including GKE. Set `compression: { enabled: false }`
-in the adapter config to omit this proxy when your own ingress handles compression.
-Next compression remains disabled.
+The adapter always sets Next's `compress: false` and runs a per-pod Envoy 1.38.3 sidecar (`100m` CPU / `64Mi` request, `1` CPU / `128Mi` limit, 2 workers) for response compression on every target. Set `compression: { enabled: false }` to omit the sidecar when your ingress handles compression (Next's built-in compression remains disabled).
 
-Envoy negotiates Brotli, Zstandard and gzip from `Accept-Encoding`, honors client quality
-values, and prefers Brotli for ties. It compresses HTML, RSC, JSON, JavaScript, CSS, XML,
-SVG and WebAssembly. Responses with a known length below 1 KiB remain uncompressed.
-SSE, partial-range responses, already encoded bodies and responses with `Cache-Control:
-no-transform` pass through unchanged. Compression adds `Vary: Accept-Encoding`, preserves
-cookies and weak ETags, and removes strong ETags when transforming the body.
+```mermaid
+flowchart LR
+  in["Incoming traffic + /readyz"] --> envoy["Envoy Compression Sidecar (:3000, Brotli/Zstd/gzip)"]
+  envoy -->|"127.0.0.1:3002 (middleCache on)"| mc["Go Middle Cache (:3002, 64 MiB static/public cache)"]
+  mc -->|"127.0.0.1:3001 (always runs routing + middleware)"| node["Node Pool Server (:3001)"]
+  envoy -.->|"127.0.0.1:3001 (middleCache off)"| node
+```
 
-Brotli and gzip flush incremental HTML/RSC chunks. Envoy 1.38.3's Zstandard compressor
-does not flush intermediate chunks, so the adapter skips Zstandard on responses without
-`Content-Length`. If negotiation selects Zstandard for such a response, Envoy sends it
-uncompressed. It never buffers a response to determine its length.
-
-The proxy preserves the request target, authority, forwarded headers and `Accept-Encoding`
-so middleware dispatch proofs remain valid. With the middle cache enabled, the response
-passes from Node through the asset cache and then through Envoy. The cache keeps original
-file bytes; compression does not cache response headers or skip middleware.
-
-Each pool pod gains a digest-pinned Envoy 1.38.3 container with two worker threads, a
-100m CPU and 64 MiB memory request, and limits of 1 CPU and 128 MiB. Port 3000 stays the
-public port and readiness checks traverse the proxy. Its shutdown hook waits for load
-balancer draining before draining active connections. Local `emulate` uses the same codecs
-in its existing front proxy.
+- Negotiates Brotli, Zstandard, and gzip via `Accept-Encoding` (preferring Brotli on ties) for HTML, RSC, JSON, JS, CSS, XML, SVG, and WebAssembly.
+- Skips bodies with known length < 1 KiB, SSE, partial-range responses, already-encoded bodies, and `Cache-Control: no-transform`. Adds `Vary: Accept-Encoding`, preserves cookies and weak ETags, and strips strong ETags when compressing.
+- Flushes incremental HTML/RSC chunks for Brotli and gzip. Because Envoy 1.38.3's Zstandard filter does not flush intermediate chunks, Zstandard is skipped when `Content-Length` is absent (sent uncompressed if negotiated, never buffered).
+- Preserves target, authority, forwarded headers, and `Accept-Encoding` so dispatch proofs remain valid. With `middleCache` enabled, responses flow Node -> middle cache -> Envoy. Port `3000` stays the pod entrypoint and readiness checks pass through Envoy. Local `emulate` uses the same codecs.
 
 ## Previous-build retention
 
@@ -348,65 +270,28 @@ in its existing front proxy.
 retention: { enabled: true, gracePeriodSeconds: 300 }
 ```
 
-Retention is disabled by default. Enable it in two successive builds to keep an open
-tab's previously unrequested immutable chunks and pending Server Actions usable across
-promotion and rollback. The adapter supplies a unique Next deployment ID when the app
-does not configure one. Ordinary navigation still follows Next's recovery onto the
-current build.
+Disabled by default. When enabled across two consecutive builds, keeps the immediately previous build reachable during `gracePeriodSeconds` (`1`–`3600`, default `300`) so already-open browser tabs can still load previously unrequested `/_next/static/immutable/` chunks and invoke pending Server Actions across deploy and rollback. The adapter supplies a unique `deploymentId` automatically if the app does not configure one.
 
-Only the immediately previous build is retained. Each of its pools keeps one replica,
-including its configured sidecars, with its HPA removed. After the serving deadline,
-a cluster CronJob scales those pools to zero and preserves their rollback resources.
-It checks once per minute; scheduling delays and the normal pod termination grace period
-can extend the time until the pods disappear. Rollback restores capacity and verifies
-readiness before moving traffic. Leave retention disabled to park the rollback target
-at zero immediately after cutover.
+```mermaid
+flowchart LR
+  tab["Open Tab (previous build)"] -->|"old immutable chunk or Next-Action"| cur["Current Build Pool (checks signed inventory)"]
+  cur -->|"forward without trusted verdict"| prev["Previous Build Standby (1 replica/pool, no HPA)"]
+  prev -->|"runs own middleware, Cache-Control: no-store"| cur
+  cur --> tab
+  cron["Cleanup CronJob (every 1m)"] -.->|"after deadline + 120s: scale to 0"| prev
+```
 
-The cleanup job uses the deployed default-pool image and a separate service account.
-Its namespace Role can read the release's deploy state, list Deployments, Services, and
-HPAs, and patch Deployment scale subresources. It cannot read Secrets or edit pod
-templates. The worker checks the release, build, serving selectors, deadline, and HPA
-ownership. Each scale-down requires the Deployment's observed UID and resource version
-to still match. Promotion and rollback renew that build's expiry marker before readiness,
-so cleanup cannot act on an older observation after the build is prepared to serve.
+- **Capacity and cleanup:** Retains one standby replica per pool (with its sidecars and without an HPA). After the signed serving deadline (+120s ConfigMap propagation allowance), a CronJob checking once per minute scales standby Deployments to zero while keeping rollback resources intact. Preparation markers carry a 1-hour recovery expiry so an interrupted cutover cannot leave forwarding open indefinitely.
+- **Cleanup RBAC and safety:** The cleanup CronJob runs the default-pool image under a dedicated ServiceAccount allowed to read deploy state, list Deployments/Services/HPAs, and patch `deployments/scale` on the parked build (no Secret read or pod-template edit permissions). Scale-down requires matching Deployment UID/resourceVersion, consistent selectors/state, and no owning HPA. Promotion and rollback renew expiry markers before readiness checks so cleanup cannot race a rollback.
+- **Forwarding scope:** Matches only build-inventoried `/_next/static/immutable/` paths and Server Action IDs (`Next-Action`). Requests forward to the retained build without a trusted middleware verdict so the old build runs its own middleware, and responses set `Cache-Control: no-store`. Mutable `public/` files, `/_next/image`, ordinary API POSTs, WebSockets, and non-hydrated form submissions are excluded. After expiry or eviction, normal current-build error handling applies; mutations are never automatically retried.
+- **Constraints:** Serialize deploys and rollbacks per release. Both builds must enable retention and share identical pool names (a pool topology change disables retention for that cutover and parks the outgoing build at zero). Inventories are capped at 200 KB per build (800 KB signed index). The retained build must remain compatible with shared databases and backing services during the grace window.
 
-Expiry markers have a one-hour recovery deadline during preparation. If the CLI exits
-after committing traffic but before finalizing retention, the job can still retire the
-standby later. It leaves capacity untouched when state or selectors disagree, API reads
-fail, or an HPA still controls the target. Recover an interrupted cutover or remove the
-outgoing HPA through a successful deploy/rollback before expecting cleanup in those cases.
+## Removed placeholder keys
 
-`gracePeriodSeconds` accepts integers from 1 to 3600 and defaults to 300. After successful
-cutover, the CLI publishes a signed serving deadline with an additional 120-second
-ConfigMap propagation allowance. A preparation record has a one-hour expiry so an
-interrupted promotion cannot leave public forwarding enabled indefinitely. A subsequent
-deployment can evict the older build before its deadline. After eviction or expiry,
-missing chunks and stale action IDs use the current build's normal error behavior;
-mutations are never automatically retried.
-
-The adapter matches only build-inventoried `/_next/static/immutable/` paths and Server
-Action IDs. It forwards the original request to the retained build without a trusted
-middleware verdict, so that build runs its own middleware and routing. Retained responses
-use `Cache-Control: no-store` to prevent them from populating the current build's CDN
-cache. Mutable public files, image optimization, ordinary API POSTs, and WebSocket
-connections are outside this policy. Non-hydrated form submissions without a
-`Next-Action` header are also outside it.
-
-Serialize deployments and rollbacks for a release. Both builds must have retention
-enabled and the same pool names. A topology change
-disables retention for that cutover and parks the previous build at zero replicas;
-retaining renamed pools requires additional NetworkPolicy support. Inventories are
-limited to 200 KB per build and the signed index to 800 KB. Deploy and rollback verify
-inventory signatures and wait for the index to reach ready pods before switching
-selectors. The old build must remain compatible with your shared data and services for
-the entire serving window.
-
-## Not yet implemented
-
-The old `imageOptimizer`, `skewProtection`, and top-level `routeExtension` keys were placeholders. They never changed emitted workloads and are no longer part of `K8sAdapterConfig`. Validation rejects them with a removal message instead of silently ignoring stale configuration. The implemented GKE routing timeout remains at `provider.gke.serviceExtensions.routeExtension.timeout` during the legacy migration window.
+The former `imageOptimizer`, `skewProtection`, and top-level `routeExtension` keys were never implemented and have been removed from `K8sAdapterConfig`. Validation rejects them with an error. The legacy GKE route-extension timeout remains at `provider.gke.serviceExtensions.routeExtension.timeout`.
 
 ## See also
 
-- [Targets](./targets.md) — cluster/exposure/routing composition
-- [Lifecycle](./lifecycle.md) — what deploy/rollback/destroy do with this config
-- [CI/CD](./ci-cd.md) — replicating the pipeline without the CLI
+- [Targets](./targets.md) — cluster, exposure, and routing composition
+- [Lifecycle](./lifecycle.md) — deploy, rollback, destroy, and doctor behavior
+- [CI/CD](./ci-cd.md) — running builds and deploys without the CLI
