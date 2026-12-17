@@ -15,20 +15,57 @@ record_failure(){
   # so a failed wrapper can be diagnosed even when Jest itself passed.
   printf '%s failed for %s\n' "$1" "$ns" >> "$dir/failed"
 }
+# A file may contain many sequential tests, each with its own timeout. The
+# deploy hook is exec'd directly by Next's worker. Track that worker across
+# the short-lived timeout/deploy processes, including PID reuse on Linux.
+worker_identity(){
+  local pid=$1 stat
+  [[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 ]] && kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -d /proc/self ]]; then
+    read -r stat < "/proc/$pid/stat" || return 1
+    # Skip pid and the parenthesized comm, which may itself contain spaces.
+    set -- ${stat##*) }
+    [[ $1 != Z && ${20} =~ ^[0-9]+$ ]] || return 1
+    printf '%s:%s' "$pid" "${20}"
+  else
+    printf '%s' "$pid"
+  fi
+}
+diagnose(){
+  # Pod messages, container logs and raw forwarding stderr can contain app
+  # data. Keep only status fields and known transport signals for this fixture.
+  {
+    printf 'phase=%s\n' "$1"
+    if [[ -f .adapter-forward.log ]]; then
+      tail -c 4096 .adapter-forward.log |
+        grep -Eio 'forwarding from|handling connection|connection refused|lost connection|error forwarding port|unexpected EOF|i/o timeout' |
+        tail -n 8 || true
+    fi
+    local get=("${KUBECTL:-kubectl}" --context=k3s-lab --namespace="$ns" --request-timeout=5s get)
+    "${get[@]}" pods -o 'custom-columns=NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,WAITING:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode' ||
+      echo "pod status unavailable"
+    "${get[@]}" events --field-selector=type=Warning -o 'custom-columns=KIND:.involvedObject.kind,NAME:.involvedObject.name,REASON:.reason,COUNT:.count' |
+      tail -n 12 || echo "events unavailable"
+  } > "$dir/$ns.diagnostics" 2>/dev/null || true
+}
 release(){
   owned || return 1
   rm -f "$dir/live/$ns"
+  if [[ -n ${1:-} ]]; then diagnose "$1"; fi
   cluster delete namespace --selector="$label=$K3S_SUITE_RUN" --field-selector="metadata.name=$ns" \
     --ignore-not-found --wait=false >&2 || { record_failure "namespace cleanup"; return 1; }
 }
 case "${1:-}" in
 deploy)
   [[ ! -e "$dir/stop" && ! -e "$marker" && -s "${ADAPTER_K8S_PREBUILT_TARBALL:?}" ]]
+  export K3S_WORKER_PID=$PPID
+  K3S_WORKER_ID=$(worker_identity "$PPID")
+  export K3S_WORKER_ID
   ns=$(printf '{"apiVersion":"v1","kind":"Namespace","metadata":{"generateName":"adapter-e2e-%s-","labels":{"%s":"%s"}}}' \
     "$K3S_SUITE_RUN" "$label" "$K3S_SUITE_RUN" | cluster create -f - -o 'jsonpath={.metadata.name}')
   [[ $ns =~ ^adapter-e2e-$K3S_SUITE_RUN-[a-z0-9]{5}$ ]] || exit 1
-  touch "$dir/live/$ns"
-  trap 'release' EXIT
+  printf '%s\n' "$(pwd -P)" > "$dir/live/$ns"
+  trap 'release deployment' EXIT
   trap 'exit 143' TERM HUP INT
   echo "$ns" > "$marker"
   export K3S_TEST_NAMESPACE="$ns"
@@ -50,6 +87,7 @@ cleanup)
   else
     # Upstream logs and ignores cleanup hook failures. Propagate independently.
     record_failure "traffic verification"
+    trap 'release traffic-verification' EXIT
     exit 1
   fi
   ;;
@@ -64,13 +102,21 @@ forward)
     wait "$pid" || true
     if [[ ! -e "$dir/stop" ]] && owned; then
       record_failure "port-forward"
-      release
+      release port-forward
     fi
   }
   trap stop TERM HUP INT EXIT
   # Never signal a PID from a file. This process owns the port-forward and
   # cleans up if a test worker disappears, even while other suites continue.
-  while [[ ! -e "$dir/stop" && $SECONDS -lt 620 ]] && owned && kill -0 "$pid" 2>/dev/null; do sleep 1; done
+  worker=${K3S_WORKER_PID:-$PPID}
+  identity=${K3S_WORKER_ID:-$(worker_identity "$worker")}
+  while [[ ! -e "$dir/stop" ]] && owned && kill -0 "$pid" 2>/dev/null; do
+    if ! current=$(worker_identity "$worker" 2>/dev/null) || [[ $current != "$identity" ]]; then
+      echo "Fixture worker exited" >&2
+      break
+    fi
+    sleep 1
+  done
   ;;
 *) exit 2 ;;
 esac

@@ -62,16 +62,25 @@ else
   forward=$!
   echo "$forward" > .adapter-server.pid
 fi
+reason="port-forward did not bind a local port"
 for _ in {1..90}; do
-  kill -0 "$forward" 2>/dev/null || break
+  kill -0 "$forward" 2>/dev/null || { reason="port-forward exited before readiness"; break; }
   port="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) .*/\1/p' .adapter-forward.log | head -1)"
-  if [[ -n "$port" ]] && curl --max-time 2 -sf "http://127.0.0.1:$port/healthz" >/dev/null; then
-    in_pod_namespace exec pool -c runtime -- node /config/stats.cjs snapshot || break
-    echo "http://localhost:$port"
-    exit 0
+  if [[ -n "$port" ]]; then
+    if status=$(curl --noproxy '*' --max-time 2 -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/healthz"); then
+      if [[ $status == 200 ]]; then
+        reason="Envoy stats snapshot failed after healthy /healthz"
+        in_pod_namespace exec pool -c runtime -- node /config/stats.cjs snapshot || break
+        echo "http://localhost:$port"
+        exit 0
+      fi
+      reason="/healthz returned HTTP $status"
+    else
+      reason="/healthz transport failed (curl $?)"
+    fi
   fi
   sleep .5
 done
 kill "$forward" 2>/dev/null || true
-echo "K3s Envoy listener did not become ready" >&2
+echo "K3s gateway readiness failed: $reason" | tee -a "$DEPLOY_LOG"
 exit 1

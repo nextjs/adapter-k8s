@@ -19,8 +19,43 @@ function install_fixture() (
   helm install "${chart_args[@]}" --post-renderer "$assets/helm.mjs"
 )
 
-function stage_replicas() {
-  local component="$1" context="$2" count="$3" names name
+# A dropped exec stream can leave a partial tree, or lose just the reply
+# after the init container has already published its success. Only a complete
+# extraction can be renamed into the runtime subPath. Never unpack over it.
+function upload_stage() {
+  local pod=$1 archive=$2 entry=$3 exit_code attempt
+  for attempt in 1 2; do
+    if in_pod_namespace exec -i "$pod" -c stage -- sh -ec '
+      if ! test -f "/stage/app/$1"; then
+        tmp=$(mktemp -d /stage/upload.XXXXXX)
+        cleanup(){ rm -rf -- "$tmp"; }
+        trap cleanup EXIT
+        tar -C "$tmp" -xzf -
+        test -f "$tmp/$1"
+        mv -T "$tmp" /stage/app
+      fi
+      touch /stage/ready
+    ' sh "$entry" < "$archive"; then
+      return 0
+    fi
+    sleep 2
+    # The stage init command exits successfully only after seeing /stage/ready.
+    exit_code=$(in_pod_namespace get "$pod" -o 'jsonpath={.status.initContainerStatuses[0].state.terminated.exitCode}') || return 1
+    if [[ $exit_code == 0 ]]; then return 0; fi
+    echo "Stage upload attempt $attempt failed for $pod" >&2
+    if [[ -n $exit_code ]]; then break; fi
+  done
+  return 1
+}
+
+function stage_replicas() (
+  local component="$1" context="$2" count="$3" names name archive entry=pool-server.cjs
+  if [[ $component == routing-service ]]; then entry=routing-service.cjs; fi
+  # Finish packing before starting the upload. A local tar error must never
+  # look like a successful deployment of a partially generated context.
+  archive=$(mktemp)
+  trap 'rm -f -- "$archive"' EXIT
+  tar -C "$context" -czf "$archive" .
   local selector="app.kubernetes.io/component=$component"
   for _ in {1..40}; do
     names="$(in_pod_namespace get pods -l "$selector" -o name)"
@@ -30,11 +65,10 @@ function stage_replicas() {
   [[ "$(printf '%s\n' "$names" | grep -c '^pod/')" == "$count" ]] || return 1
   for name in $names; do
     in_pod_namespace wait "$name" --for=jsonpath='{.status.initContainerStatuses[0].started}'=true --timeout=90s
-    tar -C "$context" -czf - . | in_pod_namespace exec -i "$name" -c stage -- \
-      sh -ec 'mkdir /stage/app && tar -C /stage/app -xzf - && touch /stage/ready'
+    upload_stage "$name" "$archive" "$entry"
   done
   in_pod_namespace wait pods -l "$selector" --for=condition=Ready --timeout=90s
-}
+)
 
 install_fixture >&2
 in_pod_namespace wait pod/pool --for=condition=Ready --timeout=90s >&2
