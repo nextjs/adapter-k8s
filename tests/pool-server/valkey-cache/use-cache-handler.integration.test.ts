@@ -390,6 +390,9 @@ describe.skipIf(!dockerAvailable && !serverBinary)("ValkeyCacheHandler (integrat
     });
 
     clock.t += 1000;
+    await writer.updateTags(["unrelated"], { expire: 300 });
+    const retained = await preparedGet(reader, "page", []);
+    expect(retained && (await readStream(retained.value))).toBe("shared");
     await writer.updateTags(["staged-tag"]);
     expect(await preparedGet(reader, "page", [])).toBeUndefined();
   });

@@ -42,6 +42,7 @@ interface StoredRead {
   meta: StoredMeta;
   localTimestamp: number;
   tagExpiresAt: number;
+  manifest: TagManifest;
   value: Buffer;
   freshness: Freshness;
 }
@@ -53,7 +54,28 @@ const VERSION_FIELDS = Array.from({ length: 128 }, (_, i) => String(i));
 function versionSlot(key: string): number {
   return createHash("sha256").update(key).digest()[0]! % VERSION_FIELDS.length;
 }
+// On an epoch change, recheck at most one bounded HMGET of locally relevant
+// fields, independent of both manifest cardinality and the number of local keys.
+const MAX_PREFLIGHT_TAGS = 256;
+const MAX_PREFLIGHT_TAG_BYTES = 64 * 1024;
+
+// The entry's tag order is fixed. Record only nonempty states and their indices.
+// Using the original server watermarks avoids comparing timestamps across clocks
+// and preserves unchanged future expirations without another clock sample.
+function tagSignature(tags: string[], manifest: TagManifest): string {
+  let hash: ReturnType<typeof createHash> | undefined;
+  tags.forEach((tag, i) => {
+    const state = manifest.get(tag);
+    if (state) {
+      hash ??= createHash("sha256");
+      hash.update(JSON.stringify([i, state.stale, state.expired, state.at]));
+    }
+  });
+  return hash?.digest("base64") ?? "";
+}
+
 interface LocalEntry {
+  tagSignature: string;
   slot: number;
   version: string | null;
   /** Earliest applicable tag expiry, translated to this replica's clock. */
@@ -227,7 +249,9 @@ export class ValkeyCacheHandler implements CacheHandler {
   private readonly localEntries = new Map<string, LocalEntry>();
   private versions: (string | null)[] = [];
   private localBytes = 0;
-  private manifestEpoch: string | undefined;
+  // A unique symbol fences in-flight reads and writes during local invalidation.
+  private manifestEpoch: string | symbol | undefined;
+  private updatingTags = 0;
   private backingAvailable = true;
   /** Per-key warm ownership tokens so a concurrent set() or invalidation supersedes only
    * matching keys, paired with `activeWarmCount` so deleted tokens still count toward the
@@ -258,7 +282,11 @@ export class ValkeyCacheHandler implements CacheHandler {
   }
 
   private localEntrySize(cacheKey: string, entry: LocalEntry): number {
-    let size = LOCAL_ENTRY_OVERHEAD_BYTES + Buffer.byteLength(cacheKey) + entry.value.byteLength;
+    let size =
+      LOCAL_ENTRY_OVERHEAD_BYTES +
+      Buffer.byteLength(cacheKey) +
+      entry.value.byteLength +
+      entry.tagSignature.length;
     for (const tag of entry.tags) size += Buffer.byteLength(tag) + 8;
     for (const tag of entry.verifiedSoftTags) size += Buffer.byteLength(tag) + 8;
     return size;
@@ -303,7 +331,7 @@ export class ValkeyCacheHandler implements CacheHandler {
     // A cache key can be reused with different implicit path tags. Never transfer one backing
     // read's tag verdict to another set: the new combination takes one safe miss and warms itself.
     if (softTags.some((tag) => !entry.verifiedSoftTags.includes(tag))) return undefined;
-    // New tag updates clear the front via the epoch. A previously scheduled expiry must also
+    // Epoch changes recheck locally verified tags. A previously scheduled expiry must also
     // be checked locally: time passing does not produce another tag update or epoch change.
     const now = this.now();
     const freshness = evaluateEntry({ ...entry, tags: [] }, EMPTY_MANIFEST, now);
@@ -358,11 +386,13 @@ export class ValkeyCacheHandler implements CacheHandler {
         ) {
           return;
         }
+        const verifiedSoftTags = capTags(softTags);
         this.putLocalEntry(cacheKey, {
+          tagSignature: tagSignature([...read.meta.tags, ...verifiedSoftTags], read.manifest),
           slot,
           version,
           tags: read.meta.tags,
-          verifiedSoftTags: capTags(softTags),
+          verifiedSoftTags,
           stale: read.meta.stale,
           timestamp: read.localTimestamp,
           tagExpiresAt: read.tagExpiresAt,
@@ -386,17 +416,42 @@ export class ValkeyCacheHandler implements CacheHandler {
       });
   }
 
+  private async recheckLocalTags(): Promise<(entry: LocalEntry) => boolean> {
+    // Prefer recently used entries if not all tags fit. Snapshot fields before
+    // awaiting Redis. Entries admitted while waiting must also prove coverage.
+    const checked = new Set<string>();
+    let bytes = 0;
+    for (const entry of Array.from(this.localEntries.values()).reverse()) {
+      for (const tag of [...entry.tags, ...entry.verifiedSoftTags]) {
+        if (checked.has(tag)) continue;
+        const size = Buffer.byteLength(tag);
+        if (checked.size >= MAX_PREFLIGHT_TAGS || bytes + size > MAX_PREFLIGHT_TAG_BYTES) continue;
+        bytes += size;
+        checked.add(tag);
+      }
+      if (checked.size >= MAX_PREFLIGHT_TAGS) break;
+    }
+    const manifest = await this.tagStates([...checked]);
+    return (entry) => {
+      const tags = [...entry.tags, ...entry.verifiedSoftTags];
+      return (
+        tags.every((tag) => checked.has(tag)) && tagSignature(tags, manifest) === entry.tagSignature
+      );
+    };
+  }
+
   /**
    * Refresh the shared tag manifest before entering Next's render boundary.
    *
    * Next invokes `CacheHandler.get()` while deciding staged-render ownership. Even a successful
    * network-backed read resolves too late and turns a static Cache Component into runtime data.
    * The pool awaits this method before any cache-dependent fast path. It reads the manifest epoch
-   * and a fixed-size snapshot of entry versions; `get` can then make the current request's decision from local state without
-   * I/O. Any tag update evicts the whole bounded front. The subsequent backing warm checks only
-   * the requested entry's explicit and implicit tags before admitting it to that front.
+   * and a fixed-size snapshot of entry versions. On a tag epoch change only entries with
+   * unchanged explicit and implicit tag states can survive. All checks precede staged reads.
    */
   async prepareForInvocation(): Promise<PreparedUseCacheRunner> {
+    const initial = this.manifestEpoch;
+    if (this.updatingTags) return this.runner(undefined);
     let preparedEpoch: string | undefined;
     try {
       const [[rawEpoch], versions] = await Promise.all([
@@ -407,15 +462,30 @@ export class ValkeyCacheHandler implements CacheHandler {
       if (!/^(?:0|[1-9]\d*)$/.test(epoch)) {
         throw new Error("invalid Valkey tag-manifest epoch");
       }
-      if (epoch !== this.manifestEpoch) {
-        this.clearLocalEntries();
+      const stillValid =
+        epoch !== initial && initial !== undefined && this.localEntries.size
+          ? await this.recheckLocalTags()
+          : undefined;
+      // Publish both snapshots together. A concurrent update, newer preflight,
+      // or outage must not let this request reinstate obsolete tag verdicts.
+      if (initial !== this.manifestEpoch) {
+        const sameSnapshot =
+          this.manifestEpoch === epoch &&
+          versions.every((version, i) => this.versions[i] === version);
+        return this.runner(sameSnapshot ? epoch : undefined);
       }
+      if (initial === undefined) this.clearLocalEntries();
+      else if (epoch !== initial) this.warming.clear();
       // Tag epochs do not change when a peer replaces an entry. Drop every
       // superseded value before render. Refill a small bounded batch here so
       // alternating replicas do not continually regenerate the same hot key.
       this.versions = versions;
       const refresh: [string, string[]][] = [];
       for (const [key, entry] of this.localEntries) {
+        if (stillValid && !stillValid(entry)) {
+          this.removeLocalEntry(key);
+          continue;
+        }
         if (entry.version === versions[entry.slot]) continue;
         this.removeLocalEntry(key);
         if (refresh.length < 8) refresh.push([key, entry.verifiedSoftTags]);
@@ -440,8 +510,12 @@ export class ValkeyCacheHandler implements CacheHandler {
         error,
       );
     }
+    return this.runner(preparedEpoch);
+  }
+
+  private runner(epoch: string | undefined): PreparedUseCacheRunner {
     const invocation: PreparedInvocation = {
-      epoch: preparedEpoch,
+      epoch,
       softTagsByCacheKey: new Map(),
     };
     return <T>(callback: () => T): T => this.preparedInvocations.run(invocation, callback);
@@ -470,6 +544,7 @@ export class ValkeyCacheHandler implements CacheHandler {
     }
     return {
       meta,
+      manifest,
       localTimestamp: clock.toLocal(meta.timestamp),
       tagExpiresAt: clock.toLocal(nextTagExpiration(meta.timestamp, manifest)),
       value,
@@ -649,6 +724,7 @@ export class ValkeyCacheHandler implements CacheHandler {
           this.pendingSets.get(cacheKey) === gate
         ) {
           this.putLocalEntry(cacheKey, {
+            tagSignature: tagSignature(tags, manifest),
             slot,
             version,
             tags: meta.tags,
@@ -718,11 +794,11 @@ export class ValkeyCacheHandler implements CacheHandler {
     // a real manifest field, and the EVAL argv must be bounded.
     const filtered = filterManifestTags(tags);
     if (filtered.length === 0) return;
-    // The cache-handler interface does not expose which implicit soft tags belong to a stored
-    // entry. Evicting the bounded front is the only sound immediate local invalidation; peers do
-    // the same on their next pre-invocation manifest refresh.
-    this.clearLocalEntries();
-    this.manifestEpoch = undefined;
+    // Immediately retire old invocations and in-flight warms. Keep admitted
+    // entries quarantined until preflight rechecks them, just as on peers.
+    this.updatingTags++;
+    this.warming.clear();
+    this.manifestEpoch = Symbol("tag update");
     try {
       const now = this.now();
       // Apply each tag's new state atomically with LAST-EVENT-WINS semantics: the server-side
@@ -752,6 +828,7 @@ export class ValkeyCacheHandler implements CacheHandler {
         warnOnClockSkewClamp(clamped);
       }
     } catch (error) {
+      this.clearLocalEntries();
       // Best-effort: a failed manifest write means a revalidation is missed, not a crash — but
       // it must be OBSERVABLE (M1): a Valkey outage here otherwise silently serves stale entries
       // indefinitely. Rate-limited so the outage doesn't emit one log line per request.
@@ -760,6 +837,8 @@ export class ValkeyCacheHandler implements CacheHandler {
         "[valkey-cache] updateTags failed to write the shared tag manifest; invalidation may be lost",
         error,
       );
+    } finally {
+      this.updatingTags--;
     }
   }
 
@@ -786,7 +865,7 @@ export class ValkeyCacheHandler implements CacheHandler {
 
   /**
    * Tag states for an unprepared consumer, read live from the shared Valkey manifest.
-   * Production requests instead refresh the full manifest in `prepareForInvocation`, before
+   * Production requests instead verify the local front in `prepareForInvocation`, before
    * entering Next's staged render, so their cache-handler callbacks never perform network I/O.
    */
   private async tagStates(tags: string[]): Promise<TagManifest> {

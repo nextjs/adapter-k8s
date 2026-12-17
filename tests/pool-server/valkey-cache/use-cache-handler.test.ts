@@ -589,6 +589,92 @@ describe("staged-render safe reads", () => {
     expect(await preparedGet(first, "k", [])).toBeUndefined();
   });
 
+  it.each(["same", "peer"])(
+    "keeps unrelated entries hot after a %s replica updates explicit and implicit tags",
+    async (writer) => {
+      const client = new FakeValkeyClient();
+      client.serverNow = 1000;
+      const opts = { client, buildId: "tag-scope", now: () => client.serverNow };
+      const h = new ValkeyCacheHandler(opts);
+      const updater = writer === "peer" ? new ValkeyCacheHandler(opts) : h;
+      const seed = await h.prepareForInvocation();
+      await seed(async () => {
+        for (const key of ["fr", "en", "us"]) {
+          await h.get(key, ["_N_T_/" + key]);
+          await h.set(key, Promise.resolve(makeEntry(key, { tags: [key] })));
+        }
+      });
+      client.serverNow++;
+      await updater.updateTags(["en"], { expire: 300 });
+      await updater.updateTags(["_N_T_/us"]);
+      const getall = vi.spyOn(client, "hgetallBuffer");
+      const run = await h.prepareForInvocation();
+      const hmget = vi.spyOn(client, "hmget");
+      const hit = await run(() => h.get("fr", ["_N_T_/fr"]));
+      expect(hit && (await readStream(hit.value))).toBe("fr");
+      expect(hmget).not.toHaveBeenCalled();
+      expect(getall).not.toHaveBeenCalled();
+      expect(await run(() => h.get("en", []))).toBeUndefined();
+      expect(await run(() => h.get("us", ["_N_T_/us"]))).toBeUndefined();
+      expect((await h.get("en", []))?.revalidate).toBe(-1);
+      expect(await h.get("us", ["_N_T_/us"])).toBeUndefined();
+    },
+  );
+
+  it("caps the changed-epoch tag read and evicts entries with unchecked fields", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const h = new ValkeyCacheHandler({ client, buildId: "bounded", now: () => client.serverNow });
+    const seed = await h.prepareForInvocation();
+    await seed(async () => {
+      await h.set(
+        "overflow",
+        Promise.resolve(
+          makeEntry("old", { tags: Array.from({ length: 256 }, (_, i) => String(i)) }),
+        ),
+      );
+      await h.set("hot", Promise.resolve(makeEntry("hot", { tags: ["recent"] })));
+    });
+    client.serverNow++;
+    await h.updateTags(["255"]);
+    client.hmgetCalls.length = 0;
+    const run = await h.prepareForInvocation();
+    expect(client.hmgetCalls.map((fields) => fields.length)).toEqual([1, 256]);
+    expect(await run(() => h.get("hot", []))).toBeDefined();
+    expect(await run(() => h.get("overflow", []))).toBeUndefined();
+  });
+
+  it("does not reuse an overlapping preflight with older entry versions at the same tag epoch", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const opts = { client, buildId: "overlap-preflight", now: () => client.serverNow };
+    const h = new ValkeyCacheHandler(opts);
+    const peer = new ValkeyCacheHandler(opts);
+    const seed = await h.prepareForInvocation();
+    await seed(() => h.set("k", Promise.resolve(makeEntry("old", { tags: ["kept"] }))));
+    await peer.updateTags(["other"]);
+    const read = client.hmget.bind(client);
+    const resume: (() => void)[] = [];
+    vi.spyOn(client, "hmget").mockImplementation(async (key, ...fields) => {
+      const values = await read(key, ...fields);
+      if (fields[0] === "kept" && resume.length < 2)
+        await new Promise<void>((resolve) => resume.push(resolve));
+      return values;
+    });
+    const older = h.prepareForInvocation();
+    await vi.waitFor(() => expect(resume).toHaveLength(1));
+    client.serverNow++;
+    await peer.set("k", Promise.resolve(makeEntry("new", { tags: ["kept"], timestamp: 1001 })));
+    const newer = h.prepareForInvocation();
+    await vi.waitFor(() => expect(resume).toHaveLength(2));
+    resume[0]!();
+    await older;
+    resume[1]!();
+    expect(await (await newer)(() => h.get("k", []))).toBeUndefined();
+    const hit = await preparedGet(h, "k", []);
+    expect(hit && (await readStream(hit.value))).toBe("new");
+  });
+
   it("keeps prepared mode scoped to one invocation", async () => {
     const client = new FakeValkeyClient();
     client.serverNow = 1000;
@@ -1286,6 +1372,8 @@ describe("scheduled tag expiry in the local front", () => {
       serverNow = 2000;
       await admit();
       serverNow = 10_999;
+      // Rechecking after an unrelated update preserves an existing future deadline.
+      await h.updateTags(["unrelated"]);
       // Hot reads still perform no Valkey I/O inside Next's staged render.
       const run = await h.prepareForInvocation();
       const hmget = vi.spyOn(client, "hmget");
