@@ -205,7 +205,9 @@ done
 echo "Topology:  ${NEXT_TEST_DEPLOY_SCRIPT_PATH}"
 
 runner=(node)
-if [[ "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "$ADAPTER_DIR/scripts/e2e-deploy.sh" ]] &&
+if [[ "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "$ADAPTER_DIR/scripts/e2e-deploy.sh" ||
+      ( ${K3S_TEST_CONTEXT:-} == k3s-lab && ${K3S_TEST_FIXTURE:-} == helm &&
+        -n ${K3S_SUITE_DIR:-} && "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "${K3S_SUITE_DIR:-}/deploy" ) ]] &&
     grep -q 'public async getRuntimeLogs' test/lib/next-modes/next-deploy.ts; then
   runner+=(--require "$SCRIPT_DIR/e2e-jest-runner.cjs")
 fi

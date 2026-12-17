@@ -122,6 +122,14 @@ export function prepareDeployment({ spec }) {
     },
   ];
   app.volumeMounts.push({ name: "app", mountPath: "/app", subPath: "app" });
+  // otel-span-end selects its instrumentation in register(), after the build.
+  // Pass only this fixture switch, never the deploy worker’s environment.
+  if (
+    process.env.ADAPTER_K8S_E2E_RUNTIME_LOGS === "1" &&
+    ["0", "1"].includes(process.env.ENABLE_OTEL)
+  ) {
+    app.env.push({ name: "ENABLE_OTEL", value: process.env.ENABLE_OTEL });
+  }
   if (routing) {
     single(
       app.env.filter((e) => e.name === "ROUTING_TRANSPORT"),

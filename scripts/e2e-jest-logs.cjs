@@ -8,6 +8,9 @@ beforeAll(() => {
   const { NextDeployInstance } = require(join(process.cwd(), "test/lib/next-modes/next-deploy"));
 
   NextDeployInstance.prototype.getRuntimeLogs = function (options) {
+    if (process.env.K3S_SUITE_RUN) {
+      return require("./e2e-runtime-k3s.cjs").readK3sRuntimeLogs(this.testDir, options);
+    }
     return readRuntimeLogs(this.testDir, options);
   };
 });
