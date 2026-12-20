@@ -1,33 +1,33 @@
 # Contributing
 
-The adapter is experimental and correctness-first. A change is ready when its failure behavior is bounded and tested. Throughput work comes later.
+This adapter prioritizes correctness and bounded failure behavior over throughput. A change is ready when its failure modes are explicitly handled and tested.
 
 ## Before editing
 
-Run the focused test for the module you plan to change. For a bug with a cheap local reproduction, add the failing regression test first. Preserve comments that name an upstream Next.js behavior or a past incident. They explain constraints that are otherwise easy to remove by accident.
+Run the focused test suite for the module you are changing. When fixing a bug with a local reproduction, add a failing regression test first. Keep existing code comments that document upstream Next.js behaviors or past incidents—they record constraints that are easy to break by accident.
 
-Use the existing target seams for Kubernetes integrations:
+Use the existing target interfaces for Kubernetes integrations:
 
-| Concern                                               | Interface                 | Examples                                               |
-| ----------------------------------------------------- | ------------------------- | ------------------------------------------------------ |
-| cluster access, identity, registry, network discovery | `defineClusterComponent`  | kubeconfig, GKE                                        |
-| incoming traffic and TLS attachment                   | `defineExposureComponent` | Gateway API, shared HTTPRoute, Ingress                 |
-| Next.js routing location                              | `defineRoutingComponent`  | portable origin, Envoy ext_proc, GKE traffic extension |
-| adapter-owned dependencies and policy objects         | `defineResourceComponent` | a future managed cache component                       |
+| Concern                                               | Interface                 | Examples                                                 |
+| ----------------------------------------------------- | ------------------------- | -------------------------------------------------------- |
+| Cluster access, identity, registry, network discovery | `defineClusterComponent`  | kubeconfig, GKE                                          |
+| Incoming traffic and TLS attachment                   | `defineExposureComponent` | Gateway API, shared HTTPRoute, Ingress                   |
+| Next.js routing location                              | `defineRoutingComponent`  | portable origin, Envoy `ext_proc`, GKE traffic extension |
+| Adapter-owned dependencies and policy objects         | `defineResourceComponent` | managed cache or policy components                       |
 
-Do not add another `provider` value. `provider.gke` and `provider.generic` are legacy inputs supported through 0.x. New cluster support must remain independent from registry, exposure, routing, and managed-resource choices. That is why adding AWS support later should not imply ECR, ALB, Route 53, or ElastiCache today.
+Do not add new `provider` keys. `provider.gke` and `provider.generic` are legacy inputs retained through 0.x. New cluster integrations must stay decoupled from registry, exposure, routing, and managed-resource choices (for example, adding EKS later should not assume ECR, ALB, Route 53, or ElastiCache).
 
-Managed cache support uses the existing `CacheProvisioning` operation. A cluster or resource component may contribute one concrete `cache` operation when `ctx.cache.kind === "managed"`; the compiler rejects missing or conflicting contributions and derives cleanup from the operation. Do not add `managedCache` to `ClusterBuildResult` or a cloud/provider enum to this seam.
+Managed cache provisioning uses the `CacheProvisioning` operation. A cluster or resource component may contribute one `cache` operation when `ctx.cache.kind === "managed"`; the compiler rejects missing or conflicting contributions and derives cleanup from the operation. Do not add `managedCache` fields to `ClusterBuildResult` or introduce a cloud/provider enum.
 
 ## Routing integrations
 
-Read [Writing a routing adapter](./docs/targets.md#writing-a-routing-adapter) before adding controller-specific code. Ingress support and native routing are different jobs. For example, ingress-nginx works today as `ingressExposure({ className: "nginx" })` with portable routing. It should only gain a native routing component if the controller has a real pre-origin hook that can preserve the adapter's dispatch and failure contracts.
+Read [Writing a routing adapter](./docs/targets.md#writing-a-routing-adapter) before adding controller-specific code. Exposure and native routing are separate layers: `ingress-nginx` works today via `ingressExposure({ className: "nginx" })` with portable routing, and should only get a native routing component if it offers a pre-origin hook that can uphold the adapter's dispatch and failure contracts.
 
-Keep controller-specific Kubernetes objects, API requirements, readiness checks, and diagnostics in the component that owns them. The target compiler must remain free of controller-name branches.
+Keep controller-specific Kubernetes objects, API requirements, readiness checks, and diagnostics inside the component that owns them. The target compiler must not branch on controller names.
 
 ## Required checks
 
-Run these before considering a change complete:
+Run these before finishing a change:
 
 ```bash
 npm test
@@ -35,8 +35,8 @@ npx tsc --noEmit
 npm run lint
 ```
 
-Run `npm run build` when exports, generated bundles, package types, or protobuf consumers change. Do not run the live GKE suite casually. The local e2e harness takes about 16 to 17 minutes with its default concurrency and a pinned Next.js ref.
+Run `npm run build` whenever exports, generated bundles, declaration types, or protobuf consumers change. Do not run the live GKE suite casually. The local e2e harness (`npm run test:e2e`) takes ~16–17 minutes with default concurrency (`NEXT_TEST_CONCURRENCY=4`) and a pinned Next.js ref.
 
-Every new routing adapter needs compiler tests plus live controller evidence. Record the tested Kubernetes, controller, CRD, and CNI versions in [docs/verification.md](./docs/verification.md). Include failure-policy, request-body, streaming, readiness, cleanup, and middleware-bypass checks.
+New routing adapters require compiler tests plus live controller verification. Record tested Kubernetes, controller, CRD, and CNI versions in [docs/verification.md](./docs/verification.md), covering failure policy, request bodies, streaming, readiness, cleanup, and middleware bypass prevention.
 
-Maintainer release steps are in [docs/releasing.md](./docs/releasing.md).
+Maintainer release steps are documented in [docs/releasing.md](./docs/releasing.md).

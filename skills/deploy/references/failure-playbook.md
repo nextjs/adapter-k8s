@@ -1,68 +1,66 @@
 # Failure Playbook
 
-Every deploy gate aborts BEFORE the pool cutover. On failure the CLI restores the ext_proc edge (routing manifest + routing image) to the previous build and prints edge status lines — read them: they say whether the edge revert itself succeeded. The previous build's pools never stopped serving, so the recovery move is almost always diagnose + re-run `npx adapter-k8s deploy`, not `rollback`.
+Every deploy readiness gate aborts before pool traffic switches and attempts to restore the routing tier (manifest + image) to the previous build. Check the printed edge-revert lines to verify restoration succeeded. Because the previous build's pools keep serving, the normal recovery is to fix the root cause and re-run `npx adapter-k8s deploy`, not `rollback`.
 
-## Gate-by-Gate Diagnosis
+## Gate-by-gate diagnosis
 
-| Failure message                                                    | What it means                                                                                                                                                                                                                                                                                                                                                                         | Do this                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Deployment <name> did not finish rolling out within <n>s`         | New pool pods never became Ready (image pull, crash loop, scheduling). `<n>` is 600s: pool Deployments are created fresh per build, so their pods come up in parallel and the budget is one pathological pod boot (150s startupProbe + readiness window + `minReadySeconds`) with headroom for the kubelet's serialized image pulls                                                   | `kubectl logs deployment/<name> -n <ns> --tail=40`; `kubectl describe pod` for pull/scheduling events; fix, re-run deploy. Pods **Pending** with `didn't match Pod's node affinity/selector` on every node = platform mismatch — the chart stamps `kubernetes.io/arch` from the build's target platform (default `linux/amd64`); rebuild with `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` for arm64 nodes |
-| `Routing service (...) did not become healthy within <n>s`         | The ext_proc edge image cannot roll out — a broken routing image would otherwise serve stale edge code silently. `<n>` is DERIVED from the routing tier's own live replica count x 285s (ready + `minReadySeconds` + the kubelet's 210s termination grace), floored at 600s and capped at 1800s: this is the one Deployment helm patches in place, so it surges one replica at a time | `kubectl logs -l app.kubernetes.io/component=routing-service -n <ns> --tail=40`                                                                                                                                                                                                                                                                                                                         |
-| `ext_proc registration job (...) did not complete` (GKE)           | The load-balancer traffic-extension Job failed; middleware may not be wired                                                                                                                                                                                                                                                                                                           | `kubectl logs job/<release>-route-ext-<digest> -n <ns>` (the exact job name is printed in the error)                                                                                                                                                                                                                                                                                                    |
-| `EnvoyExtensionPolicy (...) is not Accepted` (generic)             | Envoy Gateway rejected or never observed the policy                                                                                                                                                                                                                                                                                                                                   | `kubectl describe envoyextensionpolicy <release>-routing-extproc -n <ns>`. Common causes: the GatewayClass controller is not Envoy Gateway, or the target Gateway does not exist                                                                                                                                                                                                                        |
-| `Composition-plan readiness failed`                                | A target-contributed resource never reached its readiness condition                                                                                                                                                                                                                                                                                                                   | Run `npx adapter-k8s doctor` — it evaluates the same plan readiness checks with per-resource detail                                                                                                                                                                                                                                                                                                     |
-| `DEPLOY FAILED: New build did not become healthy within 2 minutes` | Pods exist but `/readyz` never went 200, or the capacity gate fell short                                                                                                                                                                                                                                                                                                              | See below                                                                                                                                                                                                                                                                                                                                                                                               |
+| Failure message                                                    | Cause                                                                                                                                                | Remediation                                                                                                                                                                                                                                                        |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Deployment <name> did not finish rolling out within <n>s`         | New pool pods did not become Ready within the 600s rollout window (crash loop, image pull error, or scheduling failure).                             | Inspect `kubectl logs deployment/<name> -n <ns> --tail=40` and `kubectl describe pod`. Pods `Pending` with `node(s) didn't match Pod's node affinity/selector` indicate a platform mismatch (rebuild with `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` on ARM nodes). |
+| `Routing service (...) did not become healthy within <n>s`         | The in-place routing Deployment rollout failed or timed out (budget is derived from live replica count x 285s, floored at 600s and capped at 1800s). | Inspect `kubectl logs -l app.kubernetes.io/component=routing-service -n <ns> --tail=40`.                                                                                                                                                                           |
+| `ext_proc registration job (...) did not complete` (GKE)           | The GKE traffic-extension registration Job failed.                                                                                                   | Inspect `kubectl logs job/<release>-route-ext-<digest> -n <ns>` (exact job name printed in error).                                                                                                                                                                 |
+| `EnvoyExtensionPolicy (...) is not Accepted` (Envoy Gateway)       | Envoy Gateway rejected or did not reconcile the policy.                                                                                              | Run `kubectl describe envoyextensionpolicy <release>-routing-extproc -n <ns>`. Check that the GatewayClass is Envoy-managed and the target Gateway/HTTPRoute exists.                                                                                               |
+| `Composition-plan readiness failed`                                | A target-contributed resource did not reach its declared readiness condition.                                                                        | Run `npx adapter-k8s doctor` to see per-resource readiness details.                                                                                                                                                                                                |
+| `DEPLOY FAILED: New build did not become healthy within 2 minutes` | Pods exist, but `/readyz` did not return 200 or ready count stayed below the outgoing build's live replica count.                                    | See the 2-minute health gate section below.                                                                                                                                                                                                                        |
 
-## The 2-Minute Health Gate
+## The 2-minute health gate
 
-The gate requires, per pool, at least as many Ready pods as the OUTGOING build was live-serving (floor of 1 for new pools). On failure the CLI prints:
+Each pool must reach at least as many Ready pods (answering `200` on `/readyz`) as the outgoing build was serving (minimum 1 for new pools). Failure output includes:
 
-- Per-pod phase, and the `/readyz` body — the body's `reason` field is the answer ("instrumentation register() failed", "route module /x failed to load").
-- `Capacity gate: ... <pool>: 2/6 ready` — this is not "pods are broken", it is "not ENOUGH pods yet". Usually cluster capacity or slow image pulls; check `kubectl get events -n <ns>` for scheduling pressure.
-- Error lines grepped from pod logs.
+- Per-pod phase and `/readyz` response body (`reason` explains startup failures such as `instrumentation register() failed` or `route module /x failed to load`).
+- `Capacity gate: ... <pool>: 2/6 ready`: pods are healthy, but too few have scheduled or finished pulling images. Check `kubectl get events -n <ns>` for scheduling pressure.
+- Error lines extracted from pod logs.
 
-Then run `npx adapter-k8s doctor` and `npx adapter-k8s tail`. If portable target access uses an
-unpinned current context, check `kubectl config current-context` first and pass `--yes` to `tail`.
+Follow up with `npx adapter-k8s doctor` and `npx adapter-k8s tail` (verify `kubectl config current-context` and add `--yes` for unpinned portable targets).
 
-Generic-target special case: pods that never become Ready on a node that joined the cluster AFTER the last deploy usually mean the strict NetworkPolicy's kubelet allowlist snapshot is stale — set `nodeCidrs` (the node subnet, e.g. `["10.0.0.0/16"]`) in the generic provider config and redeploy.
+**Autoscaled cluster caveat:** If pods fail readiness only on newly added nodes, the strict NetworkPolicy's kubelet allowlist snapshot is stale. Pin the node subnet CIDR in cluster network config (or `provider.generic.nodeCidrs`) and redeploy.
 
-## When to Rollback
+## When to roll back
 
-Rollback is for a build that PASSED every gate, cut over, and then turned out bad under real traffic (wrong behavior, runtime errors, bad release content).
+Use `rollback` only after a build passed every gate, switched traffic, and misbehaved under live traffic:
 
 ```bash
-npx adapter-k8s rollback        # scales the previous build up, reverts the routing
-                                # tier's image and manifest, patches selectors back
+npx adapter-k8s rollback
 ```
 
-- It is symmetric: running it again rolls forward. The CLI prints `✓ Rollback complete. Now serving build: <id>`.
-- Do NOT rollback after a failed deploy — nothing was cut over; the previous build is already serving.
-- Recovery takes the image from the live routing Deployment or its retained ReplicaSet history.
-  ConfigMap state cannot authorize a replacement image. Missing or conflicting history
-  stops recovery; a tag actually recorded in workload history is preserved with a warning.
-- If deploy warned `--allow-unretained-manifest` was used, rollback to that build is image-only (its routing manifest snapshot was not retained).
+- Scales the previous build back up, reverts the routing image and manifest snapshot together, and switches Service selectors back.
+- Symmetric: running `rollback` again rolls forward.
+- Do not run `rollback` after a failed `deploy`—traffic never moved.
+- Routing image recovery reads from the live routing Deployment or its retained ReplicaSets (ConfigMap state cannot authorize an image). Missing or conflicting history aborts recovery; legacy tags in workload history are preserved with a warning.
+- If the previous deploy used `--allow-unretained-manifest`, rollback to that build is image-only.
 
-## Why Never `helm rollback`
+## Why not `helm rollback`
 
-Helm revisions are snapshots of what `helm upgrade` applied — captured BEFORE the adapter's verified Service-selector cutover and before deploy state was committed. A raw `helm rollback`:
+Helm revisions capture pre-cutover state before verified Service selector switches and state commits. A raw `helm rollback`:
 
-- Does not restore adapter deploy state, the routing manifest ConfigMap lineage, pool capacity, or CDN invalidation state.
-- Can restore a PRE-cutover stable Service selector, pointing traffic at a build that never took traffic (or at zero pods).
-- On Helm 4 can conflict with HPA-owned Deployment replicas; `--force-conflicts` silences the conflict without making the result safe.
+- Leaves adapter deploy state, routing manifests, pool capacity, and CDN invalidation out of sync.
+- Can restore pre-cutover Service selectors pointing at scaled-to-zero pods.
+- Can conflict with HPA-owned `replicas` on Helm 4.
+- Can mismatch the routing image and mounted manifest, causing the routing pod to crashloop by design.
 
-The routing pod refuses to start on a manifest that does not match its own image — a mismatched Helm-level revert can therefore crash-loop the edge. `npx adapter-k8s rollback` is the only path that reverts image, manifest, capacity, and selectors together.
+Always use `npx adapter-k8s rollback`.
 
-## Escape-Hatch Flags
+## Escape-hatch flags
 
-Each trades a safety property for deployability. Use deliberately, never as a default.
+Use only deliberately, never as defaults:
 
-| Flag                          | Skips                                                               | Cost                                                                                       |
-| ----------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `--allow-no-network-policy`   | Abort when the cluster pod CIDR cannot be discovered                | Ships without the strict ingress NetworkPolicy posture                                     |
-| `--allow-mutable-tags`        | Abort when no registry digest can be resolved                       | Deploys unresolved images by mutable tag; a retag changes code on restart or scale-up      |
-| `--allow-unretained-manifest` | Abort when the outgoing build's routing manifest cannot be retained | Rollback to the outgoing build becomes image-only (recorded in state; `doctor` reports it) |
-| `--yes` / `-y`                | The unpinned-kubectl-context confirmation                           | You own verifying the context targets the intended cluster (CI)                            |
+| Flag                          | Bypasses                                                            | Trade-off                                                                          |
+| ----------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `--allow-no-network-policy`   | Abort when pod/node CIDRs cannot be discovered                      | Deploys without strict ingress NetworkPolicy isolation.                            |
+| `--allow-mutable-tags`        | Abort when a registry digest cannot be resolved                     | Deploys unresolved images by mutable tag (retags change code on restart/scale-up). |
+| `--allow-unretained-manifest` | Abort when the outgoing build's routing manifest cannot be retained | Rollback to that outgoing build becomes image-only (`doctor` warns).               |
+| `--yes` / `-y`                | Unpinned kubectl context confirmation prompt                        | You are responsible for verifying the active context (intended for CI).            |
 
-## Local Reproduction
+## Local reproduction
 
-`npx adapter-k8s emulate` runs the production request path (Envoy → routing service → pool server) on one machine — use it to separate "my app/middleware is broken" from "my cluster is broken" before burning deploy cycles. It runs `next build` itself (pass `--skip-build` to reuse a prior adapter-wired build); `--port` changes the local Envoy listener (default 8080).
+Run `npx adapter-k8s emulate` to test the full Envoy -> routing service -> pool path on one machine (`--skip-build` reuses the last adapter-wired build; `--port` changes the Envoy port from default `8080`).

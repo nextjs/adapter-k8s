@@ -1,6 +1,6 @@
 # @next-community/adapter-k8s
 
-Build and deploy Next.js applications as independently scalable Kubernetes pools. The adapter uses Next.js 16.3's `adapterPath` API to generate Helm charts, Dockerfiles, and routing manifests from the build output.
+Build and deploy Next.js applications as independently scalable Kubernetes pools. The adapter uses the Next.js `adapterPath` API to generate Helm charts, Dockerfiles, and routing manifests from the build output.
 
 ```bash
 npx adapter-k8s deploy
@@ -8,113 +8,78 @@ npx adapter-k8s deploy
 
 ## What it does
 
-At build time, the adapter analyzes your route structure and generates:
+At build time, the adapter analyzes your Next.js build output and generates:
 
-- **Pool servers** that invoke your handlers directly via `import()`—no `next start`
-- **A routing service** running `@next/routing` for middleware, rewrites, and redirects—attached to the data plane as an ext_proc extension when a native routing component is selected
-- **A Helm chart** with Deployments, Services, Gateway, HTTPRoute, and NetworkPolicies
-- **Dockerfiles** containing only the traced assets each pool needs
+- **Pool servers** that load and invoke route handlers directly via `import()` instead of running `next start`.
+- **A routing service** running `@next/routing` for middleware, rewrites, and redirects, attached to the load balancer or gateway as an `ext_proc` extension when using native routing.
+- **A Helm chart** containing Deployments, Services, Gateway or Ingress resources, HTTPRoutes, and NetworkPolicies.
+- **Dockerfiles** containing only the traced assets each pool needs (or a single shared image).
 
-At deploy time, the CLI builds and pushes images, then runs `helm upgrade` with zero-downtime blue/green cutover.
+At deploy time, the CLI builds and pushes images, resolves immutable registry digests, applies the Helm release, verifies readiness, and performs a blue/green Service selector cutover.
 
-Deployment targets are composed from independent cluster, exposure, and routing components—see [docs/targets.md](./docs/targets.md).
+Key capabilities:
 
-Contributor guidance for a new controller or routing integration is in [CONTRIBUTING.md](./CONTRIBUTING.md) and [Writing a routing adapter](./docs/targets.md#writing-a-routing-adapter).
+- **Composable targets:** Cluster access, traffic exposure, and Next.js routing are configured independently via `defineTarget`. See [docs/targets.md](./docs/targets.md).
+- **Distributed cache:** With Valkey or Redis configured, cache components, PPR, ISR, and `revalidateTag` / `revalidatePath` are shared across replicas. See [Distributed cache](./docs/configuration.md#distributed-cache-cache-components--ppr).
+- **Optional build-asset sidecar (`middleCache`):** Caches static build and `public/` file bytes in a per-pod Go sidecar after routing and middleware execute, preserving per-request headers and cookies. See [Middle cache for build assets](./docs/configuration.md#middle-cache-for-build-assets).
+- **CDN compatibility:** Works behind an upstream CDN when middleware-covered routes bypass shared caching. See [Adding a CDN](./docs/routing.md#adding-a-cdn).
 
-With a shared cache configured, verified cache-component, PPR, ISR, and partial-fallback paths
-share entries and propagate `revalidateTag` / `revalidatePath` across replicas. The pinned
-two-replica verification includes the upstream 60-case prerender matrix, shell upgrades, resume
-data, and cached-navigation fallback params; see [Distributed cache](./docs/configuration.md#distributed-cache-cache-components--ppr) and the exact [verification boundary](./docs/verification.md#known-coverage-gaps).
+## Status
 
-CDN and middleware behavior are coordinated so cached responses can never bypass middleware-protected routes—see [Architecture](#architecture) for how.
+This package is **not published to npm** and is **experimental**. APIs and generated manifests may change before 1.0.
 
-For assets covered by middleware, opt into `middleCache: { enabled: true }`. A Go sidecar
-caches and serves build-file bytes after each request passes routing and middleware,
-preserving that request's headers and cookies. See [middle cache configuration](./docs/configuration.md#middle-cache-for-build-assets).
+| Profile                         | Current evidence                                                                  | Boundary                                                                                              |
+| ------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Pool runtime                    | Upstream Next.js e2e suite on recorded Next refs                                  | Known failures and exact refs are listed in [docs/verification.md](./docs/verification.md).           |
+| GKE traffic extension           | Live multi-replica deploy, rollback, roll-forward, CDN, cache, and routing checks | GKE is the only cloud-provisioned profile today.                                                      |
+| Generic Envoy Gateway           | Live K3s and Scaleway/Cilium deployments at recorded versions                     | Other Gateway API controllers are not implied.                                                        |
+| Portable Gateway API or Ingress | Live K3s Gateway API deploy and rollback, plus schema and unit tests              | `ingress-nginx` works as an exposure with pool-local routing; its live controller matrix is untested. |
+
+AWS/EKS components are deferred. The target interfaces separate cluster access, registry, exposure, routing, and managed resources so future cloud targets can be added without modifying the pool runtime. Performance under sustained load has not been benchmarked.
+
+### When to use this instead of `output: "standalone"`
+
+Running `output: "standalone"` across multiple replicas is simpler if you do not need per-route pool isolation, shared cross-replica cache revalidation, or verified blue/green cutover. Use this adapter when you need:
+
+- Independently scaled route pools while `@next/routing` preserves Next.js middleware, rewrites, and redirects.
+- Shared Valkey/Redis state for cache entries and `revalidateTag` / `revalidatePath` propagation across replicas.
+- Blue/green cutover that verifies every pool and the routing tier before moving active Service selectors, with symmetric rollback and GitOps-safe resource retention.
+
+## Requirements
+
+- **Node.js:** Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22 and newer. Local `emulate` requires Node 24 because generated routing manifests use Node 24 inline regex modifier groups; emitted container images pin Node 24.
+- **Next.js:** Next.js >= 16.3.8 and < 17.0.0. Tested versions include 16.3.x starting at 16.3.8 and exactly 16.5.1 (development, fixtures, and `@next/routing` use 16.5.1). Other stable 16.x versions warn at build and startup; unsupported versions and unpinned prereleases error unless `ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT=1` is set in both build and runtime environments.
+- **Kubernetes:** >= 1.33 schema floor with the APIs required by your target components. Use an upstream-supported Kubernetes minor in production.
+- **Tools:** `kubectl`, Helm >= 3.2 (Helm 3 uses client-side upgrades; Helm 4 uses server-side apply), and a container runtime (`docker`, `podman`, or `nerdctl`).
+- **Target-specific:** [Envoy Gateway](https://gateway.envoyproxy.io/) only for `envoyNativeRouting()`; `gcloud` only for GKE targets.
+
+### Reserved paths
+
+`/healthz` (liveness) and `/readyz` (readiness and cutover gate) are reserved by the adapter. A route, static output, or `public/` file at either path fails the build. Use paths like `/health` or `/api/ready` instead.
 
 ## Choosing a routing mode
 
 | Mode                   | Where Next.js routing runs                              | When to use it                                              |
 | ---------------------- | ------------------------------------------------------- | ----------------------------------------------------------- |
-| `portableRouting()`    | In the origin pool                                      | Start here for standard Ingress or Gateway API.             |
+| `portableRouting()`    | In the origin pool                                      | Default for standard Ingress or Gateway API.                |
 | `envoyNativeRouting()` | In a routing service called by Envoy Gateway            | Scale middleware independently on an Envoy-managed Gateway. |
 | `gkeNativeRouting()`   | In a routing service called by the Google load balancer | Use a GKE Gateway with a Google Cloud traffic extension.    |
 
-Omit `routing` from `defineTarget` for portable routing. The compatibility
-presets `provider.generic` and `provider.gke` select Envoy native and GKE native,
-respectively. The [routing guide](./docs/routing.md) follows a rewrite through
-each mode and explains how the adapter handles a healthy app with an unhealthy
-middleware rollout.
+Omitting `routing` from `defineTarget` selects `portableRouting()`. The legacy presets `provider.generic` and `provider.gke` select Envoy native and GKE native respectively. See [docs/routing.md](./docs/routing.md) for request flows and rollout behavior.
 
-## Status
+## Quick start: existing Kubernetes cluster
 
-This package is **not published to npm** and remains **experimental**. APIs and generated infrastructure may change before the first release. Claims are scoped to recorded evidence:
-
-| Profile                         | Current evidence                                                                  | Boundary                                                                                                                          |
-| ------------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Pool runtime                    | Upstream Next.js e2e suite on the recorded Next ref                               | Known failures and the exact ref are listed in [verification](./docs/verification.md)                                             |
-| GKE traffic extension           | Live multi-replica deploy, rollback, roll-forward, CDN, cache, and routing checks | GKE is the only provisioned cloud profile today                                                                                   |
-| Generic Envoy Gateway           | Live k3s and Scaleway/Cilium deployments at the recorded versions                 | Other Gateway controllers are not implied                                                                                         |
-| Portable Gateway API or Ingress | Live K3s Gateway API deploy and rollback, plus schema and unit tests              | ingress-nginx is an exposure option with pool-local routing, not a native routing adapter; its live controller matrix is untested |
-
-AWS components are intentionally deferred. The target contract keeps cluster access, registry, exposure, routing, and managed resources separate so an eventual EKS integration can be added without changing the pool runtime; that seam is not an AWS support claim. Performance, load behavior, and published benchmarks remain unverified.
-
-### Why not `output: "standalone"` and three replicas?
-
-That remains the simpler choice for a single process when per-route scaling, shared revalidation,
-or adapter-managed rollout semantics are unnecessary. This adapter exists for a different contract:
-
-- Route classes can run in independently scaled pools while `@next/routing` preserves Next's
-  middleware, rewrite, redirect, and invocation decisions.
-- Shared Valkey state coordinates cache entries and tag/path revalidation across replicas;
-  middleware-covered responses are kept out of an upstream CDN cache so a cache hit cannot skip
-  the middleware boundary.
-- Cutover verifies every new pool and the routing tier before changing stable Service selectors.
-  Rollback restores pool capacity, routing image/manifest state, and the traffic pointer; the
-  GitOps path retains those rollback objects instead of letting Helm or a reconciler prune them.
-
-Those are the measured differences. Merely scaling the standalone server to three replicas is
-ordinary process redundancy, not the same cache, routing, and release protocol.
-
-## Requirements
-
-- Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22 and newer
-- Next.js >= 16.3.8 and < 17.0.0. The tested versions are 16.3.x from 16.3.8 onward and
-  16.5.1. Development, fixture builds and `@next/routing` use 16.5.1. Other stable 16.x
-  versions in the supported range warn at build time and pool startup. Versions outside
-  the accepted range and unpinned prereleases error by default. Set
-  `ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT=1` in the build and runtime environments to turn those
-  errors into warnings for compatibility testing. The pinned 16.3 canary used by upstream
-  conformance is an explicitly experimental verification lane, not part of the stable promise.
-- Kubernetes >= 1.33 with the APIs required by the selected target components. This is the
-  adapter's schema compatibility floor, not an upstream security-support promise; use a currently
-  maintained Kubernetes minor for production.
-- [Envoy Gateway](https://gateway.envoyproxy.io/) only when using `envoyNativeRouting`; `gcloud` only for GKE components
-- `kubectl` and Helm >= 3.2 in PATH, plus a container runtime—`docker`, `podman`, or `nerdctl`.
-  Helm 3 uses its client-side upgrade path; Helm 4 uses server-side apply.
-
-Emitted pool and routing-service images pin **Node 24**. The current `@next/routing` API exposes
-one case-sensitivity flag, while Next applies different defaults to custom and filesystem routes;
-the generated manifest uses Node 24 scoped regex modifiers to preserve that split exactly. Local
-`emulate` therefore also requires Node 24.
-
-### Reserved paths
-
-`/healthz` (liveness) and `/readyz` (readiness + blue/green cutover gate) belong to the platform. A route, static output, or `public/` file at either path fails the build—a static 200 at `/readyz` could promote a broken pod, and a failing route there would block every deploy. Use `/health` or `/api/ready` instead.
-
-## Quick start: an existing Kubernetes cluster
-
-This portable shape uses standard Kubernetes plus the exposure API selected in the target; it emits no cloud-specific API. Next.js routing executes in the application origin, so no Envoy CRD is emitted. The operator is still responsible for validating the chosen GatewayClass or Ingress controller, CNI enforcement, TLS, and streaming behavior.
+This setup uses standard Kubernetes resources and the exposure API you choose, with Next.js routing running in the origin pool. You remain responsible for validating your GatewayClass or Ingress controller's TLS, CNI policy enforcement, and streaming support.
 
 ### 1. Install
 
-> **Good to know:** the package is not yet published to npm. Until it ships, install from source:
->
-> ```bash
-> git clone https://github.com/nextjs/adapter-k8s && cd adapter-k8s
-> npm install && npm run build && npm link
-> cd ../your-app && npm link @next-community/adapter-k8s
-> ```
+Until the package is published to npm, install from source:
+
+```bash
+git clone https://github.com/nextjs/adapter-k8s && cd adapter-k8s
+npm install && npm run build && npm link
+cd ../your-app && npm link @next-community/adapter-k8s
+```
 
 Once published:
 
@@ -124,8 +89,7 @@ npm install @next-community/adapter-k8s
 
 ### 2. Configure the adapter
 
-Next.js 16.2 promoted adapters to the top-level `adapterPath` option. Configure that official
-surface directly:
+Configure the top-level Next.js `adapterPath` option in `next.config.mjs`:
 
 ```js
 // next.config.mjs
@@ -137,19 +101,15 @@ export default {
 };
 ```
 
-Or use Next's official zero-config deployment-platform environment variable. It must be exported
-where the build runs—your shell or CI job:
+Alternatively, export `NEXT_ADAPTER_PATH` in the shell or CI job that runs `next build`:
 
 ```bash
 export NEXT_ADAPTER_PATH=@next-community/adapter-k8s
 ```
 
-The configuration hook is top-level, not `experimental.adapterPath`. The adapter still depends on
-experimental `@next/routing`, which is one reason this package remains experimental. See the
-[Next.js adapter configuration](https://nextjs.org/docs/app/api-reference/adapters/configuration)
-and [`@next/routing` status](https://nextjs.org/docs/app/api-reference/adapters/routing-with-next-routing).
+See the [Next.js adapter configuration docs](https://nextjs.org/docs/app/api-reference/adapters/configuration) and [`@next/routing` status](https://nextjs.org/docs/app/api-reference/adapters/routing-with-next-routing).
 
-Then create `adapter.config.mjs`:
+Next, create `adapter.config.mjs`:
 
 ```js
 import {
@@ -176,7 +136,7 @@ export default createK8sAdapter({
       hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
       tlsSecretName: "app-tls",
       ingressSources: envoyGatewayIngressSources({
-        // Namespace containing the Envoy proxy pods (the default EG deployment namespace).
+        // Namespace containing the Envoy proxy pods.
         namespace: "envoy-gateway-system",
         // Must match <releaseName>-gateway and the release namespace.
         gateways: [{ name: "my-app-gateway", namespace: "default" }],
@@ -186,9 +146,9 @@ export default createK8sAdapter({
 });
 ```
 
-Use `ingressExposure({ className: "nginx", ... })` instead for an Ingress controller—Gateway API and Ingress are exposure choices, not providers. Every external exposure requires a non-empty `ingressSources` allowlist; for ingress-nginx, select its exact data-plane Helm instance label (for example `app.kubernetes.io/instance: external-ingress-nginx` in namespace `network`). `deploy` asks you to confirm the target cluster (`--yes` in CI) unless both the kubeconfig context (`access`, pinned above) and the cluster identity (`identity`) are pinned—see [cluster access and identity](./docs/targets.md#portable-gateway-api-or-ingress).
+Use `ingressExposure({ className: "nginx", ... })` for an Ingress controller. Every external exposure requires a non-empty `ingressSources` allowlist (for `ingress-nginx`, select its data-plane Helm instance label, such as `app.kubernetes.io/instance: external-ingress-nginx`). `deploy` prompts to confirm the target cluster (pass `--yes` in CI) unless both `access` and `identity` are pinned. See [docs/targets.md](./docs/targets.md#portable-gateway-api-or-ingress).
 
-**Already run a shared Gateway?** Most clusters terminate TLS, DNS, and tunnels once on a fleet-wide Gateway rather than per app. Use `httpRouteExposure` to attach to it instead of creating another one—the adapter then emits HTTPRoutes only, and TLS stays the Gateway owner's concern:
+**Attaching to a shared Gateway:** If your cluster already runs a shared Gateway that terminates TLS, use `httpRouteExposure` so the adapter emits only an `HTTPRoute`:
 
 ```js
 exposure: httpRouteExposure({
@@ -202,11 +162,11 @@ exposure: httpRouteExposure({
 }),
 ```
 
-If the images are in a private registry, add `imagePullSecrets: ["docker-regcred"]` at the top level—the Secret is yours to create; the adapter only references it.
+For private registries where nodes lack ambient pull credentials, add top-level `imagePullSecrets: ["docker-regcred"]`. You must create that Secret in the application namespace yourself.
 
 ### 3. Declare the registry
 
-The CLI reads the container registry and release identity from `.k8s-adapter/infrastructure.json`. For an existing cluster, create it by hand:
+For non-GKE clusters, create `.k8s-adapter/infrastructure.json` with your release identity and container registry:
 
 ```json
 {
@@ -216,7 +176,7 @@ The CLI reads the container registry and release identity from `.k8s-adapter/inf
 }
 ```
 
-The cluster's nodes must be able to pull from this registry.
+Cluster nodes must be able to pull from this registry.
 
 ### 4. Deploy
 
@@ -224,13 +184,11 @@ The cluster's nodes must be able to pull from this registry.
 npx adapter-k8s deploy
 ```
 
-This builds and pushes per-pool images plus the routing service when selected, runs the plan's preflight checks and `helm upgrade`, verifies the new pods and target resources are serving, and cuts traffic over blue/green.
-
-Full walkthrough, TLS and NetworkPolicy notes: [docs/targets.md](./docs/targets.md#portable-gateway-api-or-ingress).
+`deploy` builds and pushes pool images (plus the routing service when enabled), runs preflight checks and `helm upgrade`, verifies pod and target readiness, and cuts traffic over blue/green. See [docs/targets.md](./docs/targets.md#portable-gateway-api-or-ingress) for TLS, cert-manager, and NetworkPolicy details.
 
 ## Envoy Gateway: middleware at the edge
 
-When the selected GatewayClass is managed by [Envoy Gateway](https://gateway.envoyproxy.io/), add `envoyNativeRouting()` to run middleware, rewrites, and redirects at the gateway as an ext_proc callout instead of in the application origin:
+When using [Envoy Gateway](https://gateway.envoyproxy.io/), add `envoyNativeRouting()` to run middleware, rewrites, and redirects in the routing service via `ext_proc`:
 
 ```js
 target: defineTarget({
@@ -248,80 +206,73 @@ target: defineTarget({
 }),
 ```
 
-`deploy` verifies the `EnvoyExtensionPolicy` reports `Accepted=True` before cutting traffic. The in-cluster callout is plain h2c bounded by NetworkPolicy, so your CNI must actually enforce policy (verified on Cilium)—read [SECURITY.md](./SECURITY.md) before using this on a shared cluster. Full journey: [docs/targets.md](./docs/targets.md#envoy-gateway-native-routing).
+`deploy` verifies that `EnvoyExtensionPolicy` reports `Accepted=True` before cutover. Because the in-cluster callout uses plaintext `h2c` and does not authenticate callers, your CNI must enforce NetworkPolicies (verified on Cilium). Review [SECURITY.md](./SECURITY.md) before using this on a shared cluster.
 
-Verified against Envoy Gateway 1.5.4–1.8.3; `deploy` warns (never fails) outside that range. Upgrading Envoy Gateway across a minor needs its CRDs applied first—`helm upgrade` does not upgrade CRDs, and 1.8 crashloops without `ListenerSet` until they are.
-
-`httpRouteExposure` composes with this: when the shared Gateway is Envoy-managed, the extension policy targets the emitted HTTPRoute rather than the fleet's Gateway, so middleware runs at the edge without the adapter touching a shared object.
+Envoy Gateway 1.5.4–1.8.3 is live-verified; `deploy` warns outside that range. Upgrading Envoy Gateway across minors requires applying its CRDs before running `helm upgrade` (1.8+ requires the `ListenerSet` CRD). With `httpRouteExposure`, the extension policy targets the app's `HTTPRoute` rather than the shared Gateway. See [docs/targets.md](./docs/targets.md#envoy-gateway-native-routing).
 
 ## Managed GKE: provisioned infrastructure
 
-For GKE, `init` provisions everything and scaffolds the config:
+On GKE, `init` idempotently provisions the cluster, static IP, Artifact Registry repository, GCS bucket, IAM service accounts, and managed TLS certificate, then scaffolds `adapter.config.mjs` and `.k8s-adapter/infrastructure.json`:
 
 ```bash
 npx adapter-k8s init --project-id my-project --host app.example.com
 ```
 
-This idempotently provisions the cluster, static IP, Artifact Registry repo, GCS bucket, IAM service accounts, and managed TLS certificate. The GKE journey adds Cloud CDN with a Next.js-aware cache key and managed Memorystore-for-Valkey provisioning for the distributed cache. `gkeCluster()` supplies the same managed-cache operation to composed targets; `init` still scaffolds the legacy `provider.gke` shape because Cloud CDN has not moved to the composition contract yet. See [configuration](./docs/configuration.md#distributed-cache-cache-components--ppr) and the full [GKE journey](./docs/targets.md#managed-gke).
+The GKE path adds Cloud CDN with a Next.js-aware cache key and managed Memorystore-for-Valkey provisioning. `gkeCluster()` provides the same managed-cache provisioning to composed targets; `init` currently scaffolds the legacy `provider.gke` shape until Cloud CDN moves into the target composition API. See [docs/targets.md](./docs/targets.md#managed-gke).
 
 ## CLI commands
 
 | Command    | What it does                                                                                                                                        |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `init`     | Provision cloud infrastructure and scaffold config. `--project-id`, `--region`, `--host`, `--dry-run`                                               |
-| `deploy`   | Build, push, and deploy with blue/green cutover. `--skip-build`, `--skip-push`, `--dry-run`                                                         |
-| `emit`     | Render a committable GitOps bundle—no cluster contact at all. `--cutover`, `--secrets`, `--previous-bundle`. See [docs/gitops.md](./docs/gitops.md) |
-| `migrate`  | Annotate an existing release's retained set before pointing a pruning reconciler at it (GitOps prerequisite)                                        |
-| `rollback` | Return to the previous build—pools scale back up, the routing tier reverts, traffic cuts over. Symmetric: running it again rolls forward            |
-| `doctor`   | Health-check the whole stack: prerequisites, cloud resources, Kubernetes state, LB backend health, DNS + TLS                                        |
-| `emulate`  | Run the full request path locally: Envoy → routing service → pool server                                                                            |
-| `describe` | Live architecture diagram of your deployment with pod counts and revision tags                                                                      |
-| `tail`     | Stream color-coded logs from all workloads                                                                                                          |
-| `destroy`  | Tear down release-scoped resources; shared infrastructure (cluster, registry, certs) is kept and reported                                           |
+| `init`     | Provision GKE infrastructure and scaffold config (`--project-id`, `--region`, `--host`, `--dry-run`).                                               |
+| `deploy`   | Build, push, and deploy with blue/green cutover (`--skip-build`, `--skip-push`, `--dry-run`).                                                       |
+| `emit`     | Render a committable GitOps bundle with no cluster contact (`--cutover`, `--secrets`, `--previous-bundle`). See [docs/gitops.md](./docs/gitops.md). |
+| `migrate`  | Add prune-protection annotations to an existing imperative release before enabling a pruning GitOps reconciler.                                     |
+| `rollback` | Restore the previous build's pools, routing tier, and Service selectors. Symmetric: running it again rolls forward.                                 |
+| `doctor`   | Check prerequisites, cloud resources, Kubernetes state, load-balancer health, and DNS/TLS.                                                          |
+| `emulate`  | Run the full request path locally: Envoy -> routing service -> pool server.                                                                         |
+| `describe` | Print a live deployment overview with pod counts and revision tags.                                                                                 |
+| `tail`     | Stream color-coded logs from all release workloads.                                                                                                 |
+| `destroy`  | Delete release-scoped resources while preserving and reporting shared infrastructure (cluster, registry, managed certs).                            |
 
-Run `adapter-k8s --help` for the full flag list. Deploy, rollback, destroy, doctor, and state semantics are documented in [docs/lifecycle.md](./docs/lifecycle.md).
+Run `npx adapter-k8s --help` for the full flag list. Lifecycle and state details are in [docs/lifecycle.md](./docs/lifecycle.md).
 
 ## Architecture
 
-The diagram shows the native routing path when direct pool dispatch is available.
-See [routing modes](./docs/routing.md) for the origin path and fallbacks.
+The diagram below shows the request path for native routing (`envoyNativeRouting()` or `gkeNativeRouting()`). In portable mode (`portableRouting()`), there is no routing-service callout and `@next/routing` runs directly in the origin pool. See [docs/routing.md](./docs/routing.md) for per-mode flows and rollout fallbacks.
 
-> **Middleware runs behind the CDN, not in front of it.** No CDN runs your compute before its cache, so cache _hits_ are served without invoking middleware; the routing service runs on cache _misses_ on the way to origin. To keep this correct, middleware-covered routes are sent `Cache-Control: no-cache` so they are never cached ahead of the middleware that gates them. This constraint shapes the whole architecture and applies to every target.
+> **Upstream CDNs sit in front of all three routing modes.** The adapter does not deploy middleware to CDN edge workers. A fresh CDN cache hit bypasses the adapter completely. See [Adding a CDN](./docs/routing.md#adding-a-cdn) for cache bypass and key rules.
 
-```
-   Internet --> [CDN, optional] --> load balancer / gateway
-                                          |
-                                    cache miss
-                                          |
-                              +-----------v------------+
-                              |    Routing service     |   ext_proc callout
-                              |      @next/routing     |   (native routing targets)
-                              |  middleware / rewrites |
-                              |      / redirects       |
-                              +-----------+------------+
-                                          | sets x-upstream-pool
-                          HTTPRoute header routing on x-upstream-pool
-                                          |
-                                   +------v-------+
-                                   |   Cluster    |
-                                   |  +--------+  |
-                                   |  | Pool A |  |  (SSR)
-                                   |  +--------+  |
-                                   |  +--------+  |
-                                   |  | Pool B |  |  (API)
-                                   |  +--------+  |
-                                   +--------------+
+```mermaid
+flowchart LR
+  client["Client"] --> cdn["CDN (optional)"]
+  cdn -->|"fresh hit"| client
+  cdn -->|"miss, bypass, or revalidate"| gw["Load Balancer / Gateway"]
+
+  subgraph cluster["Kubernetes Cluster"]
+    rs["Routing Service (@next/routing)"]
+    poolA["Pool A (SSR)"]
+    poolB["Pool B (API)"]
+    cache[("Valkey / Redis (optional)")]
+    poolA -.->|"authenticated cross-pool proxy"| poolB
+    poolA <--> cache
+    poolB <--> cache
+  end
+
+  gw <-->|"ext_proc callout (native modes)"| rs
+  gw -->|"HTTPRoute (x-upstream-pool or origin)"| poolA
+  gw -->|"HTTPRoute (x-upstream-pool)"| poolB
 ```
 
-1. A request hits the CDN; a cache hit is served immediately.
-2. On a miss, the routing service runs `@next/routing`—middleware, rewrites, redirects—and sets `x-upstream-pool`. Static assets and middleware-free `public/` files skip the callout entirely.
-3. The Gateway forwards to the owning pool when possible. A request that reaches the origin can be forwarded to another pool. The receiving pool verifies the routing decision before using it. During a build mismatch, it can run the entire decision locally.
+1. Fresh CDN hits return from the CDN. Misses, bypasses, and revalidations continue to the gateway.
+2. In native routing modes, the gateway calls the routing service, which runs `@next/routing` and returns an immediate response, selects a pool via `x-upstream-pool` with a signed dispatch proof, or defers resolution to the pool.
+3. The gateway forwards to the owning pool when direct dispatch is enabled, or to the origin pool (which proxies cross-pool when needed). The receiving pool verifies the dispatch proof before trusting it and falls back to local resolution on mismatch.
 
-With the default portable routing there is no callout tier: Next.js routing executes in the application origin. With `envoyNativeRouting` the callout is hosted by an in-cluster Envoy gateway; on GKE it is hosted by the Google load balancer as a traffic extension—the routing service itself is byte-identical across both. Envoy dials plain h2c; GKE uses server-authenticated TLS. Neither transport authenticates the caller to the routing service, so both profiles retain a required NetworkPolicy boundary. Per-target diagrams: [docs/targets.md](./docs/targets.md).
+Between `envoyNativeRouting` and `gkeNativeRouting`, the routing-service image is identical; Envoy connects over in-cluster `h2c`, while GKE connects over server-authenticated TLS. Neither authenticates the caller, so NetworkPolicy isolation is required for both.
 
 ## Configuration
 
-Pools split routes across independently scaling groups; the full reference—route matching semantics, runtime environment, distributed cache, container strategy and runtimes, routing-service tuning, config variants—is in [docs/configuration.md](./docs/configuration.md).
+Routes can be split across independently scaled pools:
 
 ```js
 pools: {
@@ -331,126 +282,72 @@ pools: {
 },
 ```
 
-## Experimental WebSocket Route Handlers
+See [docs/configuration.md](./docs/configuration.md) for the full configuration reference: route matching, runtime environment variables, Valkey/Dragonfly cache, response compression, build-asset middle cache, previous-build retention, container strategies, and config variants.
 
-The pool runtime supports Next's generated Node.js `upgradeHandler` adapter contract—the same
-additive entrypoint consumed by adapter-vercel. This is transport support for the experimental
-Next.js WebSocket work; stable Next.js does not yet expose `NextResponse.upgrade()`.
+### Experimental WebSocket Route Handlers
 
-On a compatible Next.js branch, enable the experiment and keep the route dynamic:
+The pool runtime implements Next.js's generated Node.js `upgradeHandler` contract for experimental WebSocket Route Handlers (`experimental.webSocketRouteHandlers` / `NextResponse.upgrade()`), which is not yet in stable Next.js.
 
-```js
-// next.config.js
-export default {
-  experimental: { webSocketRouteHandlers: true },
-};
-```
+- Upgrades follow normal routing, middleware, rewrite, and cross-pool tunnelling paths; missing or non-App-Route targets return `404`, and plain HTTP requests return Next.js's `426 Upgrade Required` fallback.
+- Scope is limited to Node.js App Route handlers. External WebSocket rewrites are rejected to preserve SSRF controls.
+- Connections and topic subscriptions are process-local and are not migrated across deploys, scale-down, or node replacement. Draining pods give sockets a bounded drain window and normally send close code `1001`. See [Long-lived requests during cutover](./docs/lifecycle.md#long-lived-requests-during-cutover) and [verification coverage](./docs/verification.md#known-coverage-gaps).
 
-```ts
-// app/ws/route.ts
-import { NextResponse } from "next/server";
+## CI/CD and GitOps
 
-export const dynamic = "force-dynamic";
+**Manual CI/CD:** Everything the CLI does can be run with a container runtime, `helm`, and (on GKE) `gcloud`. See [docs/ci-cd.md](./docs/ci-cd.md) for pipeline steps, registry digest resolution, and manual blue/green cutover.
 
-export function GET() {
-  return NextResponse.upgrade({
-    open(peer) {
-      peer.send("connected");
-    },
-    message(peer, message) {
-      peer.send(message.rawData);
-    },
-  });
-}
-```
-
-Once a compatible Next build generates the entrypoint, an upgrade follows the ordinary routing
-path: trusted routing-extension results are reused, untrusted or incomplete results are resolved
-locally, middleware and rewrites apply exactly once, and a route assigned to another pool is
-tunnelled to its owning pool. A Route Handler can return an ordinary `Response` to reject the
-upgrade; missing, non-Node, non-App-Route, and HTTP-only outputs answer `404 Not Found`, matching
-Next's route-ownership contract. An ordinary HTTP request to a handler that returns
-`NextResponse.upgrade()` receives Next's sanitized `426 Upgrade Required` fallback.
-
-Current boundaries are deliberate:
-
-- Node.js App Route outputs only—Pages Router, Edge Runtime, and static export are unsupported.
-- External WebSocket rewrites are rejected instead of bypassing the HTTP proxy's SSRF protections.
-- Peers and topic subscriptions are process-local. Multiple replicas need application-level shared
-  pub/sub when messages must span pods.
-- Connections are not durable across deploys, rollbacks, HPA scale-down, node replacement, or load
-  balancer maintenance. Clients must reconnect, and should use a keepalive appropriate for their
-  ingress/load-balancer timeout. State continuity needs an application cursor/session token and
-  shared replay/pub-sub; a live connection cannot be transferred between pods.
-- During shutdown the pod gives established sockets a bounded drain window and normally sends
-  close code `1001` (going away). Cross-pool tunnels have a qualified mid-frame case documented in
-  the [deploy lifecycle](./docs/lifecycle.md#long-lived-requests-during-cutover).
-
-The same rollout contract covers finite response streams and SSE, including clean SSE EOF and
-`Last-Event-ID` replay guidance. See [deploy lifecycle](./docs/lifecycle.md#long-lived-requests-during-cutover).
-
-Treat this as an experimental compatibility surface until the Next.js API and its upstream e2e
-suite are published. Exposure components supplied by an operator must preserve HTTP/1.1 WebSocket
-upgrade semantics; the adapter cannot infer that property for an arbitrary GatewayClass or Ingress
-controller. See the exact [verification boundary](./docs/verification.md#known-coverage-gaps).
-
-## CI/CD
-
-The CLI is a convenience wrapper—everything it does can be done with a container runtime, `helm`, and (on GKE) `gcloud`. The chart is self-contained, including the load-balancer extension registration. See [docs/ci-cd.md](./docs/ci-cd.md) for the pipeline shape, the blue/green cutover commands, and known runtime requirements—including why image digests must be resolved from the registry, not the local daemon.
-
-## GitOps: Argo CD and Flux
-
-`deploy` needs cluster credentials and performs the traffic cutover itself. On GitOps clusters neither is available: CI has no kubeconfig, and a reconciler owns apply. `emit` renders the same build's artifacts as a committable bundle instead—digest-pinned values, secrets externalized or SOPS-encrypted, no cluster contact at any point:
+**GitOps (Argo CD and Flux):** `adapter-k8s emit` renders a committable bundle with digest-pinned values and externalized or SOPS-encrypted secrets without contacting the cluster:
 
 ```bash
 npx adapter-k8s emit --secrets sops        # or --secrets external (default)
-# → .k8s-adapter/gitops/ : chart/ values/ manifests/ secrets/ emit-metadata.json
+# Writes .k8s-adapter/gitops/ : chart/ values/ manifests/ secrets/ emit-metadata.json
 ```
 
-Commit the bundle; your reconciler applies it. Because a build's chart is an artifact of _that_ build, it is replaced wholesale on each emit—never edited in place, and never a target for Renovate or Flux image automation (the bundle ships a fence for both).
+Replace the bundle directory wholesale on each release and exclude it from Renovate and Flux image automation (a `renovate.json5` fence is included).
 
-> **Do not point an auto-syncing reconciler at a chart produced by `deploy`.** The chart holds the traffic pointer at its pre-cutover value by design, so drift correction repoints traffic onto a build that has been scaled to zero. Measured against real Argo CD: reverted in ~2.4 minutes, with the Application still reporting Synced. `emit --cutover job` is the answer—the promotion runs in-cluster, gated by the same checks the CLI runs.
+> **Warning:** Do not point an auto-syncing reconciler at a chart without Service selector ignore rules. The rendered chart points active Services at the pre-cutover build, so drift correction reverts traffic to a scaled-to-zero Deployment. Use `emit --cutover job` with the selector ignore rules in [docs/gitops.md](./docs/gitops.md).
 
-Run `migrate` once on any release that was previously deployed imperatively: it applies the prune-protection annotations that keep a reconciler from deleting the rollback target. The copy-ready Flux `GitRepository`/`HelmRelease` recipe, ignore rules, and the evidence behind all of this are in [docs/gitops.md](./docs/gitops.md) and [plans/gitops-deployment-strategies.md](./plans/gitops-deployment-strategies.md).
+For releases previously deployed with `adapter-k8s deploy`, run `npx adapter-k8s migrate` once before enabling a pruning reconciler so previous-build rollback objects are annotated against pruning. See [docs/gitops.md](./docs/gitops.md) for the Flux recipe, SOPS setup, and reconciler rules (and [plans/gitops-deployment-strategies.md](./plans/gitops-deployment-strategies.md) for the underlying design notes).
 
 ## Security
 
-Defaults, in brief—the full model is in [SECURITY.md](./SECURITY.md):
+Summary of defaults (full threat model in [SECURITY.md](./SECURITY.md)):
 
-- Workloads run non-root with read-only filesystems, dropped capabilities, and no service-account tokens.
-- NetworkPolicies apply a strict ingress allowlist (load-balancer ranges, kubelet probes, sibling pools) discovered at deploy time; a deploy that can't establish isolation aborts rather than shipping without it.
-- Internal dispatch headers between the routing tier and pools are authenticated with a per-request HMAC proof derived from a per-build shared secret that is delivered only via Kubernetes Secrets and never sent on the wire; the proof binds the method, target, authority, scheme witness, dispatch header set and middleware-matcher inputs, and dispatch headers without a valid proof are stripped.
-- **Known limit:** the routing-service callout still authenticates no callers, so NetworkPolicy remains a **required** part of the boundary—anything that can reach the routing tier can have a request of its own choosing resolved and signed, even though it can no longer read a replayable credential off the port. mTLS caller authentication is planned. Read the [threat model](./SECURITY.md#threat-model-in-one-paragraph) before using in-cluster native routing in a shared or hostile cluster.
-- New deployments and modern rollback state pin the routing tier to immutable image digests. State written before digest recording falls back to the build tag with a warning—see [SECURITY.md](./SECURITY.md#image-provenance). Secrets never touch command lines, logs, or git.
-- Cloud IAM is split into a minimally-scoped in-cluster identity and a push-capable CLI identity that no pod can assume.
-
-## Documentation
-
-- [Routing modes](./docs/routing.md) — portable, Envoy native and GKE native, including behavior during deployments
-- [docs/targets.md](./docs/targets.md) — the target model, the three journeys in full, custom components, legacy providers
-- [docs/configuration.md](./docs/configuration.md) — full config reference
-- [docs/lifecycle.md](./docs/lifecycle.md) — deploy, blue/green, rollback, destroy, doctor, state
-- [docs/verification.md](./docs/verification.md) — what is verified, and how
-- [docs/ci-cd.md](./docs/ci-cd.md) — running the pipeline without the CLI
-- [docs/gitops.md](./docs/gitops.md) — `adapter-k8s emit`: committable GitOps bundles, and the reconciler hazards to know first
-- [SECURITY.md](./SECURITY.md) — the security model
+- Containers run non-root with read-only root filesystems, dropped capabilities, seccomp `RuntimeDefault`, and no mounted service-account tokens.
+- Default-deny ingress NetworkPolicies allow only load-balancer/gateway sources, kubelet probes, and sibling pool pods. `deploy` aborts if isolation cannot be established.
+- Routing-to-pool and cross-pool dispatch headers are authenticated with a per-request HMAC proof derived from a per-build Kubernetes Secret. Untrusted dispatch headers are stripped.
+- **Known limit:** The routing-service callout does not authenticate callers yet, so NetworkPolicy enforcement is required to prevent unauthorized pods from obtaining signed routing verdicts. Review the [threat model](./SECURITY.md#threat-model-in-one-paragraph) before running native routing on a shared cluster.
+- Images are pinned to immutable registry `@sha256:` digests. Rollback reads routing image digests from live workload history rather than mutable ConfigMap metadata. See [Image provenance](./SECURITY.md#image-provenance).
+- GKE IAM splits permissions between a minimally scoped in-cluster identity (`<release>-deploy`) and a non-pod-assumable CLI identity (`<release>-cli`).
 
 ## Agent skills
 
-The package ships [Agent Skills](https://agentskills.io) in [`skills/`](./skills) — versioned with the CLI so agents use instructions that match the installed adapter. Skills inside `node_modules` are not activated automatically by most agents. After installing the package, either run [`npx skills-npm setup`](https://github.com/antfu/skills-npm) once to discover and symlink package skills, or explicitly tell the agent to read `node_modules/@next-community/adapter-k8s/skills/configure/SKILL.md` (then `deploy/SKILL.md` for the deployment step):
+The package ships [Agent Skills](https://agentskills.io) in [`skills/`](./skills):
 
-- **configure** — inspects the cluster access you already have (kubeconfig context, GatewayClasses, IngressClasses, registry credentials) and writes a working `adapter.config.mjs`, asking only for what it cannot discover
-- **deploy** — walks a deploy end to end and interprets each blue/green readiness gate, with a failure playbook
-- **troubleshoot** — doctor-first symptom decision tree for a deployed release
+- **configure** — inspects existing cluster access, GatewayClasses, IngressClasses, and registry hints, then writes and validates `adapter.config.mjs`.
+- **deploy** — walks through deployment, readiness gates, GitOps cluster PRs, and failure diagnosis.
+- **troubleshoot** — runs `doctor` first and routes symptoms to concrete fixes.
 
-A deterministic first prompt is: "Read `node_modules/@next-community/adapter-k8s/skills/configure/SKILL.md`, inspect this project and my cluster read-only, and prepare an application-only PR without deploying." After that PR is reviewed, point the agent at `skills/deploy/SKILL.md`, name the cluster-repository and kubeconfig paths, and authorize a second cluster PR without authorizing merge or live mutation. See the [two-PR agent workflow](./docs/gitops.md#two-pr-agent-onboarding).
+Most coding agents do not auto-load skills from `node_modules`. After installing, either symlink them with [`npx skills-npm setup`](https://github.com/antfu/skills-npm) or point your agent directly at `node_modules/@next-community/adapter-k8s/skills/configure/SKILL.md` (and `deploy/SKILL.md` for deployment). See the [two-PR agent workflow](./docs/gitops.md#two-pr-agent-onboarding) for split app/cluster repositories.
+
+## Documentation
+
+- [docs/routing.md](./docs/routing.md) — routing modes, CDN integration, and rollout behavior
+- [docs/targets.md](./docs/targets.md) — target composition, shared Gateways, Envoy Gateway, GKE, and custom components
+- [docs/configuration.md](./docs/configuration.md) — full configuration and environment-variable reference
+- [docs/lifecycle.md](./docs/lifecycle.md) — deploy, blue/green cutover, rollback, destroy, doctor, and state
+- [docs/ci-cd.md](./docs/ci-cd.md) — running deployments in CI without the CLI
+- [docs/gitops.md](./docs/gitops.md) — `adapter-k8s emit`, cutover Jobs, Flux recipes, and reconciler hazards
+- [docs/verification.md](./docs/verification.md) — verification ledger, test layers, and known coverage gaps
+- [SECURITY.md](./SECURITY.md) — security model and known limits
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — contributor guidelines and [writing a routing adapter](./docs/targets.md#writing-a-routing-adapter)
 
 ## Roadmap
 
 - Skew protection (versioned routing for zero-mismatch deploys)
 - mTLS caller authentication on the routing callout
-- Additional exposure/routing presets; AWS components are deferred until after the first release
-- Operational hardening: connection pooling, routing-service tuning, published benchmarks
+- Additional exposure/routing presets; AWS/EKS components after 1.0
+- Operational hardening: connection pooling, routing-service tuning, and load benchmarks
 
 ## License
 
