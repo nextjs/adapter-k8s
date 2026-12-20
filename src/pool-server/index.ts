@@ -1096,7 +1096,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     | null = null;
   const lookupEdgeFunction = createEdgeFunctionLookup(middlewareManifest.functions);
   const edgeFunctionForOutput = (name: string) => {
-    for (const candidate of [name, ...rscParentCandidates(name, getRscConfig(routingManifest))]) {
+    const rscConfig = getRscConfig(routingManifest);
+    const candidates = [name, ...rscParentCandidates(name, rscConfig)];
+    const configuredBasePath = routingManifest.basePath ?? "";
+    if (
+      configuredBasePath &&
+      (name === configuredBasePath || name.startsWith(`${configuredBasePath}/`))
+    ) {
+      const stripped = name.slice(configuredBasePath.length) || "/";
+      candidates.push(stripped, ...rscParentCandidates(stripped, rscConfig));
+    }
+    for (const candidate of candidates) {
       const base = candidate === "/" ? "" : candidate;
       const entry =
         lookupEdgeFunction(candidate) ??

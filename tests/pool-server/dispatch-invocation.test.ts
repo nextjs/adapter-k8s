@@ -1972,3 +1972,129 @@ describe("pages-router fallback first-MISS cache-control (survey Tier 3 #22)", (
     expect(res._headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
   });
 });
+
+describe("edge runtime /_not-found dispatch", () => {
+  it("invokes edgeRouteRunner with forced 404 status when /_not-found is an edge output", async () => {
+    const loadSpy = vi.fn(() => {
+      throw new Error("Node handlerLoader.load must not be called for edge /_not-found");
+    });
+    const edgeRouteRunner = vi.fn(async () => ({
+      response: new Response("<h1>Edge Custom 404</h1>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8", "x-edge-nf": "1" },
+      }),
+      waitUntil: Promise.resolve(),
+    }));
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        has: (id: string) => id === "/_not-found",
+        get: (id: string) =>
+          id === "/_not-found"
+            ? { filePath: ".next/server/edge/not-found.js", type: "APP_PAGE", runtime: "edge" }
+            : undefined,
+        load: loadSpy,
+        listOutputIds: () => ["/_not-found"],
+      } as any,
+      poolName: "default",
+      buildId: "edge-nf-build",
+      staticAssets: [],
+      edgeRouteRunner,
+    });
+
+    const res = mockRes();
+    await dispatcher.dispatch(mockReq("/random-content"), res, { kind: "not-found" });
+
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(edgeRouteRunner).toHaveBeenCalledTimes(1);
+    expect((edgeRouteRunner.mock.calls[0] as any[])[0].name).toBe("/_not-found");
+    expect(res._status).toBe(404);
+    expect(res._headers["x-edge-nf"]).toBe("1");
+    expect(res._body).toBe("<h1>Edge Custom 404</h1>");
+  });
+
+  it("falls back to plain-text 404 when edgeRouteRunner rejects before sending headers", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const edgeRouteRunner = vi.fn(async () => {
+        throw new Error("edge sandbox failed");
+      });
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          has: (id: string) => id === "/_not-found",
+          get: (id: string) =>
+            id === "/_not-found"
+              ? { filePath: ".next/server/edge/not-found.js", type: "APP_PAGE", runtime: "edge" }
+              : undefined,
+          load: vi.fn(),
+          listOutputIds: () => ["/_not-found"],
+        } as any,
+        poolName: "default",
+        buildId: "edge-nf-build",
+        staticAssets: [],
+        edgeRouteRunner,
+      });
+
+      const res = mockRes();
+      await dispatcher.dispatch(mockReq("/missing"), res, { kind: "not-found" });
+
+      expect(res._status).toBe(404);
+      expect(res._body).toBe("Not Found");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("prerendered APP_ROUTE non-read methods (auto-implemented OPTIONS)", () => {
+  for (const mode of [
+    { label: "emulatePlatformCache", opts: { emulatePlatformCache: true } },
+    { label: "incrementalCacheShared", opts: { incrementalCacheShared: true } },
+  ]) {
+    it(`keeps OPTIONS in minimalMode:true while keeping GET/HEAD non-minimal (${mode.label})`, async () => {
+      const calls: Array<{ minimalMode?: boolean; method?: string }> = [];
+      const invoker = vi.fn(async (params: any) => {
+        calls.push({ minimalMode: params.minimalMode, method: params.req.method });
+        params.res.writeHead(params.req.method === "OPTIONS" ? 204 : 200, {
+          allow: "GET, HEAD, OPTIONS",
+        });
+        params.res.end();
+      });
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/options-auto-implemented", vi.fn(), "APP_ROUTE") as any,
+        poolName: "default",
+        buildId: "app-route-options-build",
+        staticAssets: [
+          {
+            pathname: "/options-auto-implemented",
+            filePath: ".next/server/app/options-auto-implemented.body",
+            contentType: "text/plain",
+            prerender: true,
+            ppr: false,
+            revalidate: false,
+          } as any,
+        ],
+        localHandlerInvoker: invoker as any,
+        ...mode.opts,
+      });
+
+      const optRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/options-auto-implemented", {}, "OPTIONS"),
+        optRes,
+        routeResolution({ pool: "default", matchedPathname: "/options-auto-implemented" }),
+      );
+      expect(optRes._status).toBe(204);
+      expect(calls[0]).toEqual({ minimalMode: true, method: "OPTIONS" });
+
+      if (mode.label === "emulatePlatformCache") {
+        const getRes = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/options-auto-implemented", {}, "GET"),
+          getRes,
+          routeResolution({ pool: "default", matchedPathname: "/options-auto-implemented" }),
+        );
+        expect(calls[1]).toEqual({ minimalMode: false, method: "GET" });
+      }
+    });
+  }
+});

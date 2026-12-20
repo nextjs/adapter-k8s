@@ -367,22 +367,25 @@ const FALLBACK_BLOCKING_BOT_UA_RE =
 // array [name1, value1, name2, value2] (the request.rawHeaders layout). The array
 // forms never enter an Object.keys loop usefully (it yields indices), which silently
 // dropped middleware headers — normalize arrays to tuples and merge pairwise.
-// Set-Cookie is APPENDED (both the serve site's and middleware's cookies must
-// survive); any other resolved header REPLACES the serve site's value, because
-// next.config headers() and explicit middleware response headers are the final
-// public response policy in Next's router-server — adapter defaults (including
-// static/public cache-control) must not silently win over that app-owned value.
-// Name comparison is case-insensitive (Node and Web Headers normalize differently).
+// Set-Cookie and Link are COMBINED (both the serve site's and middleware's cookies and
+// Link headers — e.g. proxy hreflang links + next/font/local preload links — must survive);
+// any other resolved header REPLACES the serve site's value, because next.config headers()
+// and explicit middleware response headers are the final public response policy in Next's
+// router-server — adapter defaults (including static/public cache-control) must not silently
+// win over that app-owned value. Name comparison is case-insensitive (Node and Web Headers
+// normalize differently).
 export function mergeResolvedHeadersIntoHeadersArg(
   resolvedHeaders: Headers,
   headersArg: unknown,
   stagedSetCookies?: readonly string[],
+  stagedLinks?: readonly string[],
 ): unknown {
   if (headersArg === undefined || headersArg === null) return headersArg;
 
   const resolvedSetCookies = resolvedHeaders
     .getSetCookie()
     .flatMap((maybeCompoundCookie) => splitCookiesString(maybeCompoundCookie));
+  const resolvedLink = resolvedHeaders.get("link");
 
   if (Array.isArray(headersArg)) {
     const pairs: [string, unknown][] = [];
@@ -397,11 +400,29 @@ export function mergeResolvedHeadersIntoHeadersArg(
       }
     }
     for (const [key, value] of resolvedHeaders.entries()) {
-      if (key.toLowerCase() === "set-cookie") continue;
+      const lower = key.toLowerCase();
+      if (lower === "set-cookie" || lower === "link") continue;
       for (let i = pairs.length - 1; i >= 0; i--) {
-        if (pairs[i]![0].toLowerCase() === key.toLowerCase()) pairs.splice(i, 1);
+        if (pairs[i]![0].toLowerCase() === lower) pairs.splice(i, 1);
       }
       pairs.push([key, value]);
+    }
+    if (resolvedLink !== null) {
+      const existingLinks: unknown[] = [];
+      for (let i = pairs.length - 1; i >= 0; i--) {
+        if (pairs[i]![0].toLowerCase() !== "link") continue;
+        const val = pairs[i]![1];
+        pairs.splice(i, 1);
+        if (Array.isArray(val)) existingLinks.unshift(...val);
+        else if (val !== undefined && val !== null && val !== "") existingLinks.unshift(val);
+      }
+      if (existingLinks.length === 0 && stagedLinks && stagedLinks.length > 0) {
+        existingLinks.push(...stagedLinks);
+      }
+      // Proxy/config Link comes first, then handler Link (matches next start's
+      // router-server setHeader + app-page-runtime appendHeader order).
+      pairs.push(["link", resolvedLink]);
+      for (const link of existingLinks) pairs.push(["link", link]);
     }
     if (
       resolvedSetCookies.length > 0 &&
@@ -419,13 +440,29 @@ export function mergeResolvedHeadersIntoHeadersArg(
   if (typeof headersArg === "object") {
     const handlerHeaders = headersArg as Record<string, string | string[]>;
     for (const [key, value] of resolvedHeaders.entries()) {
-      if (key.toLowerCase() === "set-cookie") continue;
+      const lower = key.toLowerCase();
+      if (lower === "set-cookie" || lower === "link") continue;
       for (const existingKey of Object.keys(handlerHeaders)) {
-        if (existingKey.toLowerCase() === key.toLowerCase()) {
+        if (existingKey.toLowerCase() === lower) {
           delete handlerHeaders[existingKey];
         }
       }
       handlerHeaders[key] = value;
+    }
+    if (resolvedLink !== null) {
+      const existingLinks: string[] = [];
+      for (const existingKey of Object.keys(handlerHeaders)) {
+        if (existingKey.toLowerCase() !== "link") continue;
+        const val = handlerHeaders[existingKey];
+        if (Array.isArray(val)) existingLinks.push(...val.filter(Boolean));
+        else if (val) existingLinks.push(val);
+        delete handlerHeaders[existingKey];
+      }
+      if (existingLinks.length === 0 && stagedLinks && stagedLinks.length > 0) {
+        existingLinks.push(...stagedLinks);
+      }
+      handlerHeaders["link"] =
+        existingLinks.length > 0 ? [resolvedLink, ...existingLinks] : resolvedLink;
     }
     if (resolvedSetCookies.length > 0) {
       const existingCookies: string[] = [];
@@ -623,6 +660,7 @@ export function installResolvedResponseHeaders(
     // without a set-cookie key in obj, merging resolved Set-Cookie onto obj would otherwise cause
     // Node's writeHead to overwrite (drop) the staged cookies. Capture them first.
     let stagedSetCookies: string[] | undefined;
+    let stagedLinks: string[] | undefined;
     if (args[headersIndex] === undefined || args[headersIndex] === null) {
       args[headersIndex] = res.getHeaders();
     } else if (typeof res.getHeader === "function") {
@@ -630,6 +668,10 @@ export function installResolvedResponseHeaders(
       if (Array.isArray(staged)) stagedSetCookies = staged.map(String);
       else if (typeof staged === "string" && staged.length > 0) stagedSetCookies = [staged];
       else if (typeof staged === "number") stagedSetCookies = [String(staged)];
+      const stagedLink = res.getHeader("link");
+      if (Array.isArray(stagedLink)) stagedLinks = stagedLink.map(String).filter(Boolean);
+      else if (typeof stagedLink === "string" && stagedLink.length > 0) stagedLinks = [stagedLink];
+      else if (typeof stagedLink === "number") stagedLinks = [String(stagedLink)];
     }
     if (args[headersIndex] !== undefined && args[headersIndex] !== null) {
       args[headersIndex] = isGeneratedWebSocketFallback(status, args[headersIndex])
@@ -638,6 +680,7 @@ export function installResolvedResponseHeaders(
             effectiveResolved,
             args[headersIndex],
             stagedSetCookies,
+            stagedLinks,
           );
     }
     // Keep handler failures and redirects; a successful render must preserve the
@@ -748,6 +791,125 @@ function isNonHtmlSecFetchDest(req: IncomingMessage): boolean {
   return typeof dest === "string" && NON_HTML_SEC_FETCH_DESTS.has(dest);
 }
 
+async function invokeEdgeNotFound(params: {
+  edgeRouteRunner: EdgeRouteRunner;
+  notFoundPath: string;
+  filePath: string;
+  req: IncomingMessage;
+  res: ServerResponse;
+  bufferedBody: Buffer | undefined;
+  requestHeadTimeoutMs: number;
+  executionDeadlineAt?: number | undefined;
+  runPreparedUseCache: RunPreparedUseCache;
+}): Promise<void> {
+  const {
+    edgeRouteRunner,
+    notFoundPath,
+    filePath,
+    req,
+    res,
+    bufferedBody,
+    requestHeadTimeoutMs,
+    executionDeadlineAt,
+    runPreparedUseCache,
+  } = params;
+  const headerObj: Record<string, string> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (typeof value === "string") headerObj[key] = value;
+    else if (Array.isArray(value)) headerObj[key] = value.join(", ");
+  }
+  const fullUrl = parseRequestUrl(req.url ?? "/", req.headers.host);
+  const edgeProto = requestProtocol(req);
+  if (edgeProto !== "http") fullUrl.protocol = `${edgeProto}:`;
+  const waitUntil = (waitable: Promise<unknown>): void => {
+    void Promise.resolve(waitable).catch((error) => {
+      console.error(`Edge background work failed for ${notFoundPath}:`, error);
+    });
+  };
+  const remainingExecutionMs =
+    executionDeadlineAt !== undefined ? Math.max(1, executionDeadlineAt - Date.now()) : undefined;
+  let executionTimer: ReturnType<typeof setTimeout> | undefined;
+  const executionExceeded =
+    remainingExecutionMs !== undefined
+      ? new Promise<never>((_resolve, reject) => {
+          executionTimer = setTimeout(
+            () =>
+              reject(new DeadlineExceededError(`edge route ${notFoundPath} exceeded maxDuration`)),
+            remainingExecutionMs,
+          );
+          executionTimer.unref?.();
+        })
+      : undefined;
+  const withinExecution = <T>(promise: Promise<T>): Promise<T> =>
+    executionExceeded ? Promise.race([promise, executionExceeded]) : promise;
+
+  try {
+    let headTimer: ReturnType<typeof setTimeout> | undefined;
+    const responseHeadExceeded = new Promise<never>((_resolve, reject) => {
+      headTimer = setTimeout(
+        () =>
+          reject(
+            new DeadlineExceededError(
+              `edge route ${notFoundPath} exceeded its response-head deadline`,
+            ),
+          ),
+        requestHeadTimeoutMs,
+      );
+      headTimer.unref?.();
+    });
+    const result = await runPreparedUseCache(() =>
+      withinExecution(
+        Promise.race([
+          edgeRouteRunner({
+            name: notFoundPath,
+            paths: [path.resolve(process.cwd(), filePath)],
+            request: {
+              url: fullUrl.toString(),
+              method: req.method,
+              headers: headerObj,
+              body: req.method !== "GET" && req.method !== "HEAD" ? bufferedBody : undefined,
+              page: { name: notFoundPath },
+              waitUntil,
+            },
+          }),
+          responseHeadExceeded,
+        ]),
+      ),
+    ).finally(() => {
+      if (headTimer) clearTimeout(headTimer);
+    });
+    const edgeRes = result.response;
+    // Force 404 on not-found responses even if the edge wrapper returned 200.
+    res.writeHead(404, webHeadersToNodeHeaders(edgeRes.headers));
+    if (edgeRes.body) {
+      const reader = edgeRes.body.getReader();
+      let completed = false;
+      try {
+        while (true) {
+          const { done, value } = await withinExecution(reader.read());
+          if (done) {
+            completed = true;
+            break;
+          }
+          if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
+        }
+      } finally {
+        if (!completed) void reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
+    }
+    if (!res.writableEnded) res.end();
+    if (result.waitUntil) {
+      await withinExecution(result.waitUntil).catch((error) => {
+        if (error instanceof DeadlineExceededError) throw error;
+        console.error(`Edge background work failed for ${notFoundPath}:`, error);
+      });
+    }
+  } finally {
+    if (executionTimer) clearTimeout(executionTimer);
+  }
+}
+
 async function serveNotFound(
   handlerLoader: HandlerLoader,
   localHandlerInvoker: LocalHandlerInvoker,
@@ -759,6 +921,11 @@ async function serveNotFound(
   notFoundIsPrerendered = false,
   distDir = path.join(process.cwd(), ".next"),
   runPreparedUseCache: RunPreparedUseCache = async (callback) => callback(),
+  edgeOptions?: {
+    edgeRouteRunner?: EdgeRouteRunner | null;
+    requestHeadTimeoutMs: number;
+    executionDeadlineAt?: number | undefined;
+  },
 ): Promise<void> {
   // Deploy contract (upstream not-found-non-document, canary.97): for non-HTML subresource
   // requests (sec-fetch-dest: image/font/manifest/…) the deployed routing layer serves the
@@ -815,6 +982,21 @@ async function serveNotFound(
   for (const notFoundPath of notFoundPaths) {
     if (!handlerLoader.has(notFoundPath)) continue;
     try {
+      const notFoundOutputInfo = handlerLoader.get(notFoundPath);
+      if (edgeOptions?.edgeRouteRunner && notFoundOutputInfo?.runtime === "edge") {
+        await invokeEdgeNotFound({
+          edgeRouteRunner: edgeOptions.edgeRouteRunner,
+          notFoundPath,
+          filePath: notFoundOutputInfo.filePath,
+          req,
+          res,
+          bufferedBody,
+          requestHeadTimeoutMs: edgeOptions.requestHeadTimeoutMs,
+          executionDeadlineAt: edgeOptions.executionDeadlineAt,
+          runPreparedUseCache,
+        });
+        return;
+      }
       await runPreparedUseCache(async () => {
         const handler = await handlerLoader.load(notFoundPath);
         await localHandlerInvoker({
@@ -837,6 +1019,13 @@ async function serveNotFound(
       // A broken custom 404 must not take down the request, but swallowing this made adapter
       // contract mismatches indistinguishable from a genuinely absent not-found output.
       console.error(`[pool-server] failed to invoke not-found handler ${notFoundPath}:`, error);
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          if (typeof res.destroy === "function") res.destroy();
+          else res.end();
+        }
+        return;
+      }
       // Fall through to the next candidate or the prerendered 404.
     }
   }
@@ -2143,6 +2332,7 @@ export function createDispatcher(options: DispatcherOptions) {
             notFoundIsPrerendered,
             distDir,
             runPreparedUseCache,
+            { edgeRouteRunner, requestHeadTimeoutMs, executionDeadlineAt },
           );
           return;
         }
@@ -2227,6 +2417,7 @@ export function createDispatcher(options: DispatcherOptions) {
                 notFoundIsPrerendered,
                 distDir,
                 runPreparedUseCache,
+                { edgeRouteRunner, requestHeadTimeoutMs, executionDeadlineAt },
               );
               return;
             }
@@ -2282,6 +2473,7 @@ export function createDispatcher(options: DispatcherOptions) {
               notFoundIsPrerendered,
               distDir,
               runPreparedUseCache,
+              { edgeRouteRunner, requestHeadTimeoutMs, executionDeadlineAt },
             );
             return;
           }
@@ -3128,7 +3320,15 @@ export function createDispatcher(options: DispatcherOptions) {
                 bypassPlatformCache ||
                 ((emulatePlatformCache || incrementalCacheShared) &&
                   !!dispatchStaticAsset?.prerender &&
-                  !dispatchStaticAsset.ppr) ||
+                  !dispatchStaticAsset.ppr &&
+                  // Prerendered APP_ROUTE entries cache GET/HEAD under a method-agnostic key;
+                  // non-read methods (e.g. auto-implemented OPTIONS -> 204) must run in minimal
+                  // mode so Next's ResponseCache does not replay the cached GET 200 entry.
+                  !(
+                    handlerOutputInfo?.type === "APP_ROUTE" &&
+                    req.method !== "GET" &&
+                    req.method !== "HEAD"
+                  )) ||
                 // N13: a concrete path served through an SSG/ISR app template has no build
                 // artifact of its own (`/rewrite/not-broken` behind `/rewrite/[slug]`).
                 // Minimal mode makes the entrypoint re-render it every time and emit NO

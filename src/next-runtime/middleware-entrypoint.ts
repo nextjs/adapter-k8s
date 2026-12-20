@@ -1,3 +1,5 @@
+import { withWireTraceContext } from "../telemetry.js";
+
 type MiddlewareCallable = (...args: unknown[]) => unknown;
 
 export type NodeMiddlewareEntrypoint =
@@ -145,67 +147,71 @@ export async function invokeNodeMiddleware(
   };
 
   let result: unknown;
-  switch (entrypoint.kind) {
-    case "generated":
-      result = await entrypoint.invoke(new Request(options.url, requestInit(options)), {
-        waitUntil,
-        requestMeta: { relativeProjectDir: ".", distDir: options.distDir },
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-      break;
-    case "web-adapter": {
-      let body: unknown;
-      if (options.method !== "GET" && options.method !== "HEAD") {
-        if (options.getCloneableBody) {
-          const { Readable } = await import("node:stream");
-          body = options.getCloneableBody(Readable.fromWeb(options.requestBody));
-        } else {
-          body = options.requestBody;
-        }
-      }
-      result = await entrypoint.invoke({
-        handler: entrypoint.handler,
-        request: {
-          url: options.url.toString(),
-          method: options.method,
-          headers: Object.fromEntries(
-            [...options.headers.entries()].filter(([key]) => !key.startsWith(":")),
-          ),
-          body,
-          signal: options.signal ?? new AbortController().signal,
-          nextConfig: options.nextConfig,
+  await withWireTraceContext(options.headers, async () => {
+    switch (entrypoint.kind) {
+      case "generated":
+        result = await entrypoint.invoke(new Request(options.url, requestInit(options)), {
           waitUntil,
-        },
-        page: "middleware",
-      });
-      break;
+          requestMeta: { relativeProjectDir: ".", distDir: options.distDir },
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        break;
+      case "web-adapter": {
+        let body: unknown;
+        if (options.method !== "GET" && options.method !== "HEAD") {
+          if (options.getCloneableBody) {
+            const { Readable } = await import("node:stream");
+            body = options.getCloneableBody(Readable.fromWeb(options.requestBody));
+          } else {
+            body = options.requestBody;
+          }
+        }
+        result = await entrypoint.invoke({
+          handler: entrypoint.handler,
+          request: {
+            url: options.url.toString(),
+            method: options.method,
+            headers: Object.fromEntries(
+              [...options.headers.entries()].filter(([key]) => !key.startsWith(":")),
+            ),
+            body,
+            signal: options.signal ?? new AbortController().signal,
+            nextConfig: options.nextConfig,
+            waitUntil,
+          },
+          page: "middleware",
+        });
+        break;
+      }
+      case "legacy":
+        result = await entrypoint.invoke({
+          request: {
+            url: options.url.toString(),
+            method: options.method,
+            headers: Object.fromEntries(
+              [...options.headers.entries()].filter(([key]) => !key.startsWith(":")),
+            ),
+            body:
+              options.method !== "GET" && options.method !== "HEAD"
+                ? options.requestBody
+                : undefined,
+            signal: options.signal ?? new AbortController().signal,
+            nextConfig: options.nextConfig,
+            destination: "document",
+            credentials: "same-origin",
+            bodyUsed: false,
+            mode: "navigate",
+            redirect: "follow",
+          },
+        });
+        break;
+      case "direct":
+        result = await entrypoint.invoke(new Request(options.url, requestInit(options)), {
+          waitUntil,
+        });
+        break;
     }
-    case "legacy":
-      result = await entrypoint.invoke({
-        request: {
-          url: options.url.toString(),
-          method: options.method,
-          headers: Object.fromEntries(
-            [...options.headers.entries()].filter(([key]) => !key.startsWith(":")),
-          ),
-          body:
-            options.method !== "GET" && options.method !== "HEAD" ? options.requestBody : undefined,
-          signal: options.signal ?? new AbortController().signal,
-          nextConfig: options.nextConfig,
-          destination: "document",
-          credentials: "same-origin",
-          bodyUsed: false,
-          mode: "navigate",
-          redirect: "follow",
-        },
-      });
-      break;
-    case "direct":
-      result = await entrypoint.invoke(new Request(options.url, requestInit(options)), {
-        waitUntil,
-      });
-      break;
-  }
+  });
 
   const returnedWaitUntil = waitUntilFrom(result);
   if (returnedWaitUntil) observeWaitUntil(returnedWaitUntil);

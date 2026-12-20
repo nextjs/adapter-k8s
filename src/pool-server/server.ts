@@ -812,6 +812,14 @@ export function createPoolServer(options: PoolServerOptions) {
           if (!process.env.__NEXT_PRIVATE_ORIGIN) {
             process.env.__NEXT_PRIVATE_ORIGIN = `http://127.0.0.1:${addr.port}`;
           }
+          // When started with PORT=0 (ephemeral loopback port), update process.env.PORT to the
+          // kernel-assigned port so user code / instrumentation / self-fetches reading
+          // process.env.PORT reach this listener instead of dialing http://localhost:0. Gated on
+          // port === 0 && process.env.PORT === "0" so unit tests passing { port: 0 } without
+          // PORT=0 never observe mutated process env.
+          if (port === 0 && process.env.PORT === "0") {
+            process.env.PORT = String(addr.port);
+          }
           console.log(`Pool server listening on port ${addr.port}`);
           resolve({ port: addr.port });
         };

@@ -182,7 +182,6 @@ export NEXT_ENABLE_ADAPTER=1
 # blows through it, and the failure looks like "14 tests failed" rather than "the deploy
 # was still running". Overridable so the cluster topology can raise it.
 export NEXT_E2E_TEST_TIMEOUT="${NEXT_E2E_TEST_TIMEOUT:-240000}"
-export NEXT_EXTERNAL_TESTS_FILTERS="$NEXT_TEST_FILTERS"
 export ADAPTER_DIR="$ADAPTER_DIR"
 export IS_TURBOPACK_TEST=1
 export NEXT_TEST_JOB=1
@@ -202,6 +201,23 @@ for _var in NEXT_TEST_DEPLOY_SCRIPT_PATH NEXT_TEST_DEPLOY_LOGS_SCRIPT_PATH NEXT_
   esac
   [ -f "${!_var}" ] || { echo "ERROR: ${_var} does not exist: ${!_var}" >&2; exit 1; }
 done
+# Pool-local topology runs bare pool-server without an Envoy sidecar; keep Envoy-dependent
+# suites (such as compression) active for Kubernetes / K3s runs.
+POOL_LOCAL_MANIFEST="${ADAPTER_DIR}/test/deploy-tests-manifest.adapter-k8s.pool-local.json"
+if [[ "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "$ADAPTER_DIR/scripts/e2e-deploy.sh" ]] && [ -f "$POOL_LOCAL_MANIFEST" ]; then
+  NEXT_TEST_FILTERS="${NEXT_TEST_FILTERS},${POOL_LOCAL_MANIFEST}"
+fi
+export NEXT_EXTERNAL_TESTS_FILTERS="$NEXT_TEST_FILTERS"
+# Next 16.5.1+ captures deploy-script stderr directly into `_cliOutput` (next-deploy.ts
+# `throwDeploymentError`). Only dump `.adapter-deploy.log` to stdout on failure for older
+# Next.js harnesses that drop stderr.
+if [ -z "${ADAPTER_K8S_E2E_DUMP_DEPLOY_LOG_ON_EXIT:-}" ]; then
+  if grep -q 'throwDeploymentError' test/lib/next-modes/next-deploy.ts 2>/dev/null; then
+    export ADAPTER_K8S_E2E_DUMP_DEPLOY_LOG_ON_EXIT=0
+  else
+    export ADAPTER_K8S_E2E_DUMP_DEPLOY_LOG_ON_EXIT=1
+  fi
+fi
 echo "Topology:  ${NEXT_TEST_DEPLOY_SCRIPT_PATH}"
 
 runner=(node)

@@ -30,13 +30,14 @@ export ADAPTER_K8S_EXTERNAL_REWRITE_ALLOW_LOOPBACK=1
 
 echo "[adapter-k8s] Starting on an ephemeral loopback port..." >&2
 echo "[adapter-k8s] Pool server CJS at: ${POOL_SERVER_CJS_LOCAL}" >&2
+echo "[adapter-k8s] APP_PROJECT_DIR=${APP_PROJECT_DIR}" >&2
 echo "[adapter-k8s] CONFIG_DIR=${CONFIG_DIR}" >&2
 ls config/ >&2
 if [[ "${ADAPTER_K8S_E2E_RUNTIME_LOGS:-}" == 1 ]]; then
-  : > .adapter-server.log
-  node "${POOL_SERVER_CJS_LOCAL}" > >(node "$ADAPTER_DIR/scripts/e2e-runtime-logs.cjs" > .adapter-server.log 2> .adapter-log-reader.err) 2>&1 &
+  : > "${TEST_DIR}/.adapter-server.log"
+  (cd "${APP_PROJECT_DIR}" && exec node "${POOL_SERVER_CJS_LOCAL}") > >(node "$ADAPTER_DIR/scripts/e2e-runtime-logs.cjs" > "${TEST_DIR}/.adapter-server.log" 2> "${TEST_DIR}/.adapter-log-reader.err") 2>&1 &
 else
-  node "${POOL_SERVER_CJS_LOCAL}" > .adapter-server.log 2>&1 &
+  (cd "${APP_PROJECT_DIR}" && exec node "${POOL_SERVER_CJS_LOCAL}") > "${TEST_DIR}/.adapter-server.log" 2>&1 &
 fi
 SERVER_PID=$!
 echo $SERVER_PID > .adapter-server.pid
@@ -59,7 +60,7 @@ for i in $(seq 1 60); do
     echo "=== Config dir ===" >&2
     ls -la config/ >&2 2>&1
     echo "=== .k8s-adapter/output ===" >&2
-    ls .k8s-adapter/output/ >&2 2>&1 || echo "(no output dir)" >&2
+    ls "${APP_PROJECT_DIR}/.k8s-adapter/output/" >&2 2>&1 || echo "(no output dir)" >&2
     exit 1
   fi
   kill -0 "$(cat .adapter-server.pid)" 2>/dev/null || {

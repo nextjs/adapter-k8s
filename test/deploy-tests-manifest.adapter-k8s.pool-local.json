@@ -1,0 +1,47 @@
+{
+  "_doc": [
+    "Pool-local-only overlay merged by scripts/e2e-local.sh ONLY when running the bare local",
+    "pool-server topology (`scripts/e2e-deploy.sh`, no Envoy sidecar and no Valkey).",
+    "Kubernetes / K3s runs do NOT load this file, so Envoy compression, real-Valkey prerender",
+    "seed serving, and deployed-origin Server Action checks stay enabled there."
+  ],
+  "version": 2,
+  "suites": {
+    "test/e2e/app-dir/actions-allowed-origins/app-action-allowed-origins.test.ts": {
+      "_reason": [
+        "Upstream `NextDeployInstance.deployUsingCustomScript()` drops `forcedPort: 'random'` from",
+        "`scriptEnv`, while `scripts/e2e-deploy.sh` uses atomic `PORT=0` to avoid close-to-listen",
+        "port races across concurrent lanes. Consequently the fixture's `next.config.js` bakes",
+        "`allowedOrigins: ['localhost:undefined']` at build time and rejects the spoofed",
+        "`x-forwarded-host` POST."
+      ],
+      "failed": ["app-dir action allowed origins should pass if localhost is set as a safe origin"]
+    },
+    "test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts": {
+      "_reason": [
+        "In the no-Valkey pool-local harness (`emulatePlatformCache = true`), `serveConcretePrerenderSeed`",
+        "is deliberately bypassed so Next's filesystem incremental cache owns revalidation transitions.",
+        "That invokes the route handler and emits render spans on `/rewrite-static` and `/rewrite-isr`,",
+        "whereas production / K3s (Valkey enabled) serves concrete prerender seeds directly without",
+        "invoking the handler."
+      ],
+      "failed": [
+        "otel-middleware-trace - proxy (nodejs runtime) traces a middleware rewrite to a static page",
+        "otel-middleware-trace - proxy (nodejs runtime) traces a middleware rewrite to an ISR page",
+        "otel-middleware-trace - middleware (edge runtime) traces a middleware rewrite to a static page",
+        "otel-middleware-trace - middleware (edge runtime) traces a middleware rewrite to an ISR page"
+      ]
+    }
+  },
+  "rules": {
+    "include": [],
+    "exclude": ["test/e2e/compression/compression.test.ts"]
+  },
+  "_excludeReasons": {
+    "test/e2e/compression/compression.test.ts": [
+      "Intentional architecture: `src/adapter.ts` sets `compress: false` because response",
+      "compression is owned by the Envoy sidecar (`src/emit/envoy-compression.ts`), which is",
+      "absent in the bare pool-local topology. Kept active (and passing 5/5) in K3s / Helm runs."
+    ]
+  }
+}

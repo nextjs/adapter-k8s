@@ -49,16 +49,15 @@ cleanup_adapter_pack_dir() {
   fi
 }
 
-# On failure, dump the deploy log so the test harness shows it.
-# The harness runs this script with stderr inherited (lost to the console) and
-# only embeds stdout in the thrown error, so failure diagnostics must go to
-# stdout to end up in the .results.json files. The URL-on-stdout contract only
-# applies on success.
+# On failure, optionally dump the deploy log to stdout so older Next.js harnesses
+# (which drop stderr and only include stdout in thrown errors) show diagnostics in
+# `.results.json`. Next 16.5.1+ captures stderr directly into `_cliOutput`, so dumping
+# `.adapter-deploy.log` to stdout there duplicates every build error line.
 on_exit() {
   local exit_code=$?
   cleanup_adapter_pack_lock
   cleanup_adapter_pack_dir
-  if [ "$exit_code" -ne 0 ]; then
+  if [ "$exit_code" -ne 0 ] && [ "${ADAPTER_K8S_E2E_DUMP_DEPLOY_LOG_ON_EXIT:-0}" = "1" ]; then
     echo "=== DEPLOY FAILED (exit ${exit_code}) ==="
     if [ -f "$DEPLOY_LOG" ]; then
       echo "=== Deploy log (last 150 lines) ==="
@@ -292,7 +291,37 @@ else
   npx next build >&2
 fi
 
-BUILD_ID="$(cat .next/BUILD_ID 2>/dev/null || echo unknown)"
+# Monorepo / non-root fixtures build Next.js inside a workspace sub-project rather than
+# $TEST_DIR, emitting `<subproject>/.next` and `<subproject>/.k8s-adapter/output`.
+APP_PROJECT_DIR="$TEST_DIR"
+APP_DIST_DIR="${TEST_DIR}/.next"
+if [ ! -d "${APP_PROJECT_DIR}/.k8s-adapter/output" ]; then
+  if [ -f "${TEST_DIR}/vercel.json" ]; then
+    VERCEL_OUT_DIR="$(node -e "
+      const fs = require('node:fs');
+      const cfg = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+      process.stdout.write(typeof cfg?.outputDirectory === 'string' ? cfg.outputDirectory : '');
+    " "${TEST_DIR}/vercel.json" 2>/dev/null || true)"
+    if [ -n "$VERCEL_OUT_DIR" ]; then
+      CANDIDATE_DIST="${TEST_DIR}/${VERCEL_OUT_DIR}"
+      CANDIDATE_PROJ="$(dirname "$CANDIDATE_DIST")"
+      if [ -d "${CANDIDATE_PROJ}/.k8s-adapter/output" ] || [ -f "${CANDIDATE_DIST}/BUILD_ID" ]; then
+        APP_PROJECT_DIR="$CANDIDATE_PROJ"
+        APP_DIST_DIR="$CANDIDATE_DIST"
+      fi
+    fi
+  fi
+fi
+if [ ! -d "${APP_PROJECT_DIR}/.k8s-adapter/output" ]; then
+  FOUND_OUTPUT="$(find "$TEST_DIR" -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -type d -path '*/.k8s-adapter/output' -print 2>/dev/null | head -n 1 || true)"
+  if [ -n "$FOUND_OUTPUT" ]; then
+    APP_PROJECT_DIR="$(dirname "$(dirname "$FOUND_OUTPUT")")"
+    APP_DIST_DIR="${APP_PROJECT_DIR}/.next"
+  fi
+fi
+export APP_PROJECT_DIR APP_DIST_DIR
+
+BUILD_ID="$(cat "${APP_DIST_DIR}/BUILD_ID" 2>/dev/null || echo unknown)"
 # With deploymentId omitted (see above), the per-build build id IS the deployment identity —
 # it is what the RSC payload carries and what the client compares on for skew.
 [ -n "$DEPLOYMENT_ID" ] || DEPLOYMENT_ID="$BUILD_ID"
@@ -301,7 +330,7 @@ BUILD_ID="$(cat .next/BUILD_ID 2>/dev/null || echo unknown)"
 # required-server-files.json, so reading the config there always yields undefined→0 even when the
 # HTML references /_next/static/immutable/* (no ?dpl). Detect instead by the immutable artifacts Next
 # emits only when the flag is active for this build: the immutable/ static dir + the hashes manifest.
-if [ -d .next/static/immutable ] || [ -f .next/immutable-static-hashes.json ]; then
+if [ -d "${APP_DIST_DIR}/static/immutable" ] || [ -f "${APP_DIST_DIR}/immutable-static-hashes.json" ]; then
   SUPPORTS_IMMUTABLE=1
 else
   SUPPORTS_IMMUTABLE=0
@@ -311,14 +340,14 @@ fi
   echo "DEPLOYMENT_ID: ${DEPLOYMENT_ID}"
   echo "NEXT_SUPPORTS_IMMUTABLE_ASSETS: ${SUPPORTS_IMMUTABLE}"
 } > .adapter-build.log
-echo "[adapter-k8s] Built. ID=${BUILD_ID}" >&2
+echo "[adapter-k8s] Built. ID=${BUILD_ID} (projectDir=${APP_PROJECT_DIR})" >&2
 
 # --- 4. Setup config ---
 mkdir -p config
-if [ -d ".k8s-adapter/output" ]; then
-  cp .k8s-adapter/output/routing-manifest.json config/ 2>/dev/null || true
-  cp .k8s-adapter/output/static-assets.json config/ 2>/dev/null || true
-  find .k8s-adapter/output -name "pool-manifest-*.json" -exec cp {} config/ \; 2>/dev/null || true
+if [ -d "${APP_PROJECT_DIR}/.k8s-adapter/output" ]; then
+  cp "${APP_PROJECT_DIR}/.k8s-adapter/output/routing-manifest.json" config/ 2>/dev/null || true
+  cp "${APP_PROJECT_DIR}/.k8s-adapter/output/static-assets.json" config/ 2>/dev/null || true
+  find "${APP_PROJECT_DIR}/.k8s-adapter/output" -name "pool-manifest-*.json" -exec cp {} config/ \; 2>/dev/null || true
 fi
 [ -f config/pool-manifest-default.json ] || echo '{"buildId":"'"${BUILD_ID}"'","poolName":"default","outputs":{}}' > config/pool-manifest-default.json
 if [ ! -f config/routing-manifest.json ]; then

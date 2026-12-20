@@ -876,3 +876,63 @@ describe("filterWriteHeadHeadersArg", () => {
     expect(filterWriteHeadHeadersArg("OK", banned)).toBe("OK");
   });
 });
+
+describe("ephemeral PORT=0 env synchronization", () => {
+  let server: ReturnType<typeof createPoolServer> | null = null;
+
+  afterEach(async () => {
+    if (server) {
+      await server.close();
+      server = null;
+    }
+  });
+
+  it("updates process.env.PORT to the kernel-assigned port when started with PORT=0", async () => {
+    const prevPort = process.env.PORT;
+    const prevOrigin = process.env.__NEXT_PRIVATE_ORIGIN;
+    process.env.PORT = "0";
+    delete process.env.__NEXT_PRIVATE_ORIGIN;
+    try {
+      server = createPoolServer({
+        onRequest: (_req, res) => {
+          res.writeHead(200);
+          res.end("ok");
+        },
+        port: 0,
+      });
+      const { port } = await server.start();
+      expect(port).toBeGreaterThan(0);
+      expect(process.env.PORT).toBe(String(port));
+      expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe(`http://127.0.0.1:${port}`);
+    } finally {
+      if (prevPort === undefined) delete process.env.PORT;
+      else process.env.PORT = prevPort;
+      if (prevOrigin === undefined) delete process.env.__NEXT_PRIVATE_ORIGIN;
+      else process.env.__NEXT_PRIVATE_ORIGIN = prevOrigin;
+    }
+  });
+
+  it("leaves process.env.PORT undefined when port 0 is passed directly without PORT=0", async () => {
+    const prevPort = process.env.PORT;
+    const prevOrigin = process.env.__NEXT_PRIVATE_ORIGIN;
+    delete process.env.PORT;
+    delete process.env.__NEXT_PRIVATE_ORIGIN;
+    try {
+      server = createPoolServer({
+        onRequest: (_req, res) => {
+          res.writeHead(200);
+          res.end("ok");
+        },
+        port: 0,
+      });
+      const { port } = await server.start();
+      expect(port).toBeGreaterThan(0);
+      expect(process.env.PORT).toBeUndefined();
+    } finally {
+      if (prevPort === undefined) delete process.env.PORT;
+      else process.env.PORT = prevPort;
+      if (prevOrigin === undefined) delete process.env.__NEXT_PRIVATE_ORIGIN;
+      else process.env.__NEXT_PRIVATE_ORIGIN = prevOrigin;
+    }
+  });
+});
