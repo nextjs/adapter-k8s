@@ -165,11 +165,15 @@ it.prop([fc.string({ maxLength: 64 })])(
   },
 );
 
-it.prop([fc.uint8Array({ maxLength: 128 }), fc.string({ maxLength: 24 })])(
+it.prop([
+  fc.uint8Array({ maxLength: 128 }),
+  // RFC 9110 §8.8.3: opaque-tag allows visible ASCII except DQUOTE (%x22) — including `,` and `\`.
+  fc.stringMatching(/^[\x21\x23-\x7e]{0,24}$/),
+])(
   "strong static ETags match weak If-None-Match validators and exact alternatives",
   (bytes, other) => {
     const etag = staticAssetEtag(Buffer.from(bytes));
     expect(ifNoneMatchMatches(`W/${etag}`, etag)).toBe(true);
-    expect(ifNoneMatchMatches(`${JSON.stringify(other)}, W/${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchMatches(`"${other}", W/${etag}`, etag)).toBe(true);
   },
 );

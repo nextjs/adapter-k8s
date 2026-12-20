@@ -376,6 +376,7 @@ const FALLBACK_BLOCKING_BOT_UA_RE =
 export function mergeResolvedHeadersIntoHeadersArg(
   resolvedHeaders: Headers,
   headersArg: unknown,
+  stagedSetCookies?: readonly string[],
 ): unknown {
   if (headersArg === undefined || headersArg === null) return headersArg;
 
@@ -402,6 +403,14 @@ export function mergeResolvedHeadersIntoHeadersArg(
       }
       pairs.push([key, value]);
     }
+    if (
+      resolvedSetCookies.length > 0 &&
+      stagedSetCookies &&
+      stagedSetCookies.length > 0 &&
+      !pairs.some(([name]) => name.toLowerCase() === "set-cookie")
+    ) {
+      for (const cookie of stagedSetCookies) pairs.push(["set-cookie", cookie]);
+    }
     for (const cookie of resolvedSetCookies) pairs.push(["set-cookie", cookie]);
     // Tuple form back to Node — it accepts tuples regardless of the input shape.
     return pairs;
@@ -426,6 +435,9 @@ export function mergeResolvedHeadersIntoHeadersArg(
         if (Array.isArray(val)) existingCookies.push(...val);
         else if (val) existingCookies.push(val);
         delete handlerHeaders[existingKey];
+      }
+      if (existingCookies.length === 0 && stagedSetCookies && stagedSetCookies.length > 0) {
+        existingCookies.push(...stagedSetCookies);
       }
       handlerHeaders["set-cookie"] = [...existingCookies, ...resolvedSetCookies];
     }
@@ -561,6 +573,37 @@ export function applyMiddlewareRequestHeaders(
   req.headers = nextHeaders;
 }
 
+// Cacheability, validator, and representation-type headers from a route's next.config headers()
+// or middleware verdict describe the normal response and must never be stamped onto 5xx error
+// responses (such as adapter-synthesized 502/504 gateway errors), or CDNs/browsers would cache
+// transient failures and misinterpret plain-text error bodies.
+const ERROR_RESPONSE_STRIPPED_RESOLVED_HEADERS = new Set([
+  "cache-control",
+  "cache-tag",
+  "content-type",
+  "edge-control",
+  "etag",
+  "expires",
+  "last-modified",
+  "surrogate-control",
+]);
+
+function filterResolvedHeadersForErrorResponse(resolvedHeaders: Headers): Headers {
+  const filtered = new Headers();
+  for (const [name, value] of resolvedHeaders.entries()) {
+    const lower = name.toLowerCase();
+    if (lower === "set-cookie") continue;
+    if (ERROR_RESPONSE_STRIPPED_RESOLVED_HEADERS.has(lower) || lower.endsWith("-cache-control")) {
+      continue;
+    }
+    filtered.append(name, value);
+  }
+  for (const cookie of resolvedHeaders.getSetCookie()) {
+    filtered.append("set-cookie", cookie);
+  }
+  return filtered;
+}
+
 /** Merge routing and middleware response headers into the next Node writeHead call. */
 export function installResolvedResponseHeaders(
   res: ServerResponse,
@@ -572,15 +615,30 @@ export function installResolvedResponseHeaders(
   const originalWriteHead = res.writeHead.bind(res);
   res.writeHead = ((status: number, ...args: unknown[]) => {
     const headersIndex = typeof args[0] === "string" ? 1 : 0;
+    const effectiveResolved =
+      status >= 500 ? filterResolvedHeadersForErrorResponse(resolvedHeaders) : resolvedHeaders;
     // Next's image helper uses setHeader/end, which commits an implicit writeHead.
     // Apply the routing verdict there too, including middleware cookies and CSP.
+    // When a caller stages Set-Cookie via res.setHeader() and then calls writeHead(status, obj)
+    // without a set-cookie key in obj, merging resolved Set-Cookie onto obj would otherwise cause
+    // Node's writeHead to overwrite (drop) the staged cookies. Capture them first.
+    let stagedSetCookies: string[] | undefined;
     if (args[headersIndex] === undefined || args[headersIndex] === null) {
       args[headersIndex] = res.getHeaders();
+    } else if (typeof res.getHeader === "function") {
+      const staged = res.getHeader("set-cookie");
+      if (Array.isArray(staged)) stagedSetCookies = staged.map(String);
+      else if (typeof staged === "string" && staged.length > 0) stagedSetCookies = [staged];
+      else if (typeof staged === "number") stagedSetCookies = [String(staged)];
     }
     if (args[headersIndex] !== undefined && args[headersIndex] !== null) {
       args[headersIndex] = isGeneratedWebSocketFallback(status, args[headersIndex])
-        ? mergeResolvedHeadersIntoWebSocketFallback(resolvedHeaders, args[headersIndex])
-        : mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, args[headersIndex]);
+        ? mergeResolvedHeadersIntoWebSocketFallback(effectiveResolved, args[headersIndex])
+        : mergeResolvedHeadersIntoHeadersArg(
+            effectiveResolved,
+            args[headersIndex],
+            stagedSetCookies,
+          );
     }
     // Keep handler failures and redirects; a successful render must preserve the
     // middleware rewrite verdict instead of turning an authentication error into 200.
@@ -1862,22 +1920,26 @@ export function createDispatcher(options: DispatcherOptions) {
           if (!fallbackStaleBypass && existsSync(fullPath)) {
             const staticStat = statSync(fullPath);
             const assetHeaders = staticAsset.headers;
-            const headers: Record<string, string | string[]> = Object.assign(
-              {
-                "cache-control": staticAsset.cacheControl,
-                // Derive the type from the file being served, not the public
-                // route: a prerendered page's pathname is extensionless (e.g.
-                // "/" or "/index"), which getContentType maps to octet-stream —
-                // so the browser downloads the HTML instead of rendering it.
-                // The filePath (".next/server/pages/index.html") carries the
-                // real extension. assetHeaders still overrides when present.
-                "content-type": getStaticAssetContentType(
-                  staticAsset.filePath,
-                  staticAsset.pathname,
-                ),
-              },
-              assetHeaders || {},
-            );
+            const headers: Record<string, string | string[]> = {
+              "cache-control": staticAsset.cacheControl,
+              // Derive the type from the file being served, not the public
+              // route: a prerendered page's pathname is extensionless (e.g.
+              // "/" or "/index"), which getContentType maps to octet-stream —
+              // so the browser downloads the HTML instead of rendering it.
+              // The filePath (".next/server/pages/index.html") carries the
+              // real extension. assetHeaders still overrides when present.
+              "content-type": getStaticAssetContentType(staticAsset.filePath, staticAsset.pathname),
+            };
+            if (assetHeaders) {
+              // Build-time manifest headers preserve original casing (e.g. `Cache-Control`,
+              // `Content-Type`, `Content-Length`). Merging case-sensitively leaves both default
+              // lowercase and manifest mixed-case keys in `headers`, emitting duplicate wire
+              // headers (and `Parse Error: Duplicate Content-Length` on HTTP/1.1 clients).
+              for (const [name, value] of Object.entries(assetHeaders)) {
+                deleteHeaderCaseInsensitive(headers, name);
+                headers[name.toLowerCase()] = value;
+              }
+            }
             // Use the CONFIGURED RSC negotiation header (usually "rsc") — the isRSC
             // check at the top of this section already does; hardcoding "rsc" here
             // would skip Vary augmentation for apps with a custom RSC header name.
@@ -1977,6 +2039,7 @@ export function createDispatcher(options: DispatcherOptions) {
             // Content-Length NOR Transfer-Encoding, so HEAD reported no size where `next start`
             // sends the real one (measured). Third instance of the bug sendImageResponse already
             // documents. Stamped after the manifest headers so it always describes these bytes.
+            deleteHeaderCaseInsensitive(headers, "content-length");
             headers["content-length"] = String(staticStat.size);
             // A stored (build) entry answered this key — that is HIT by the platform contract
             // above (and what `next start` reports for a prerendered page: its filesystem
@@ -2022,7 +2085,12 @@ export function createDispatcher(options: DispatcherOptions) {
           // isNextDataRequest, read by shared/lib/router/router.ts); emitting it for App Router
           // stranded the flight client, which then fell back to a document load.
           headers["location"] = location;
-          if (resolution.status === 308) headers["Refresh"] = `0;url=${location}`;
+          if (resolution.status === 308) {
+            // webHeadersToNodeHeaders emits lowercase `refresh`; delete case-insensitively before
+            // stamping `Refresh` so Node never writes two refresh headers on the wire.
+            deleteHeaderCaseInsensitive(headers, "refresh");
+            headers["Refresh"] = `0;url=${location}`;
+          }
           res.writeHead(resolution.status, headers);
           res.end(req.method === "HEAD" ? undefined : location);
           return;

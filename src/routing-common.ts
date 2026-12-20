@@ -1235,10 +1235,12 @@ export function unsafeConditionPattern(value: string): string | null {
   }
   try {
     // redos-detector 6.x parses lookbehind and numeric backreferences, but not JavaScript named
-    // capture syntax. Names do not change the automaton, so remove only the `?<name>` marker for
-    // analysis. Named backreferences were refused above because replacing those would require a
-    // capture-numbering rewrite rather than this semantics-preserving marker removal.
-    const analyzableValue = value.replace(/\(\?<[$A-Z_a-z][$\w]*>/g, "(");
+    // capture syntax. Use the character-class- and escape-aware stripper rather than a naive
+    // `.replace(...)`: stripping `(?<x>` literally inside a character class (e.g. `[(?<x>]+x+z`)
+    // removes `x` from the analyzed class and hides real superlinear backtracking while
+    // `conditionRegex` still compiles the unmodified pattern. Named backreferences were refused
+    // above because replacing those would require a capture-numbering rewrite.
+    const analyzableValue = stripNamedCaptureGroupsForAnalysis(value);
     const analysis = isSafePattern(`^${analyzableValue}$`, {
       // The library scores alternate paths through the expression. A finite, deterministic step
       // budget is mandatory: an analyzer that can itself run without a bound merely moves the

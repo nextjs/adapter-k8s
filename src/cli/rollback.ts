@@ -6,6 +6,7 @@ import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { readState, type AdapterState } from "./state.js";
 import { discoverBuildPools, recordedBuildPools } from "./pool-topology.js";
 import {
+  assertSafeReleaseName,
   poolResourceNames,
   sanitizeK8sName,
   defaultGkeClusterName,
@@ -113,6 +114,9 @@ export async function runRollback(options: {
 }): Promise<void> {
   const { projectDir, releaseName, dryRun, yes, skipCleanup } = options;
 
+  // Validate at entry before releaseName can reach kubectl/gcloud argv on any path
+  // (including unpinned/legacy targets without a composition plan or GKE coordinates).
+  assertSafeReleaseName(releaseName);
   if (dryRun && options.resumeLabel !== undefined)
     throw new Error("--resume-warmup requires a live rollback");
   const infraPath = infrastructurePath(projectDir);

@@ -60,8 +60,14 @@ const DEFAULT_NETWORK = {
   missingSourcePolicy: "fail" as const,
 };
 
+// Component names are embedded in `adapter.routing.<name>` telemetry IDs
+// (parse.ts TELEMETRY_ID_RE), so disallow trailing and consecutive hyphens.
 function safeComponentName(name: string): string {
-  if (!/^[a-z][a-z0-9-]{0,62}$/.test(name)) {
+  if (
+    typeof name !== "string" ||
+    name.length > 63 ||
+    !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
+  ) {
     throw new Error(`Invalid target component name ${JSON.stringify(name)}`);
   }
   return name;

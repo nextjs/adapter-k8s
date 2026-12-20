@@ -4,7 +4,11 @@ import path from "node:path";
 import { stateFileName } from "./infrastructure-validation.js";
 import { validateScaling, type PoolScaling } from "./build-policy.js";
 import { execCapture, execCaptureStdin } from "./exec.js";
-import { BUILD_ID_RE, resolveK8sNamespace } from "../emit/templates/utils.js";
+import {
+  assertSafeReleaseName,
+  BUILD_ID_RE,
+  resolveK8sNamespace,
+} from "../emit/templates/utils.js";
 import { DIGEST_RE } from "../pipeline/digests.js";
 import type { TargetPlatform } from "../target-platform.js";
 
@@ -401,6 +405,7 @@ export async function writeState(
   opts?: { clusterOnly?: boolean },
 ): Promise<void> {
   const namespace = resolveK8sNamespace(configuredNamespace);
+  if (releaseName) assertSafeReleaseName(releaseName);
   const clusterOnly = opts?.clusterOnly === true;
   if (clusterOnly && !releaseName) {
     throw new Error(
@@ -626,6 +631,7 @@ function parseStateConfigMap(
 }
 
 async function readClusterState(releaseName: string, namespace: string): Promise<ClusterStateRead> {
+  assertSafeReleaseName(releaseName);
   const cmName = configMapName(releaseName);
   const result = await execCapture("kubectl", STATE_GET_ARGS(cmName, namespace), {
     timeoutMs: KUBECTL_TIMEOUT_MS,

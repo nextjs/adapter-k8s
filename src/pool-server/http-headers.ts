@@ -53,13 +53,25 @@ export function parseConnectionNominatedHeaders(
   return nominated;
 }
 
-/** Strip RFC 9110 §7.6.1 hop-by-hop headers from an upstream response header map. */
+/**
+ * Strip RFC 9110 §7.6.1 hop-by-hop headers (including any headers nominated by the upstream's
+ * `Connection` header) from an upstream response header map.
+ */
 export function stripHopByHopHeaders(
   headers: IncomingMessage["headers"],
 ): Record<string, string | string[]> {
+  const connectionValues: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined || name.toLowerCase() !== "connection") continue;
+    if (Array.isArray(value)) connectionValues.push(...value);
+    else connectionValues.push(value);
+  }
+  const nominated = parseConnectionNominatedHeaders(connectionValues);
   const out: Record<string, string | string[]> = {};
   for (const [name, value] of Object.entries(headers)) {
-    if (value === undefined || HOP_BY_HOP_HEADERS.has(name.toLowerCase())) continue;
+    if (value === undefined) continue;
+    const lower = name.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower) || nominated.has(lower)) continue;
     out[name] = value;
   }
   return out;

@@ -991,10 +991,14 @@ export function assertSafePoolName(poolName: string): void {
 
 /** Target component name emitted into pod env and bounded OTEL attributes. */
 export function assertSafeTelemetryProviderName(providerName: string): void {
-  if (typeof providerName !== "string" || !/^[a-z][a-z0-9-]{0,62}$/.test(providerName)) {
+  if (
+    typeof providerName !== "string" ||
+    providerName.length > 63 ||
+    !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(providerName)
+  ) {
     throw new Error(
       `Invalid telemetry provider name ${JSON.stringify(providerName)}: expected a target ` +
-        `component name (lowercase letters, digits and hyphens, max 63 characters).`,
+        `component name (lowercase letters, digits and single hyphens, max 63 characters).`,
     );
   }
 }

@@ -34,7 +34,7 @@ export interface BuildStagerOptions {
 }
 
 const EXTERNAL_ASSET_DIR = ".adapter-k8s-external";
-const ADAPTER_PACKAGE_ROOT = path.resolve(ADAPTER_MODULE_DIR, "..");
+export const ADAPTER_PACKAGE_ROOT = path.resolve(ADAPTER_MODULE_DIR, "..");
 
 function isPathWithin(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root + path.sep);
@@ -76,7 +76,16 @@ function knownPackageStoreRoots(): string[] {
   ];
   return candidates
     .filter((entry): entry is string => Boolean(entry && path.isAbsolute(entry)))
-    .map((entry) => path.resolve(entry));
+    .map((entry) => {
+      const resolved = path.resolve(entry);
+      // Canonicalize store roots when they exist so symlinked parent paths (e.g. macOS
+      // `/var -> /private/var` or a symlinked PNPM_HOME) match `realpath(absSource)`.
+      try {
+        return realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    });
 }
 
 function isInsideKnownPackageStore(canonicalPath: string): boolean {
@@ -84,15 +93,37 @@ function isInsideKnownPackageStore(canonicalPath: string): boolean {
 }
 
 function isInsideApprovedNodeModules(absPath: string, approvedRoots: readonly string[]): boolean {
+  const resolved = path.resolve(absPath);
+  // First check the fast lexical path when projectDir/repoRoot is already canonical.
   for (const root of approvedRoots) {
-    if (!isPathWithin(root, absPath)) continue;
-    const rel = path.relative(root, absPath);
+    if (!isPathWithin(root, resolved)) continue;
+    const rel = path.relative(root, resolved);
     if (rel.split(path.sep).includes("node_modules")) return true;
+  }
+  // When projectDir or a parent traverses a symlink (e.g. macOS `/var -> /private/var` or a
+  // symlinked workspace), `approvedRoots` holds canonical paths while `absPath` may still carry
+  // the symlinked prefix. Canonicalize the parent directory of each `node_modules` segment
+  // (without following the leaf package symlink itself) so legitimate package-store links under
+  // an approved `node_modules/` are accepted while symlinked escape dirs outside the project
+  // remain rejected.
+  const segments = resolved.split(path.sep);
+  for (let i = 1; i < segments.length; i++) {
+    if (segments[i] !== "node_modules") continue;
+    const nmParent = segments.slice(0, i).join(path.sep) || path.sep;
+    let realNmParent = nmParent;
+    try {
+      realNmParent = realpathSync(nmParent);
+    } catch {
+      // keep lexical parent if nonexistent
+    }
+    if (approvedRoots.some((root) => isPathWithin(root, realNmParent))) {
+      return true;
+    }
   }
   return false;
 }
 
-function parseEnvAllowedAssetRoots(): string[] {
+export function parseEnvAllowedAssetRoots(): string[] {
   const raw = process.env.ADAPTER_K8S_ALLOWED_ASSET_ROOTS;
   if (!raw) return [];
   return raw
@@ -101,7 +132,7 @@ function parseEnvAllowedAssetRoots(): string[] {
     .filter((entry) => entry.length > 0 && path.isAbsolute(entry));
 }
 
-async function resolveCanonicalRoots(roots: readonly string[]): Promise<string[]> {
+export async function resolveCanonicalRoots(roots: readonly string[]): Promise<string[]> {
   const out = new Set<string>();
   for (const root of roots) {
     const resolved = path.resolve(root);
@@ -160,15 +191,27 @@ export async function assertSafeDirectoryTree(
   approvedRoots: readonly string[],
   allowAdapterCacheHandler = false,
   visited: Set<string> = new Set(),
+  ancestorStack: ReadonlySet<string> = new Set(),
+  skipEntry?: (entryPath: string) => boolean,
 ): Promise<void> {
+  if (ancestorStack.has(realDirRoot)) {
+    throw new Error(
+      `[adapter-k8s] Refusing to stage cyclic directory symlink "${dirPath}" ` +
+        `(canonical: "${realDirRoot}"): target points to an ancestor directory and ` +
+        `would recurse indefinitely when dereferenced.`,
+    );
+  }
   if (visited.has(realDirRoot)) return;
   visited.add(realDirRoot);
+  const nextAncestors = new Set(ancestorStack);
+  nextAncestors.add(realDirRoot);
   const treeRoots = approvedRoots.includes(realDirRoot)
     ? approvedRoots
     : [...approvedRoots, realDirRoot];
   const entries = await readdir(dirPath);
   for (const entry of entries) {
     const entryPath = path.join(dirPath, entry);
+    if (skipEntry?.(entryPath)) continue;
     const entryLstat = await lstat(entryPath);
     if (entryLstat.isSymbolicLink()) {
       const realTarget = await realpath(entryPath).catch(() => null);
@@ -182,6 +225,13 @@ export async function assertSafeDirectoryTree(
       });
       const targetStat = statSync(realTarget);
       if (targetStat.isDirectory()) {
+        if (nextAncestors.has(realTarget)) {
+          throw new Error(
+            `[adapter-k8s] Refusing to stage cyclic directory symlink "${entryPath}" ` +
+              `(canonical: "${realTarget}"): target points to an ancestor directory and ` +
+              `would recurse indefinitely when dereferenced.`,
+          );
+        }
         await assertSafeDirectoryTree(
           realTarget,
           realTarget,
@@ -189,6 +239,8 @@ export async function assertSafeDirectoryTree(
           treeRoots,
           allowAdapterCacheHandler,
           visited,
+          nextAncestors,
+          skipEntry,
         );
       }
     } else if (entryLstat.isDirectory()) {
@@ -205,6 +257,8 @@ export async function assertSafeDirectoryTree(
         treeRoots,
         allowAdapterCacheHandler,
         visited,
+        nextAncestors,
+        skipEntry,
       );
     } else {
       const realEntry = await realpath(entryPath).catch(() => entryPath);
@@ -232,10 +286,18 @@ export function assertStagedWithin(
   absDest: string,
   destRelativePath: string,
 ): void {
-  if (absDest !== stageDir && !absDest.startsWith(stageDir + path.sep)) {
+  // Normalize both paths before prefix comparison so a caller-supplied trailing slash on
+  // `stageDir` (e.g. `stageDirOverride = "/tmp/ctx/"`) does not produce a double separator
+  // and falsely reject every valid in-context destination.
+  const normalizedStageDir = path.resolve(stageDir);
+  const normalizedAbsDest = path.resolve(absDest);
+  if (
+    normalizedAbsDest !== normalizedStageDir &&
+    !normalizedAbsDest.startsWith(normalizedStageDir + path.sep)
+  ) {
     throw new Error(
       `[adapter-k8s] Refusing to stage outside the Docker build context: ` +
-        `"${destRelativePath}" resolves to ${absDest}, which is not under ${stageDir}. ` +
+        `"${destRelativePath}" resolves to ${normalizedAbsDest}, which is not under ${normalizedStageDir}. ` +
         `A traced-asset key containing ".." (a dependency above the tracing root — a ` +
         `file:/link: dependency, a pnpm store outside the tree, or a narrow ` +
         `outputFileTracingRoot) would either be missing from the image or overwrite files ` +
@@ -265,8 +327,13 @@ const RESERVED_CONTEXT_FILES = new Set([
 ]);
 
 export function isReservedContextDest(relDest: string): boolean {
-  const normalized = path.normalize(relDest).split(path.sep).join("/");
+  const normalized = path.normalize(relDest).split(path.sep).join("/").replace(/\/+$/, "");
   return (
+    // Never let a traced asset (especially a directory keyed as `.`, `./`, or `""`) land on
+    // the context root itself — `cp(..., stageDir)` would merge directly over `package.json`,
+    // `pool-server.cjs`, and `config/*`.
+    normalized === "." ||
+    normalized === "" ||
     normalized === "config" ||
     normalized.startsWith("config/") ||
     RESERVED_CONTEXT_FILES.has(normalized)
@@ -379,13 +446,46 @@ export class BuildStager {
     //     bytes inside the image instead of silently dropping them (or clobbering the repo).
     const segments = path.normalize(repoRootRelativeKey).split(path.sep);
     const lastNodeModules = segments.lastIndexOf("node_modules");
-    const rebased =
+    let rebased =
       lastNodeModules === -1
         ? path.join(
             EXTERNAL_ASSET_DIR,
             ...segments.filter((s) => s !== ".." && s !== "." && s !== ""),
           )
         : path.join(...segments.slice(lastNodeModules));
+    // If rebasing an outside-root `node_modules/<pkg>/...` asset would collide with a
+    // different app-local installation of `<pkg>`, relocate the external copy under
+    // `node_modules/.adapter-hoisted/` so the app's own package keeps the bare lookup path
+    // (same shadowing rule as `stagedRepoPath` for in-repo hoisted packages).
+    if (lastNodeModules !== -1 && rebased.startsWith("node_modules" + path.sep)) {
+      const rebasedParts = rebased.split(path.sep);
+      if (rebasedParts[1] !== ".pnpm") {
+        const pkgLen = rebasedParts[1]?.startsWith("@") ? 3 : 2;
+        if (rebasedParts.length >= pkgLen) {
+          const packagePath = rebasedParts.slice(0, pkgLen).join(path.sep);
+          const localPkg = path.join(normalizedProjectDir, packagePath);
+          if (existsSync(localPkg)) {
+            const realLocal = (() => {
+              try {
+                return realpathSync(localPkg);
+              } catch {
+                return localPkg;
+              }
+            })();
+            const realAbs = (() => {
+              try {
+                return realpathSync(abs);
+              } catch {
+                return abs;
+              }
+            })();
+            if (!isPathWithin(realLocal, realAbs)) {
+              rebased = path.join("node_modules", ".adapter-hoisted", rebased);
+            }
+          }
+        }
+      }
+    }
     if (!this.rebasedAssetWarnings.has(repoRootRelativeKey)) {
       this.rebasedAssetWarnings.add(repoRootRelativeKey);
       console.warn(
@@ -425,11 +525,12 @@ export class BuildStager {
       ? sourcePath
       : path.resolve(projectDir, sourcePath);
 
-    const stageDir =
+    const stageDir = path.resolve(
       stageDirOverride ??
-      (isShared
-        ? path.join(projectDir, OUTPUT_DIR(), "shared-context")
-        : path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"));
+        (isShared
+          ? path.join(projectDir, OUTPUT_DIR(), "shared-context")
+          : path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context")),
+    );
 
     // path.join normalizes, so `..` segments are resolved here — assert containment on the
     // RESULT (a `../`-keyed asset throws rather than escaping).

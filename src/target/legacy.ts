@@ -104,8 +104,10 @@ export function resolveConfiguredTarget(config: K8sAdapterConfig): ResolvedConfi
       source: "legacy-provider",
       providerName: "generic",
       definition: defineTarget({
+        // Match deploy.ts: an empty nodeCidrs array means no static override, so fall back to
+        // cluster discovery rather than emitting an invalid empty static CIDR list.
         cluster: kubernetesCluster(
-          generic?.nodeCidrs
+          generic?.nodeCidrs && generic.nodeCidrs.length > 0
             ? {
                 network: {
                   podCidrs: { kind: "kubernetes-node-pod-cidrs" },

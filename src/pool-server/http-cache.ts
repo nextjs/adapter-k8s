@@ -50,17 +50,14 @@ export function ifNoneMatchMatches(value: string | undefined, etag: string): boo
 
     const start = i;
     i++;
-    let escaped = false;
-    while (i < trimmed.length) {
-      const ch = trimmed[i]!;
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') break;
-      i++;
-    }
-    if (i >= trimmed.length) break; // unterminated quoted entity-tag
-    const candidate = trimmed.slice(start, i + 1);
-    i++;
+    // RFC 9110 §8.8.3: `opaque-tag = DQUOTE *etagc DQUOTE` where `\` (%x5C) is an ordinary
+    // literal character with no quoted-pair escaping. Treating `\"` as an escaped quote
+    // swallows the closing DQUOTE of a valid tag ending in `\` and breaks parsing of the
+    // remaining list members.
+    const end = trimmed.indexOf('"', i);
+    if (end === -1) break; // unterminated quoted entity-tag
+    const candidate = trimmed.slice(start, end + 1);
+    i = end + 1;
     while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i++;
     if (i < trimmed.length && trimmed[i] !== ",") {
       // Trailing garbage after closing quote: skip to next comma rather than matching.

@@ -557,9 +557,9 @@ export function buildHelmUpgradeArgs(options: {
     retentionScaleTargets,
   } = options;
   const namespace = resolveK8sNamespace(configuredNamespace);
-  // H2: these values land in `helm --set` assignments — reject helm metacharacters
-  // (","  "\"  quotes) before they can split one assignment into several. The buildId
-  // comes from generateBuildId()/git refs and the registry from infrastructure.json.
+  // H2: these values land in `helm --set` assignments and positional argv — reject helm/flag
+  // metacharacters before they can split one assignment or inject an option.
+  assertSafeReleaseName(releaseName);
   assertSafeBuildId(buildId);
   assertSafeImageRegistry(registry);
   if (previousBuildId) assertSafeBuildId(previousBuildId);
@@ -1026,6 +1026,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     yes,
   } = options;
 
+  // Validate at entry before releaseName reaches any subprocess argv or dry-run output.
+  assertSafeReleaseName(releaseName);
+
   const infraPath = infrastructurePath(projectDir);
   if (!existsSync(infraPath)) {
     throw new Error(
@@ -1049,6 +1052,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   if (infra.projectId) assertSafeProjectId(infra.projectId);
   if (infra.cacheProjectId) assertSafeProjectId(infra.cacheProjectId);
   if (infra.region) assertSafeRegion(infra.region);
+  if (infra.cacheRegion) assertSafeRegion(infra.cacheRegion);
   const namespace = resolveK8sNamespace(infra.namespace);
   if (infra.containerRegistry) assertSafeImageRegistry(infra.containerRegistry);
   // Without a registry, docker tags and the helm --set image registry can't be formed —

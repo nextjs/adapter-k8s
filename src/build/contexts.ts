@@ -1,6 +1,6 @@
 // src/build/contexts.ts
 import { constants, existsSync } from "node:fs";
-import { cp, readdir, rm } from "node:fs/promises";
+import { cp, readdir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import {
   generateDockerfile,
@@ -29,6 +29,13 @@ import type {
   StaticAssetEntry,
 } from "../types.js";
 import { OUTPUT_DIR, readAdapterBundle, readJsonFile, writeOutputFile } from "./config-loader.js";
+import {
+  ADAPTER_PACKAGE_ROOT,
+  assertCanonicalSourceAllowed,
+  assertSafeDirectoryTree,
+  parseEnvAllowedAssetRoots,
+  resolveCanonicalRoots,
+} from "./staging.js";
 import {
   resolveAndCopyExternals,
   resolveDepDir,
@@ -251,6 +258,31 @@ export async function stagePoolContexts(
     // runtime location; the pool server restores it at boot
     // (pool-server/fetch-cache-seed.ts).
     const distCacheDir = path.join(distDir, "cache");
+    // Enforce the same CWE-59 canonical source containment and `.k8s-adapter/` secret block
+    // as traced-assets before `cp(..., { dereference: true })` runs on distDir / fetch-cache.
+    const realProjectDir = await realpath(path.resolve(projectDir)).catch(() =>
+      path.resolve(projectDir),
+    );
+    const approvedRoots = await resolveCanonicalRoots([
+      realProjectDir,
+      repoRoot,
+      ADAPTER_PACKAGE_ROOT,
+      ...parseEnvAllowedAssetRoots(),
+    ]);
+    const realDistDir = await realpath(distDir).catch(() => path.resolve(distDir));
+    const realDistCacheDir = path.join(realDistDir, "cache");
+    assertCanonicalSourceAllowed(distDir, realDistDir, realProjectDir, approvedRoots);
+    await assertSafeDirectoryTree(
+      realDistDir,
+      realDistDir,
+      realProjectDir,
+      approvedRoots,
+      false,
+      new Set(),
+      new Set(),
+      (entryPath) =>
+        entryPath === realDistCacheDir || entryPath.startsWith(realDistCacheDir + path.sep),
+    );
     await cp(distDir, path.join(absSharedStageDirFull, distDirRel), {
       recursive: true,
       dereference: true,
@@ -259,6 +291,21 @@ export async function stagePoolContexts(
     });
     const sharedFetchCacheDir = path.join(distCacheDir, "fetch-cache");
     if (existsSync(sharedFetchCacheDir)) {
+      const realFetchCacheDir = await realpath(sharedFetchCacheDir).catch(() =>
+        path.resolve(sharedFetchCacheDir),
+      );
+      assertCanonicalSourceAllowed(
+        sharedFetchCacheDir,
+        realFetchCacheDir,
+        realProjectDir,
+        approvedRoots,
+      );
+      await assertSafeDirectoryTree(
+        realFetchCacheDir,
+        realFetchCacheDir,
+        realProjectDir,
+        approvedRoots,
+      );
       await cp(
         sharedFetchCacheDir,
         path.join(absSharedStageDirFull, ".k8s-adapter", "fetch-cache-seed"),
