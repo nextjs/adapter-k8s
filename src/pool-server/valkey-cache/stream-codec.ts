@@ -16,9 +16,9 @@ const DEFAULT_MAX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
 export function maxCacheEntryBytes(): number {
   const raw = process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES;
   if (raw === undefined || raw === "") return DEFAULT_MAX_CACHE_ENTRY_BYTES;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MAX_CACHE_ENTRY_BYTES;
-  return Math.floor(parsed);
+  // Validate whole bytes after rounding so e.g. "0.5" cannot disable all nonempty entries.
+  const bytes = Math.floor(Number(raw));
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : DEFAULT_MAX_CACHE_ENTRY_BYTES;
 }
 
 const warnedKeys = new Set<string>();
@@ -101,8 +101,9 @@ export async function drainEntryValue(
       if (value) {
         total += value.byteLength;
         if (total > maxBytes) {
-          // Stop pulling immediately so an over-cap stream can't grow memory without bound.
-          await reader.cancel().catch(() => undefined);
+          // A tee branch's cancellation promise can wait for the other branch to finish.
+          // Next may only read that branch after this write returns, so never await it.
+          void reader.cancel().catch(() => undefined);
           warnOnce(
             "oversize-entry",
             `[valkey-cache] a cache entry exceeded ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES (${maxBytes} bytes); it was not cached (further occurrences logged once per process)`,

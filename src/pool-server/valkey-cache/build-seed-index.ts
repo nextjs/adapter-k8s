@@ -56,17 +56,27 @@ function seedHeaders(headers: Record<string, string> | undefined): Record<string
  * carries one. Pages Router prerenders are deliberately absent for now — their cache entries
  * need `pageData` from the JSON sibling and nothing measured requires them yet.
  */
-export function buildSeedSources(assets: StaticAssetRecord[]): Map<string, SeedSource> {
+export function buildSeedSources(
+  assets: StaticAssetRecord[],
+  distDir = ".next",
+): Map<string, SeedSource> {
+  // Match the output directory, since a Pages Router route can itself be named /server/app/x.
+  const appPrefix = `${distDir}/server/app/`;
   const rscByPathname = new Map<string, string>();
   for (const asset of assets) {
-    if (asset.prerender && !asset.ppr && asset.pathname.endsWith(".rsc")) {
+    if (
+      asset.prerender &&
+      !asset.ppr &&
+      asset.pathname.endsWith(".rsc") &&
+      asset.filePath.startsWith(appPrefix)
+    ) {
       rscByPathname.set(asset.pathname.slice(0, -".rsc".length) || "/", asset.filePath);
     }
   }
   const sources = new Map<string, SeedSource>();
   for (const asset of assets) {
     if (!asset.prerender || asset.ppr) continue;
-    if (!asset.filePath.includes("server/app/") || !asset.filePath.endsWith(".html")) continue;
+    if (!asset.filePath.startsWith(appPrefix) || !asset.filePath.endsWith(".html")) continue;
     const source: SeedSource = {
       htmlPath: asset.filePath,
       status: asset.status ?? 200,
@@ -303,7 +313,8 @@ export function createBuildSeedLookup(options?: {
       const configDir = options?.configDir ?? process.env.CONFIG_DIR ?? "config";
       const manifestPath = path.resolve(appRoot, configDir, "static-assets.json");
       const assets = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as StaticAssetRecord[];
-      sources = buildSeedSources(assets);
+      const distDir = options?.distDir ?? process.env.ADAPTER_K8S_DIST_DIR ?? ".next";
+      sources = buildSeedSources(assets, path.relative(appRoot, path.resolve(appRoot, distDir)));
     } catch {
       // No manifest (local run, cache-disabled build) → no seeds. Cached as null so a missing
       // manifest costs one failed read per process, not one per request.
@@ -326,13 +337,13 @@ export function createBuildSeedLookup(options?: {
         return null;
       }
     }
+    // Both seed sources produce APP_PAGE values. Other kinds require different shapes.
+    if (ctx?.kind !== undefined && ctx.kind !== "APP_PAGE") return null;
     const map = load();
     const source = map?.get(cacheKey);
     if (!source) {
       // Keys the manifest doesn't carry — route-keyed PPR fallback shells, concrete PPR
-      // prerenders, segment-bearing entries — fall through to the filesystem mirror. Scoped
-      // to APP_PAGE (or unstated kind): PAGES/FETCH keys have different shapes.
-      if (ctx?.kind !== undefined && ctx.kind !== "APP_PAGE") return null;
+      // prerenders, segment-bearing entries — fall through to the filesystem mirror.
       try {
         const appRoot = options?.appRoot ?? cwd();
         return await fsMirrorSeed(

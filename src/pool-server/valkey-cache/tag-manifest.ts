@@ -80,6 +80,16 @@ export function maxTagLength(tag: string): number {
  */
 const MAX_MANIFEST_TAGS_PER_CALL = 256;
 
+/** Only store tags that can also be invalidated. The epoch field belongs to the adapter. */
+export function isManifestTag(tag: unknown): tag is string {
+  return (
+    typeof tag === "string" &&
+    tag.length > 0 &&
+    tag !== TAG_MANIFEST_EPOCH_FIELD &&
+    tag.length <= maxTagLength(tag)
+  );
+}
+
 /**
  * N83: the one filter both handlers use before a tag reaches the manifest keyspace. Previously the
  * classic handler `.filter(Boolean)`-ed its input while the V2 handler only rejected an empty
@@ -91,9 +101,7 @@ export function filterManifestTags(tags: readonly string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const tag of tags) {
-    if (typeof tag !== "string" || tag.length === 0) continue;
-    if (tag === TAG_MANIFEST_EPOCH_FIELD) continue;
-    if (tag.length > maxTagLength(tag)) continue;
+    if (!isManifestTag(tag)) continue;
     if (seen.has(tag)) continue;
     seen.add(tag);
     out.push(tag);
@@ -370,7 +378,10 @@ export function computeTagUpdate(
   if (durations) {
     const next: TagState = { ...existing, stale: now, at: now };
     if (typeof durations.expire === "number" && Number.isFinite(durations.expire)) {
-      next.expired = now + Math.max(0, durations.expire) * 1000;
+      const expired = now + Math.max(0, durations.expire) * 1000;
+      // Overflow would serialize as null. Treat it like any other non-finite duration
+      // so the previous expiration watermark survives the merge.
+      if (Number.isFinite(expired)) next.expired = expired;
     }
     return next;
   }

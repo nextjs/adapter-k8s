@@ -56,7 +56,7 @@ import { legacyInternalSecretName } from "../emit/templates/internal-secret.js";
 // service.ts). The blue/green cutover patches the active Service selector to this exact
 // value, so it MUST match the pod label byte-for-byte — a divergent local copy that
 // omitted the `b-` prefix drained the Service to zero endpoints and 503'd the site.
-import { sanitizeK8sName } from "../emit/templates/utils.js";
+import { defaultGkeClusterName, sanitizeK8sName } from "../emit/templates/utils.js";
 import {
   ADAPTER_RELEASE_LABEL,
   assertSafeBuildId,
@@ -1218,7 +1218,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const targetsGke = buildProvider === "gke";
     const canPinContext = Boolean(targetsGke && infra.projectId && infra.region && releaseName);
     if (!dryRun && canPinContext) {
-      const clusterName = `${releaseName}-cluster`;
+      const clusterName = defaultGkeClusterName(releaseName);
       console.log(`\n  → Connecting to GKE cluster "${clusterName}"...`);
       await execOrThrow(
         "gcloud",
@@ -1374,13 +1374,13 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   } else if (!dryRun && infra.projectId && infra.region && releaseName) {
     // Legacy artifacts predate typed network sources and use the historical GKE convention.
     podCidr = await discoverClusterPodCidr({
-      clusterName: `${releaseName}-cluster`,
+      clusterName: defaultGkeClusterName(releaseName),
       region: infra.region,
       projectId: infra.projectId,
       allowNoNetworkPolicy: allowNoNetworkPolicy ?? false,
     });
     nodeCidr = await discoverClusterNodeCidrs({
-      clusterName: `${releaseName}-cluster`,
+      clusterName: defaultGkeClusterName(releaseName),
       region: infra.region,
       projectId: infra.projectId,
       allowNoNetworkPolicy: allowNoNetworkPolicy ?? false,

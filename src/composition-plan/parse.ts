@@ -1334,7 +1334,9 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
 function parseVersion(version: string, path: string): [number, number, number] {
   const match = /^(?:v)?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
   if (!match) fail(path, "expected a semantic version such as 1.33.0");
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+  const parts: [number, number, number] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  if (!parts.every(Number.isSafeInteger)) fail(path, "version components must be safe integers");
+  return parts;
 }
 
 function compareVersion(a: [number, number, number], b: [number, number, number]): number {

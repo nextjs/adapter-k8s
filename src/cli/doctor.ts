@@ -7,6 +7,7 @@ import { sanitizeForTerminal } from "./terminal.js";
 import { checkContainerRuntime } from "./container-runtime.js";
 import {
   gcpDnsAuthorizationName,
+  defaultGkeClusterName,
   resolveK8sNamespace,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
@@ -298,7 +299,7 @@ export async function runDoctor(options: {
     assertSafeInfrastructure(infraCtx);
     namespace = resolveK8sNamespace(infraCtx.namespace);
     if (infraCtx.projectId && infraCtx.region) {
-      const clusterName = `${releaseName}-cluster`;
+      const clusterName = defaultGkeClusterName(releaseName);
       const credResult = await execCapture(
         "gcloud",
         [

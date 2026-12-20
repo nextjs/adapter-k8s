@@ -8,6 +8,7 @@ import { discoverBuildPools, recordedBuildPools } from "./pool-topology.js";
 import {
   poolResourceNames,
   sanitizeK8sName,
+  defaultGkeClusterName,
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 import { routingManifestSnapshotName } from "../emit/templates/routing-manifest-configmap.js";
@@ -177,7 +178,7 @@ export async function runRollback(options: {
         "container",
         "clusters",
         "get-credentials",
-        `${releaseName}-cluster`,
+        defaultGkeClusterName(releaseName),
         "--region",
         infra.region,
         "--project",
@@ -189,7 +190,7 @@ export async function runRollback(options: {
     if (credResult.exitCode !== 0) {
       // L14: gcloud stderr is externally influenced; strip control sequences before printing.
       throw new Error(
-        `Failed to connect to cluster "${releaseName}-cluster": ` +
+        `Failed to connect to cluster "${defaultGkeClusterName(releaseName)}": ` +
           `${sanitizeForTerminal(credResult.stderr.trim())}`,
       );
     }

@@ -12,6 +12,7 @@ import type {
   RoutingReadiness,
 } from "../composition-plan/types.js";
 import {
+  defaultGkeClusterName,
   assertSafeHostname,
   assertSafeAnnotationName,
   assertSafeGcpResourceName,
@@ -331,7 +332,7 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
         }
         if (managedCache.region !== undefined) assertSafeRegion(managedCache.region);
       }
-      const clusterName = configuredClusterName ?? `${context.releaseName}-cluster`;
+      const clusterName = configuredClusterName ?? defaultGkeClusterName(context.releaseName);
       assertSafeGkeClusterName(clusterName);
       const registryHost = context.imageRegistry.split("/")[0]!;
       let artifactRegistry:

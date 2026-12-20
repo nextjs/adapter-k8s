@@ -322,9 +322,8 @@ export function findBuildIdNameCollision(
 // names, and YAML that runs under privileged Workload-Identity service accounts. Guard
 // against injection / invalid-name errors at the boundary — never interpolate raw.
 //
-// releaseName is capped at 40 chars: it is prefixed into longer resource names
-// (`${releaseName}-routing-service`, GKE cluster `${releaseName}-cluster`, etc.) that
-// must each fit their own length limits (63 for K8s names, 40 for GKE clusters).
+// releaseName is capped at 40 chars. Derived resource names must each fit their
+// own limits. In particular, defaultGkeClusterName reserves room for the suffix.
 // Edge hyphens are rejected — the templates embed releaseName at the start of DNS-1123
 // resource names, where a leading/trailing hyphen renders an invalid name.
 // S17: the charset legitimately admits YAML 1.1 booleans (`on`, `no`, `y`) and all-numeric
@@ -406,8 +405,10 @@ export function assertSafeImageRegistry(registry: string): void {
 // A COMPLETE OCI image reference for a direct Deployment render:
 // `<registry>/<repo>[:tag][@sha256:…]`. Deliberately excludes the `"`/`\`/whitespace that
 // could break the scalar, and any scheme.
+// A port must precede a slash. Otherwise a numeric tag on a bare image can be
+// misread as a port, bypassing the tag length limit or permitting two tags.
 const IMAGE_REFERENCE_RE =
-  /^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(\/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9._-]{1,128})?(@sha256:[a-f0-9]{64})?$/;
+  /^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5}(?=\/))?(\/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[a-f0-9]{64})?$/;
 
 export function assertSafeImageReference(image: string): void {
   if (typeof image !== "string" || image.length > 512 || !IMAGE_REFERENCE_RE.test(image)) {
@@ -760,6 +761,17 @@ export function assertSafeGkeClusterName(
         `hyphens, starting with a letter and ending with a letter or digit.`,
     );
   }
+}
+
+// Keep every previously valid default. The digest comes last so a short release
+// named after the truncated prefix can never have the same "-cluster" name.
+export function defaultGkeClusterName(releaseName: string): string {
+  assertSafeReleaseName(releaseName);
+  const name = `${releaseName}-cluster`;
+  if (name.length <= 40) return name;
+  const digest = createHash("sha256").update(releaseName).digest("hex").slice(0, 12);
+  const suffix = `-cluster-${digest}`;
+  return releaseName.slice(0, 40 - suffix.length).replace(/-+$/, "") + suffix;
 }
 
 /** OCI registry host (with optional :port), e.g. us-central1-docker.pkg.dev or localhost:5000. */
@@ -1116,6 +1128,14 @@ export function gcpServiceAccountId(releaseName: string, suffix: "deploy" | "cli
   return `${prefix}-${hash}-${suffix}`;
 }
 
+// Flattening dots loses the distinction between a.b.org and a-b.org. Hash the original
+// identity for every name, including short names, so wildcard and literal host spellings
+// cannot claim one another's generated resource name.
+function certificateResourceName(raw: string, identity: string): string {
+  const hash = createHash("sha256").update(identity).digest("hex").slice(0, 12);
+  return `${raw.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
+}
+
 /**
  * Derive a Certificate Manager DNS authorization name (max 63 chars, RFC-1035 label) keyed on
  * the host's base domain (`example.com` and `*.example.com` share one DNS authorization).
@@ -1124,11 +1144,8 @@ export function gcpDnsAuthorizationName(releaseName: string, host: string): stri
   assertSafeReleaseName(releaseName);
   assertSafeHostname(host);
   const baseDomain = host.replace(/^\*\./, "");
-  const safeDomain = baseDomain.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
-  const raw = `${releaseName}-dns-auth-${safeDomain}`;
-  if (raw.length <= GCP_CERT_RESOURCE_MAX_LEN) return raw;
-  const hash = createHash("sha256").update(baseDomain).digest("hex").slice(0, 8);
-  return `${raw.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
+  const raw = `${releaseName}-dns-auth-${baseDomain.replaceAll(".", "-")}`;
+  return certificateResourceName(raw, baseDomain);
 }
 
 /**
@@ -1139,15 +1156,6 @@ export function gcpDnsAuthorizationName(releaseName: string, host: string): stri
 export function gcpCertMapEntryName(releaseName: string, host: string): string {
   assertSafeReleaseName(releaseName);
   assertSafeHostname(host);
-  const isWildcard = host.startsWith("*.");
-  const baseDomain = isWildcard ? host.slice(2) : host;
-  const safeDomain = baseDomain.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
-  const hash = createHash("sha256").update(host).digest("hex").slice(0, 8);
-  if (isWildcard) {
-    const prefix = `${releaseName}-certmap-entry-wildcard-${safeDomain}`;
-    return `${prefix.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
-  }
-  const raw = `${releaseName}-certmap-entry-${safeDomain}`;
-  if (raw.length <= GCP_CERT_RESOURCE_MAX_LEN) return raw;
-  return `${raw.slice(0, GCP_CERT_RESOURCE_MAX_LEN - hash.length - 1).replace(/-+$/, "")}-${hash}`;
+  const safeDomain = host.replace(/^\*\./, "wildcard.").replaceAll(".", "-");
+  return certificateResourceName(`${releaseName}-certmap-entry-${safeDomain}`, host);
 }

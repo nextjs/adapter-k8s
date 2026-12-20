@@ -24,8 +24,8 @@ import {
   computeTagUpdate,
   chunkManifestTags,
   filterManifestTags,
+  isManifestTag,
   isRootParamTag,
-  maxTagLength,
   MAX_CLOCK_SKEW_MS,
   parseTagState,
   TAG_MANIFEST_TTL_SECONDS,
@@ -148,8 +148,7 @@ export function capTags(raw: readonly string[]): string[] {
   const seen = new Set<string>();
   let rootParamCount = 0;
   for (const tag of raw) {
-    if (typeof tag !== "string" || tag.length === 0) continue;
-    if (tag.length > maxTagLength(tag)) continue;
+    if (!isManifestTag(tag)) continue;
     if (seen.has(tag)) continue;
     if (isRootParamTag(tag) && ++rootParamCount > MAX_ROOT_PARAM_TAGS) {
       // The one case where a marker IS dropped. Never silent: this is the shape that made the

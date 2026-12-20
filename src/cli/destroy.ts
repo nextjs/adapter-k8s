@@ -17,6 +17,7 @@ import {
   assertSafeRegion,
   assertSafeReleaseName,
   poolResourceNames,
+  defaultGkeClusterName,
   resolveK8sNamespace,
   sanitizeK8sName,
   stablePoolResourceNames,
@@ -759,7 +760,7 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
         `${preflight.serverVersion}`,
     );
   } else if (!dryRun && projectId && region) {
-    const clusterName = `${releaseName}-cluster`;
+    const clusterName = defaultGkeClusterName(releaseName);
     console.log(`  → Connecting to GKE cluster "${clusterName}"...`);
     const cred = await execCapture(
       "gcloud",
@@ -1569,7 +1570,7 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
   if (!usesCompositionPlan && projectId) {
     console.log("  Left in place (shared / expensive — remove manually if truly unused):");
     console.log(
-      `    • GKE cluster:        gcloud container clusters delete ${releaseName}-cluster --region ${region ?? "REGION"} --project ${projectId}`,
+      `    • GKE cluster:        gcloud container clusters delete ${defaultGkeClusterName(releaseName)} --region ${region ?? "REGION"} --project ${projectId}`,
     );
     console.log(
       `    • Artifact Registry:  gcloud artifacts repositories delete nextjs --location ${region ?? "REGION"} --project ${projectId}`,

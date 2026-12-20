@@ -296,6 +296,9 @@ The GKE journey provisions its own infrastructure. `init` idempotently creates t
 npx adapter-k8s init --project-id my-project --host app.example.com
 ```
 
+Certificate Manager resource names include a hash of the hostname. This keeps names distinct
+for hosts such as `a.b.example.com` and `a-b.example.com`.
+
 The GKE target composes `gkeCluster()` + `gatewayApiExposure` (controller-managed TLS via Certificate Manager, `gkeIngressSources()`, and `gkeHealthCheckPolicy()`) + `gkeNativeRouting()`, which hosts the ext_proc callout on the Google load balancer as a traffic extension. Backend health is an exposure capability, not a routing side effect: it emits one HealthCheckPolicy for the stable origin Service and none for per-pool Services.
 
 When composing this target by hand, give `gatewayApiExposure` exactly one

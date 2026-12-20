@@ -77,6 +77,20 @@ describe("buildSeedSources", () => {
 });
 
 describe("createBuildSeedLookup", () => {
+  it.each(["PAGES", "APP_ROUTE", "IMAGE"])(
+    "declines a manifest APP_PAGE when reading %s",
+    async (kind) => {
+      writeManifest([
+        asset({ pathname: "/page", filePath: ".next/server/app/page.html" }),
+        asset({ pathname: "/page.rsc", filePath: ".next/server/app/page.rsc" }),
+      ]);
+      stage(".next/server/app/page.html", "document");
+      stage(".next/server/app/page.rsc", "flight");
+      const lookup = createBuildSeedLookup({ appRoot });
+      expect(await lookup("/page", { kind })).toBeNull();
+    },
+  );
+
   it("returns an APP_PAGE entry with html, rscData, and the artifact mtime", async () => {
     writeManifest([
       asset({
@@ -272,27 +286,30 @@ describe("filesystem-mirror seeds (PPR shells, segments — sub-shell-generation
     expect(await lookup("/collide", { kind: "FETCH" })).toBeNull();
   });
 
-  it("manifest-based seeds still take precedence for keys they cover", async () => {
-    writeManifest([
-      asset({
-        pathname: "/covered",
-        filePath: ".next/server/app/covered.html",
-        headers: { "x-next-cache-tags": "manifest-tag" },
-      }),
-      asset({ pathname: "/covered.rsc", filePath: ".next/server/app/covered.rsc" }),
-    ]);
-    stage(".next/server/app/covered.html", "<html>covered</html>");
-    stage(".next/server/app/covered.rsc", "rsc");
-    stage(
-      ".next/server/app/covered.meta",
-      JSON.stringify({ headers: { "x-next-cache-tags": "disk-tag" } }),
-    );
-    const lookup = createBuildSeedLookup({ appRoot });
+  it.each([".next", "custom/dist"])(
+    "manifest-based seeds take precedence in %s",
+    async (distDir) => {
+      writeManifest([
+        asset({
+          pathname: "/covered",
+          filePath: `${distDir}/server/app/covered.html`,
+          headers: { "x-next-cache-tags": "manifest-tag" },
+        }),
+        asset({ pathname: "/covered.rsc", filePath: `${distDir}/server/app/covered.rsc` }),
+      ]);
+      stage(`${distDir}/server/app/covered.html`, "<html>covered</html>");
+      stage(`${distDir}/server/app/covered.rsc`, "rsc");
+      stage(
+        `${distDir}/server/app/covered.meta`,
+        JSON.stringify({ headers: { "x-next-cache-tags": "disk-tag" } }),
+      );
+      const lookup = createBuildSeedLookup({ appRoot, distDir });
 
-    const entry = await lookup("/covered", { kind: "APP_PAGE" });
-    expect(entry!.tags).toContain("manifest-tag");
-    expect(entry!.tags).not.toContain("disk-tag");
-  });
+      const entry = await lookup("/covered", { kind: "APP_PAGE" });
+      expect(entry!.tags).toContain("manifest-tag");
+      expect(entry!.tags).not.toContain("disk-tag");
+    },
+  );
 
   it("rejects path-traversal keys in fsMirrorSeed (including .., empty, backslash, null byte, and segmentPaths)", async () => {
     writeManifest([]);

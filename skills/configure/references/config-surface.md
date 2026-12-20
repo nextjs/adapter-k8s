@@ -100,7 +100,7 @@ kubernetesCluster({
 
 ### `gkeCluster(options?)`
 
-`projectId` / `region` fall back to `.k8s-adapter/infrastructure.json`; missing both is a build error. `clusterName` defaults to `<releaseName>-cluster`. Artifact Registry (`*.pkg.dev`) registries get gcloud-helper auth and AR digest lookup automatically.
+`projectId` / `region` fall back to `.k8s-adapter/infrastructure.json`; missing both is a build error. `clusterName` defaults to `<releaseName>-cluster` for release names up to 32 characters. Longer names use a shortened prefix and a hash of the release name to fit the 40-character cluster limit. Artifact Registry (`*.pkg.dev`) registries get gcloud-helper auth and AR digest lookup automatically.
 
 ### `gatewayApiExposure(options)`
 
