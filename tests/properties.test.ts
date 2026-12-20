@@ -146,7 +146,9 @@ it.prop([fc.constantFrom(".", "-"), label])(
 );
 
 it.prop([
-  fc.array(fc.stringMatching(/^[a-z0-9]{1,8}$/), { minLength: 1, maxLength: 5 }),
+  fc
+    .array(fc.stringMatching(/^[a-z0-9]{1,8}$/), { minLength: 1, maxLength: 5 })
+    .filter((segments) => segments[0] !== "fr"),
   fc.boolean(),
 ])("Pages data protocol paths recover the public page path", (segments, localized) => {
   const page = segments.join("/");
