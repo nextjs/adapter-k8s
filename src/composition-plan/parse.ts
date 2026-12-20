@@ -1279,12 +1279,22 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
   }
   const resource = string(parsed.resource, `${path}.resource`);
   if (!RESOURCE_RE.test(resource)) fail(`${path}.resource`, "invalid Kubernetes resource name");
+  if (resource === "secrets") {
+    fail(
+      `${path}.resource`,
+      "build-time resource hooks cannot emit secrets resources into composition plans",
+    );
+  }
   const metadata = object(parsed.metadata, `${path}.metadata`);
   exactKeys(metadata, ["name", "namespace", "labels", "annotations"], `${path}.metadata`);
   const name = validated(metadata.name, `${path}.metadata.name`, (candidate) => {
-    if (apiVersion === "v1" && kind === "Service") assertSafeServiceName(candidate);
-    else if (apiVersion === "v1" && kind === "Namespace") assertSafeNamespace(candidate);
-    else assertSafeKubernetesObjectName(candidate);
+    if (apiVersion === "v1" && (kind === "Service" || resource === "services")) {
+      assertSafeServiceName(candidate);
+    } else if (apiVersion === "v1" && (kind === "Namespace" || resource === "namespaces")) {
+      assertSafeNamespace(candidate);
+    } else {
+      assertSafeKubernetesObjectName(candidate);
+    }
   });
   const namespace = optionalString(metadata, "namespace", `${path}.metadata`, assertSafeNamespace);
   const labels = Object.hasOwn(metadata, "labels")
@@ -1331,8 +1341,16 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
   };
 }
 
+// Bound version length and restrict optional SemVer prerelease/build identifiers to the
+// RFC 2.0.0 charset `[0-9A-Za-z.-]+` (no control characters, ANSI escapes, quotes, or
+// unbounded suffixes), while accepting vendor tags such as `v1.33.4+k3s1` and `v1.35.1-gke.100`.
+const KUBERNETES_SEMVER_RE = /^(?:v)?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
 function parseVersion(version: string, path: string): [number, number, number] {
-  const match = /^(?:v)?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+  if (version.length > 128) {
+    fail(path, "expected a semantic version of at most 128 characters");
+  }
+  const match = KUBERNETES_SEMVER_RE.exec(version);
   if (!match) fail(path, "expected a semantic version such as 1.33.0");
   const parts: [number, number, number] = [Number(match[1]), Number(match[2]), Number(match[3])];
   if (!parts.every(Number.isSafeInteger)) fail(path, "version components must be safe integers");

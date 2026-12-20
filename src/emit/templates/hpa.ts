@@ -5,6 +5,7 @@ import {
   assertSafeBuildId,
   assertSafePoolName,
   assertSafeReleaseName,
+  formatYaml11Key,
   renderKeepAtBirthAnnotations,
 } from "./utils.js";
 
@@ -34,7 +35,7 @@ export function renderHPA({
   return `apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: ${hpaName}
+  name: ${formatYaml11Key(hpaName)}
   # GitOps PR2 keep-at-birth (§4.2): per-build resource — see deployment.ts.
 ${renderKeepAtBirthAnnotations("  ")}  labels:
     ${ADAPTER_RELEASE_LABEL}: "${releaseName}"
@@ -46,7 +47,7 @@ spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: ${deploymentName}
+    name: ${formatYaml11Key(deploymentName)}
   minReplicas: {{ (index .Values.pools "${poolName}").replicas.min }}
   maxReplicas: {{ (index .Values.pools "${poolName}").replicas.max }}
   metrics:

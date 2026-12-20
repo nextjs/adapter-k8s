@@ -21,6 +21,7 @@
 import {
   assertSafeKubernetesObjectName,
   assertSafeReleaseName,
+  formatYaml11Key,
   routingServiceResourceNames,
 } from "./utils.js";
 
@@ -77,7 +78,7 @@ spec:
   targetRefs:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
-      name: ${routeName}
+      name: ${formatYaml11Key(routeName)}
   extProc:
     - backendRefs:
         - name: ${routingNames.service}

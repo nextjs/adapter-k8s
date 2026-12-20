@@ -73,7 +73,7 @@ export function renderConfigMap({
   return `apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: ${safeName}
+  name: ${formatYaml11Key(safeName)}
 ${renderMetadataMap("labels", labels)}${renderMetadataMap("annotations", annotations, annotationHelmBlock)}data:
 ${dataEntries}
 `;

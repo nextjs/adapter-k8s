@@ -617,6 +617,7 @@ class RespClient implements ValkeyClient {
     // Retire this connection id so a second report about the SAME failure (the classic case: a
     // socket `error` event AND the connect promise's rejection) is a no-op.
     this.generation++;
+    const wasConnecting = this.connecting !== undefined;
     const socket = this.socket;
     this.socket = undefined;
     this.connecting = undefined;
@@ -624,12 +625,17 @@ class RespClient implements ValkeyClient {
     this.inboundBytes = 0;
     this.neededBytes = 0;
     // Open the circuit breaker (L17) — but only when the failure actually cost something: a
-    // connect failure, or in-flight commands that just paid for it (`queue.length > 0`, checked
-    // BEFORE the queue is drained below). A server-initiated close with an EMPTY queue (server
-    // `timeout`, NAT/proxy idle reaping — routine in k8s) is benign (N7): pre-breaker the client
-    // reconnected transparently on the next command, and opening here made that next cache read
-    // fail fast for circuitBreakerMs even though an immediate reconnect would have succeeded.
-    if (this.circuitBreakerMs > 0 && (fromConnectFailure || this.queue.length > 0)) {
+    // connect failure (including a socket error/close arriving while `connect()`/`AUTH` is still
+    // in flight, e.g. right after `-WRONGPASS` shifts `AUTH` off the queue), or in-flight commands
+    // that just paid for it (`queue.length > 0`, checked BEFORE the queue is drained below). A
+    // server-initiated close with an EMPTY queue on an established socket (server `timeout`,
+    // NAT/proxy idle reaping — routine in k8s) is benign (N7): pre-breaker the client reconnected
+    // transparently on the next command, and opening here made that next cache read fail fast for
+    // circuitBreakerMs even though an immediate reconnect would have succeeded.
+    if (
+      this.circuitBreakerMs > 0 &&
+      (fromConnectFailure || wasConnecting || this.queue.length > 0)
+    ) {
       // N8: wallClockNow, not Date.now — a patched Date.now throwing INSIDE ensureConnection
       // corrupted the connect state ("Connection closed" on every later command), silently
       // killing freshness checks. These circuit-breaker clock reads are load-bearing.

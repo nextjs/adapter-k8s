@@ -240,6 +240,10 @@ export class ValkeyCacheHandler implements CacheHandler {
   private readonly pendingSetWaitMs: number;
   /** In-process gate so a concurrent `get` waits for an in-flight `set` (interface contract). */
   private readonly pendingSets = new Map<string, Promise<void>>();
+  /** Gates whose local-front admission was fenced by another overlapping `set()` winning in Valkey
+   * while this gate was in flight (prevents an older write's post-eval admission from landing after
+   * a newer overlapping write committed to Valkey). */
+  private readonly supersededGates = new WeakSet<Promise<void>>();
   /** Cache Components decides whether work belongs to the static or runtime stage at an async-I/O
    * boundary. A Valkey round trip inside `get` therefore changes rendered output even on a HIT.
    * The bounded local front keeps reads microtask-fast after the pool has refreshed the shared tag
@@ -251,6 +255,10 @@ export class ValkeyCacheHandler implements CacheHandler {
   private localBytes = 0;
   // A unique symbol fences in-flight reads and writes during local invalidation.
   private manifestEpoch: string | symbol | undefined;
+  /** Monotonic CAS counter incremented whenever `prepareForInvocation` commits or discards
+   * `(manifestEpoch, versions)`. Prevents a slow concurrent preflight at the same tag epoch from
+   * rewinding `this.versions` back to a superseded entry version and re-enabling a stale warm. */
+  private preflightVersion = 0;
   private updatingTags = 0;
   private backingAvailable = true;
   /** Per-key warm ownership tokens so a concurrent set() or invalidation supersedes only
@@ -451,6 +459,7 @@ export class ValkeyCacheHandler implements CacheHandler {
    */
   async prepareForInvocation(): Promise<PreparedUseCacheRunner> {
     const initial = this.manifestEpoch;
+    const initialPreflightVersion = this.preflightVersion;
     if (this.updatingTags) return this.runner(undefined);
     let preparedEpoch: string | undefined;
     try {
@@ -467,8 +476,9 @@ export class ValkeyCacheHandler implements CacheHandler {
           ? await this.recheckLocalTags()
           : undefined;
       // Publish both snapshots together. A concurrent update, newer preflight,
-      // or outage must not let this request reinstate obsolete tag verdicts.
-      if (initial !== this.manifestEpoch) {
+      // or outage must not let this request reinstate obsolete tag verdicts or
+      // rewind `this.versions` at the same tag epoch.
+      if (initial !== this.manifestEpoch || initialPreflightVersion !== this.preflightVersion) {
         const sameSnapshot =
           this.manifestEpoch === epoch &&
           versions.every((version, i) => this.versions[i] === version);
@@ -479,7 +489,14 @@ export class ValkeyCacheHandler implements CacheHandler {
       // Tag epochs do not change when a peer replaces an entry. Drop every
       // superseded value before render. Refill a small bounded batch here so
       // alternating replicas do not continually regenerate the same hot key.
+      const previousVersions = this.versions;
       this.versions = versions;
+      for (const key of Array.from(this.warming.keys())) {
+        const slot = versionSlot(key);
+        if (previousVersions[slot] !== versions[slot]) {
+          this.warming.delete(key);
+        }
+      }
       const refresh: [string, string[]][] = [];
       for (const [key, entry] of this.localEntries) {
         if (stillValid && !stillValid(entry)) {
@@ -491,6 +508,7 @@ export class ValkeyCacheHandler implements CacheHandler {
         if (refresh.length < 8) refresh.push([key, entry.verifiedSoftTags]);
       }
       this.manifestEpoch = epoch;
+      this.preflightVersion++;
       preparedEpoch = epoch;
       this.backingAvailable = true;
       if (refresh.length)
@@ -503,6 +521,7 @@ export class ValkeyCacheHandler implements CacheHandler {
       // subsequent `get` is an immediate local miss.
       this.clearLocalEntries();
       this.manifestEpoch = undefined;
+      this.preflightVersion++;
       this.backingAvailable = false;
       logErrorRateLimited(
         "use-cache-prepare",
@@ -694,13 +713,24 @@ export class ValkeyCacheHandler implements CacheHandler {
       if (clamped === -1) return;
       stored = true;
       warnOnClockSkewClamp(clamped);
+      // If an overlapping `set()` replaced our gate while this write was in flight and committed
+      // (or is still admitting) an older entry locally before our newer write won in Valkey, evict
+      // any already-admitted local entry and fence the active gate from admitting afterward.
+      const activeGate = this.pendingSets.get(cacheKey);
+      if (activeGate !== gate) {
+        if (activeGate) this.supersededGates.add(activeGate);
+        this.removeLocalEntry(cacheKey);
+        this.warming.delete(cacheKey);
+        return;
+      }
       const invocation = this.preparedInvocations.getStore();
       if (
         invocation &&
         invocation.epoch !== undefined &&
         invocation.epoch === this.manifestEpoch &&
         this.backingAvailable &&
-        this.pendingSets.get(cacheKey) === gate
+        this.pendingSets.get(cacheKey) === gate &&
+        !this.supersededGates.has(gate)
       ) {
         // Preflight records only the epoch, not individual tag watermarks. Check explicit and
         // implicit tags before admitting a write, just as a backing warm does. This I/O belongs
@@ -728,7 +758,8 @@ export class ValkeyCacheHandler implements CacheHandler {
           invocation.epoch !== undefined &&
           invocation.epoch === this.manifestEpoch &&
           this.backingAvailable &&
-          this.pendingSets.get(cacheKey) === gate
+          this.pendingSets.get(cacheKey) === gate &&
+          !this.supersededGates.has(gate)
         ) {
           this.putLocalEntry(cacheKey, {
             tagSignature: tagSignature(tags, manifest),

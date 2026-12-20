@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/textproto"
 	"net/url"
 	"os"
 	"os/signal"
@@ -116,6 +117,9 @@ func (c *fileCache) get(id string) *cachedFile {
 }
 
 func (c *fileCache) put(f *cachedFile) {
+	if f == nil || len(f.data) > maxCacheBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries[f.id] != nil {
@@ -123,6 +127,9 @@ func (c *fileCache) put(f *cachedFile) {
 	}
 	for c.size+len(f.data) > maxCacheBytes || c.lru.Len() >= maxEntries {
 		e := c.lru.Back()
+		if e == nil {
+			break
+		}
 		delete(c.entries, e.Value.(*cachedFile).id)
 		c.size -= len(e.Value.(*cachedFile).data)
 		c.lru.Remove(e)
@@ -149,6 +156,9 @@ func (c *fileCache) putLargeEtag(id, etag string) {
 	}
 	for c.largeEtagsLRU.Len() >= maxEntries {
 		e := c.largeEtagsLRU.Back()
+		if e == nil {
+			break
+		}
 		delete(c.largeEtags, e.Value.(*cachedEtag).id)
 		c.largeEtagsLRU.Remove(e)
 	}
@@ -299,10 +309,76 @@ func (c *fileCache) serve(w http.ResponseWriter, r *http.Request, id string) {
 	serveContent(target, r, f, "")
 }
 
+// normalizeUnsatisfiableSuffixRanges rewrites suffix-byte-range-specs that are
+// unsatisfiable per RFC 9110 §14.1.2 (suffix-length 0 on any representation, or
+// any suffix range on a 0-byte representation) into an unsatisfiable open-ended
+// range (`math.MaxInt64-`). Go's stdlib http.ServeContent otherwise turns them
+// into invalid 206 responses with Content-Range: bytes N-(N-1)/N (e.g. bytes 0--1/0).
+func normalizeUnsatisfiableSuffixRanges(raw string, content io.ReadSeeker) (string, bool) {
+	const prefix = "bytes="
+	if !strings.HasPrefix(raw, prefix) {
+		return raw, false
+	}
+	parts := strings.Split(raw[len(prefix):], ",")
+	var (
+		changed    bool
+		checkedLen bool
+		isEmpty    bool
+	)
+	const unsatisfiableRange = "9223372036854775807-" // math.MaxInt64
+	for idx, part := range parts {
+		ra := textproto.TrimString(part)
+		if ra == "" {
+			continue
+		}
+		start, end, ok := strings.Cut(ra, "-")
+		if !ok {
+			continue
+		}
+		start, end = textproto.TrimString(start), textproto.TrimString(end)
+		if start != "" || end == "" || end[0] == '-' {
+			continue
+		}
+		i, err := strconv.ParseInt(end, 10, 64)
+		if err != nil || i < 0 {
+			continue
+		}
+		if i == 0 {
+			parts[idx] = unsatisfiableRange
+			changed = true
+			continue
+		}
+		if !checkedLen {
+			checkedLen = true
+			if size, seekErr := content.Seek(0, io.SeekEnd); seekErr == nil {
+				isEmpty = size == 0
+				_, _ = content.Seek(0, io.SeekStart)
+			}
+		}
+		if isEmpty {
+			parts[idx] = unsatisfiableRange
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	return prefix + strings.Join(parts, ","), true
+}
+
 func serveContent(w http.ResponseWriter, r *http.Request, content io.ReadSeeker, etag string) {
 	w.Header().Del("Content-Length")
+	w.Header().Del("Trailer")
 	if w.Header().Get("ETag") == "" && etag != "" {
 		w.Header().Set("ETag", etag)
+	}
+	if rawRange := r.Header.Get("Range"); rawRange != "" {
+		if norm, changed := normalizeUnsatisfiableSuffixRanges(rawRange, content); changed {
+			r2 := *r
+			r2.Header = r.Header.Clone()
+			r2.Header.Set("Range", norm)
+			r = &r2
+		}
 	}
 	// A zero modtime avoids inventing a Last-Modified validator from OCI layer timestamps.
 	// ServeContent implements HEAD, Range and HTTP preconditions after middleware ran.
@@ -315,6 +391,13 @@ func clearErrorHeaders(h http.Header) {
 	h.Del("Cache-Tag")
 	h.Del("X-Next-Cache-Tags")
 	h.Del("ETag")
+	h.Del("CDN-Cache-Control")
+	h.Del("Cloudflare-CDN-Cache-Control")
+	h.Del("Surrogate-Control")
+	h.Del("Expires")
+	h.Del("Last-Modified")
+	h.Del("Age")
+	h.Del("Trailer")
 }
 
 func assetError(w http.ResponseWriter) {
@@ -353,23 +436,36 @@ func upstreamIdleConnTimeout(env string) time.Duration {
 // ReverseProxy streaming and WebSocket support, including cancellation on disconnect.
 type assetWriter struct {
 	http.ResponseWriter
-	request *http.Request
-	cache   *fileCache
-	handled bool
+	request       *http.Request
+	cache         *fileCache
+	handled       bool
+	discardHeader http.Header
 }
 
 func (w *assetWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *assetWriter) Header() http.Header {
+	if w.handled {
+		if w.discardHeader == nil {
+			w.discardHeader = make(http.Header)
+		}
+		return w.discardHeader
+	}
+	return w.ResponseWriter.Header()
+}
 func (w *assetWriter) WriteHeader(status int) {
-	id := w.Header().Get(assetHeader)
-	w.Header().Del(assetHeader)
-	w.Header().Del(requestHeader)
-	if id != "" {
+	if w.handled {
+		return
+	}
+	vals := w.ResponseWriter.Header().Values(assetHeader)
+	w.ResponseWriter.Header().Del(assetHeader)
+	w.ResponseWriter.Header().Del(requestHeader)
+	if len(vals) > 0 {
 		w.handled = true
-		if status != 200 || (w.request.Method != "GET" && w.request.Method != "HEAD") {
+		if len(vals) != 1 || vals[0] == "" || status != 200 || (w.request.Method != "GET" && w.request.Method != "HEAD") {
 			assetError(w.ResponseWriter)
 			return
 		}
-		w.cache.serve(w.ResponseWriter, w.request, id)
+		w.cache.serve(w.ResponseWriter, w.request, vals[0])
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
@@ -401,6 +497,15 @@ func newProxyHandler(cache *fileCache, target *url.URL, idleConnTimeout time.Dur
 			p.Out.Header.Del(assetHeader)
 			p.Out.Header.Set(requestHeader, "1")
 		},
+		ModifyResponse: func(res *http.Response) error {
+			// When upstream authorizes an asset handoff, clear announced trailers so
+			// ReverseProxy does not add a Trailer header or mutate response headers
+			// after middle-cache serves the static asset with Content-Length.
+			if len(res.Header.Values(assetHeader)) > 0 {
+				res.Trailer = nil
+			}
+			return nil
+		},
 		Transport:     &http.Transport{Proxy: nil, DisableCompression: true, MaxIdleConnsPerHost: 64, IdleConnTimeout: idleConnTimeout},
 		FlushInterval: -1,
 		ErrorHandler:  proxyError,
@@ -425,10 +530,15 @@ func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Li
 		defer active.Done()
 		handler.ServeHTTP(w, r)
 	})
+	serveDone := make(chan struct{})
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-serveDone:
+			return
+		}
 		drain, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		if err := server.Shutdown(drain); err != nil {
@@ -442,7 +552,9 @@ func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Li
 		}
 	}()
 	err := server.Serve(listener)
+	close(serveDone)
 	if err != http.ErrServerClosed {
+		<-drained
 		return err
 	}
 	<-drained

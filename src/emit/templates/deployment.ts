@@ -14,6 +14,7 @@ import {
   assertSafeTelemetryProviderName,
   assertSafeReplicaCount,
   escapeHelmActions,
+  formatYaml11Key,
   renderImagePullSecrets,
   renderKeepAtBirthAnnotations,
   renderUserEnvBlocks,
@@ -417,7 +418,7 @@ export function renderDeployment({
   return `apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ${name}
+  name: ${formatYaml11Key(name)}
   # GitOps PR2 keep-at-birth (§4.2): under cutover.mode: job every PER-BUILD resource
   # protects itself from the sync that applies the NEXT bundle — without these the
   # reconciler prunes the SERVING build's Deployment before the cutover Job ever runs

@@ -155,13 +155,14 @@ it.prop([
 it.prop([
   fc.array(fc.stringMatching(/^[a-z0-9=; -]{1,20}$/), { maxLength: 4 }),
   fc.array(fc.stringMatching(/^[a-z0-9=; -]{1,20}$/), { maxLength: 4 }),
-  fc.array(
+  fc.uniqueArray(
     fc.tuple(
       headerToken.filter((k) => k !== "set-cookie"),
       headerValue,
       fc.nat(65535),
     ),
     {
+      selector: ([k]) => k.toLowerCase(),
       maxLength: 5,
     },
   ),

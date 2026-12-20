@@ -4,6 +4,7 @@ import { readBoundedUtf8, createRetentionReader } from "../retention.js";
 import type { RoutingManifest } from "../types.js";
 import { invokeNodeMiddleware } from "../next-runtime/middleware-entrypoint.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { isSameDeploymentRewrite, pagesRewriteSignalPath } from "../same-deployment-rewrite.js";
 import type { ProcessingResponse, HeaderValue } from "./ext-proc-types.js";
 import {
   buildImmediateResponse,
@@ -23,12 +24,14 @@ import {
   manifestNextConfig,
   matchesMiddleware,
   mergeHeaders,
+  mergeInvocationQuery,
   middlewareAuthoredRedirect,
   normalizeResolvedRedirect,
   parseForwardedProtocol,
   parseRequestUrl,
   prepareMiddlewareOverrideResponse,
   prepareRequest,
+  queryFromUrl,
   resolveOutputPathname,
   routingPathnames,
   routingPhases,
@@ -485,6 +488,7 @@ export function createRequestHandler(
       mwEvaluated: MwEvaluated;
       middlewareRequestHeaders?: Headers | undefined;
       resolvedHeaders?: Headers | undefined;
+      middlewareRewriteStatus?: number | undefined;
       // N40c (SECURITY/AVAILABILITY). The `:path` of the ORIGINAL request — the target the POOL
       // will actually see. See `wireTarget` below: the retry recursion resolves against a
       // REWRITTEN `:path`, but nothing ever mutates `:path` on the wire, so the dispatch proof
@@ -492,6 +496,18 @@ export function createRequestHandler(
       // OCTETS, not a string (A0-DP-2): this is a proof input, and the two tiers decode the
       // target's bytes differently (Envoy raw_value is UTF-8, the pool's `req.url` is latin1).
       wireTarget: Buffer;
+      wireAuthorityBytes?: Buffer | undefined;
+      wireRequestHeaders?: HeaderValue[] | undefined;
+      rewriteDepth?: number | undefined;
+      /** Accumulated metadata from same-deployment externalRewrite continuations (parity with resolve.ts). */
+      rewriteOrigin?:
+        | {
+            isDataRequest: boolean;
+            fallbackInvokePath: string;
+            rewriteQuery: Record<string, string | string[]>;
+            pagesRewriteSignal?: string | undefined;
+          }
+        | undefined;
     },
   ): Promise<ProcessingResponse> {
     // Single request deadline covering every async stage (including retained-build lookup,
@@ -551,6 +567,8 @@ export function createRequestHandler(
     // signed from the OCTETS (A0-DP-2); the decoded string below is what routing parses.
     const rawAuthorityBytes =
       getRawHeader(requestHeaders, ":authority") ?? getWireHeaderBytes(requestHeaders, "host");
+    const wireAuthorityBytes = retry ? retry.wireAuthorityBytes : rawAuthorityBytes;
+    const wireRequestHeaders = retry?.wireRequestHeaders ?? requestHeaders;
     const rawAuthority = rawAuthorityBytes?.toString("utf-8");
     const authority = rawAuthority ?? "localhost";
     // N10/N40 (SECURITY). Both tiers parse the request target through the SHARED
@@ -587,12 +605,13 @@ export function createRequestHandler(
     // A retained request must be resolved with that build's middleware and route table.
     // Clear every verdict so the stable origin performs the authenticated retention hop.
     if (
-      await retainedBuild(
+      !retry &&
+      (await retainedBuild(
         url,
         method,
         headers.get("x-deployment-id") ?? undefined,
         headers.get("next-action") ?? undefined,
-      )
+      ))
     ) {
       return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
@@ -646,7 +665,10 @@ export function createRequestHandler(
       return buildImmediateResponse(prep.status, { "content-type": "text/plain; charset=utf-8" });
     }
     if (prep.kind === "redirect") {
-      return buildImmediateResponse(prep.status, { location: prep.url.toString() });
+      const location = prep.url.toString();
+      const redirectHeaders: Record<string, string> = { location };
+      if (prep.status === 308) redirectHeaders["refresh"] = `0;url=${location}`;
+      return buildImmediateResponse(prep.status, redirectHeaders);
     }
     const resolveUrl = prep.url;
     // Fallback pathname for dispatch when resolution yields none. NEVER the raw
@@ -674,7 +696,7 @@ export function createRequestHandler(
     }
 
     let middlewareResponse: Response | undefined;
-    let middlewareRewriteStatus: number | undefined;
+    let middlewareRewriteStatus: number | undefined = retry?.middlewareRewriteStatus;
     // N40 (SECURITY). Captures the mutated request headers from responseToMiddlewareResult —
     // the x-middleware-override-headers / x-middleware-request-* / x-middleware-set-cookie
     // verdict resolved into one authoritative REPLACEMENT set. Transported to the pool as
@@ -818,7 +840,7 @@ export function createRequestHandler(
         // Spurious internal trailing-slash redirect — resolve the real target.
         const retried = requestHeaders.map((h) =>
           h.key === ":path"
-            ? { ...h, value: redirect.retryUrl.pathname + redirect.retryUrl.search }
+            ? { key: h.key, value: redirect.retryUrl.pathname + redirect.retryUrl.search }
             : h,
         );
         // Carry the ORIGINAL shed signal into the retry: the server-side withTimeout
@@ -835,7 +857,12 @@ export function createRequestHandler(
           mwEvaluated,
           middlewareRequestHeaders,
           resolvedHeaders: mergedResolvedHeaders,
+          middlewareRewriteStatus,
           wireTarget,
+          wireAuthorityBytes,
+          wireRequestHeaders,
+          rewriteDepth: retry?.rewriteDepth,
+          rewriteOrigin: retry?.rewriteOrigin,
         });
       }
       const redirectHeaders = mergeHeaders(retry?.resolvedHeaders, redirect.resolvedHeaders);
@@ -915,6 +942,72 @@ export function createRequestHandler(
 
     const externalRewrite = resolution.externalRewrite;
 
+    // Parity with pool-server/resolve.ts: `@next/routing` reports full-URL config rewrites
+    // targeting this deployment's own origin (and loopback-alias middleware rewrites such as
+    // `localhost` <-> `127.0.0.1`) as `externalRewrite`. Those are internal routing continuations,
+    // not outbound HTTP proxy hops; continue resolving internally while preserving the original
+    // wire inputs for dispatch-proof signing and header-budget accounting.
+    if (externalRewrite && isSameDeploymentRewrite(resolveUrl, externalRewrite)) {
+      const rewriteDepth = retry?.rewriteDepth ?? 0;
+      if (rewriteDepth >= 8) {
+        return buildImmediateResponse(508, { "content-type": "text/plain; charset=utf-8" });
+      }
+      const rewrittenTarget = externalRewrite.pathname + externalRewrite.search;
+      const rewrittenScheme = externalRewrite.protocol.replace(/:$/, "");
+      const continuationHeaders: HeaderValue[] = [
+        { key: ":path", value: rewrittenTarget },
+        { key: ":method", value: method },
+        { key: ":scheme", value: rewrittenScheme === "https" ? "https" : "http" },
+        { key: ":authority", value: externalRewrite.host },
+      ];
+      if (middlewareRequestHeaders) {
+        for (const [key, value] of middlewareRequestHeaders.entries()) {
+          if (key.toLowerCase() === "host") continue;
+          continuationHeaders.push({ key, value });
+        }
+        continuationHeaders.push({ key: "host", value: externalRewrite.host });
+      } else {
+        let sawHost = false;
+        for (const h of requestHeaders) {
+          if (h.key.startsWith(":")) continue;
+          if (h.key.toLowerCase() === "host") {
+            if (!sawHost) {
+              continuationHeaders.push({ key: "host", value: externalRewrite.host });
+              sawHost = true;
+            }
+            continue;
+          }
+          continuationHeaders.push(h);
+        }
+        if (!sawHost) continuationHeaders.push({ key: "host", value: externalRewrite.host });
+      }
+      const nextQuery = queryFromUrl(externalRewrite);
+      const prevOrigin = retry?.rewriteOrigin;
+      const mergedRewriteQuery = prevOrigin
+        ? (mergeInvocationQuery(prevOrigin.rewriteQuery, nextQuery) ?? {})
+        : nextQuery;
+      const pagesRewriteSignal =
+        prevOrigin?.pagesRewriteSignal ??
+        (prep.isDataRequest ? pagesRewriteSignalPath(externalRewrite, manifest) : undefined);
+      return handleRequest(continuationHeaders, shedSignal, {
+        middlewareAlreadyRan: true,
+        mwEvaluated,
+        middlewareRequestHeaders,
+        resolvedHeaders: mergedResolvedHeaders,
+        middlewareRewriteStatus,
+        wireTarget,
+        wireAuthorityBytes,
+        wireRequestHeaders,
+        rewriteDepth: rewriteDepth + 1,
+        rewriteOrigin: {
+          isDataRequest: Boolean(prevOrigin?.isDataRequest || prep.isDataRequest),
+          fallbackInvokePath: rewrittenTarget,
+          rewriteQuery: mergedRewriteQuery,
+          pagesRewriteSignal,
+        },
+      });
+    }
+
     // Pool ownership is looked up on the BASE pathname (RSC variants live in the same pool as
     // their page). The output id, however, must be the RSC-mapped variant so the handler
     // returns a flight payload instead of HTML — mirrors pool-server/resolve.ts.
@@ -954,7 +1047,7 @@ export function createRequestHandler(
     // (e.g. a destination's repeated `?item=one&item=two`) is silently dropped. Same
     // derivation as pool-server/resolve.ts (shared computeRewriteInvocation).
     const rscRequest = isRscRequest(headers, rscConfig);
-    const invocation: ReturnType<typeof computeRewriteInvocation> = externalRewrite
+    const rawInvocation: ReturnType<typeof computeRewriteInvocation> = externalRewrite
       ? { invokePath: undefined, invocationQuery: undefined }
       : computeRewriteInvocation({
           originalUrl: prep.originalUrl,
@@ -966,6 +1059,19 @@ export function createRequestHandler(
           invocationTarget: resolution.invocationTarget,
           resolvedPathname: resolution.resolvedPathname,
         });
+    const rewriteOrigin = retry?.rewriteOrigin;
+    const invocation: ReturnType<typeof computeRewriteInvocation> =
+      !externalRewrite && rewriteOrigin
+        ? {
+            invokePath: rewriteOrigin.isDataRequest
+              ? undefined
+              : (rawInvocation.invokePath ?? rewriteOrigin.fallbackInvokePath),
+            invocationQuery: mergeInvocationQuery(
+              rewriteOrigin.rewriteQuery,
+              rawInvocation.invocationQuery,
+            ),
+          }
+        : rawInvocation;
 
     // N19. next.config headers() + middleware response headers → carried as one JSON header
     // and applied to the RESPONSE by the pool (NOT emitted as request-header mutations).
@@ -996,7 +1102,8 @@ export function createRequestHandler(
           invocationQuery: invocation.invocationQuery,
         });
     const hasSignal = signal.rewrittenPath !== undefined || signal.rewrittenQuery !== undefined;
-    if (mergedResolvedHeaders || hasSignal) {
+    const pagesRewriteSignal = !externalRewrite ? rewriteOrigin?.pagesRewriteSignal : undefined;
+    if (mergedResolvedHeaders || hasSignal || pagesRewriteSignal !== undefined) {
       // Overwrite rather than defer to whatever middleware already set, so both tiers land on
       // the one shared derivation (Phase 1 does the same) instead of one tier trusting the
       // middleware adapter's value and the other computing its own.
@@ -1004,6 +1111,9 @@ export function createRequestHandler(
         new Headers(mergedResolvedHeaders ?? undefined),
         signal,
       );
+      if (pagesRewriteSignal !== undefined) {
+        responseHeaders.set("x-nextjs-rewrite", pagesRewriteSignal);
+      }
       const serialized = serializeHeaderMap(responseHeaders);
       if (serialized) setDispatch("x-resolved-headers", serialized);
     }
@@ -1113,16 +1223,16 @@ export function createRequestHandler(
       // P1: the revalidation credential (PRERENDER_REVALIDATE_REQUEST_HEADERS) is never set here —
       // it is cleared on egress, so the transcript binds it ABSENT, which is what the pool reads.
       for (const name of [...PROOF_COVERED_CONTEXT_HEADERS, ...proofHeaderNames]) {
-        covered[name] = getWireHeaderBytes(requestHeaders, name);
+        covered[name] = getWireHeaderBytes(wireRequestHeaders, name);
       }
       mutations.push({
         key: INTERNAL_DISPATCH_PROOF_HEADER,
         value: computeDispatchProof(internalSecret, {
           method,
           // N40c: the target the POOL will read back, not this pass's `:path` — they differ
-          // across the trailing-slash/i18n retry recursion (see `wireTarget`).
+          // across the trailing-slash/i18n retry and same-deployment rewrite recursions.
           target: wireTarget,
-          authority: rawAuthorityBytes,
+          authority: wireAuthorityBytes,
           headers: covered,
           proofHeaderNames,
           // A0-DP-5. Bind the mint time, so a captured exchange stops verifying once the window
@@ -1162,7 +1272,7 @@ export function createRequestHandler(
       // Everything the client sent that this response neither overwrites nor removes, plus the
       // pseudo-headers (`:path` becomes the upstream request line, which counts against the
       // same limit).
-      ...requestHeaders
+      ...wireRequestHeaders
         .filter((h) => {
           const k = h.key.toLowerCase();
           return !overwritten.has(k) && !clear.has(k);

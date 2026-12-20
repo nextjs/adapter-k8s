@@ -1736,9 +1736,12 @@ export function lookupPool(
   }
 
   for (const p of candidates) {
-    if (poolAssignments[p]) return poolAssignments[p];
+    if (Object.hasOwn(poolAssignments, p) && poolAssignments[p]) return poolAssignments[p];
   }
-  return poolAssignments["default"] ?? Object.values(poolAssignments)[0];
+  return (
+    (Object.hasOwn(poolAssignments, "default") ? poolAssignments["default"] : undefined) ??
+    Object.values(poolAssignments)[0]
+  );
 }
 
 // @next/routing locale-prefixes unprefixed request paths internally before
@@ -2324,7 +2327,7 @@ export function preferConcreteOutput(
   resolvedPathname: string,
   poolAssignments: Record<string, string>,
 ): string | undefined {
-  if (poolAssignments[resolvedPathname]) {
+  if (Object.hasOwn(poolAssignments, resolvedPathname) && poolAssignments[resolvedPathname]) {
     // The resolver's result is itself a known output; only override when it is
     // a dynamic template and a concrete output exists for the request path.
     if (!resolvedPathname.includes("[")) return undefined;
@@ -2337,7 +2340,7 @@ export function preferConcreteOutput(
     // malformed escape — leave as-is
   }
   for (const c of new Set(candidates)) {
-    if (c !== resolvedPathname && poolAssignments[c]) return c;
+    if (c !== resolvedPathname && Object.hasOwn(poolAssignments, c) && poolAssignments[c]) return c;
   }
   return undefined;
 }
@@ -2351,11 +2354,13 @@ export function normalizeMatchedPathname(
   pathname: string,
   poolAssignments: Record<string, string>,
 ): string {
-  if (poolAssignments[pathname]) return pathname;
+  if (Object.hasOwn(poolAssignments, pathname) && poolAssignments[pathname]) return pathname;
   for (const v of trailingSlashVariants(pathname)) {
-    if (poolAssignments[v]) return v;
+    if (Object.hasOwn(poolAssignments, v) && poolAssignments[v]) return v;
   }
-  if (pathname === "/" && poolAssignments["/index"]) return "/index";
+  if (pathname === "/" && Object.hasOwn(poolAssignments, "/index") && poolAssignments["/index"]) {
+    return "/index";
+  }
   return pathname;
 }
 
@@ -2472,12 +2477,14 @@ export function resolveRscOutput(
     if (segmentPrefetch && segmentPrefetch.length > 0) {
       const normalized = segmentPrefetch.replace(/^\/+/, "");
       const candidate = `${basePath}${rscConfig.prefetchSegmentDirSuffix ?? ""}/${normalized}${rscConfig.prefetchSegmentSuffix ?? ""}`;
-      if (poolAssignments[candidate]) return candidate;
+      if (Object.hasOwn(poolAssignments, candidate) && poolAssignments[candidate]) return candidate;
     }
   }
 
   const rscCandidate = `${basePath}${rscConfig.suffix}`;
-  if (poolAssignments[rscCandidate]) return rscCandidate;
+  if (Object.hasOwn(poolAssignments, rscCandidate) && poolAssignments[rscCandidate]) {
+    return rscCandidate;
+  }
 
   return matchedPathname;
 }
@@ -2666,7 +2673,9 @@ export function restoreRepeatedRewriteQuery(
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
 
-  const out = { ...query };
+  // Preserve null-prototype shape from filterInternalQuery/mergeInvocationQuery so downstream
+  // readers cannot collide with Object.prototype properties.
+  const out: Record<string, string | string[]> = Object.assign(Object.create(null), query);
   const candidates = [
     ...routes.beforeMiddleware,
     ...routes.beforeFiles,
@@ -2992,10 +3001,15 @@ export function localeAlignedRouteParamPathname(
 // Throws (→ 400 at the call site) when the Host header is not a bare authority.
 export function parseRequestUrl(target: string, hostHeader: string | undefined): URL {
   const rawHost = hostHeader ?? "localhost";
-  // A Host header with `/`, `\`, `?`, `#`, or `@` (e.g. "example.com/", "example.com?",
-  // "example.com#", ":@example.com") can normalize to empty search/hash/userinfo under WHATWG
-  // URL parsing; RFC 9110 §7.2 Host = uri-host [ ":" port ] forbids all of them.
-  if (/[/\\?#@]/.test(rawHost)) {
+  // A Host header with `/`, `\`, `?`, `#`, `@`, `,`, `%`, whitespace, C0/DEL control bytes, or
+  // a trailing empty port `:` can be silently stripped/normalized by WHATWG `new URL()` (which
+  // deletes `\t`/`\r`/`\n` anywhere and trims trailing C0 controls/spaces) or represent
+  // comma-folded duplicate Host headers; RFC 9110 §7.2 Host = uri-host [ ":" port ] forbids all
+  // of them. Keeping this aligned with websocket-upgrade.ts webSocketRequestAuthority prevents
+  // parser differentials between raw wire authority bytes (signed into dispatch proofs) and
+  // parsed URL hostnames.
+  // eslint-disable-next-line no-control-regex
+  if (!rawHost || rawHost.endsWith(":") || /[\x00-\x1f\x7f\s/\\?#@,%]/.test(rawHost)) {
     throw new Error("malformed Host header");
   }
   const base = new URL(`http://${rawHost}`);
