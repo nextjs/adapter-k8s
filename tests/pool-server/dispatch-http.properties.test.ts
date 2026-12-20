@@ -1109,64 +1109,88 @@ describe("HTTP/1.1 cross-pool and external-rewrite proxy properties", () => {
   it("never leaks stale Cache-Control, CDN-Cache-Control, Surrogate-Control, Expires, or ETag from resolvedHeaders onto 502/504 proxy errors", async () => {
     // Hanging upstream for 504 timeout testing
     const hangingUpstream = await track(startRawServer(() => undefined));
+    // Short-circuit DNS for the synthetic unreachable pool hostname so CI runners with slow
+    // external DNS resolvers return ENOTFOUND (502) immediately instead of timing out (504).
+    const origLookup = dns.lookup;
+    const lookupSpy = vi.spyOn(dns, "lookup").mockImplementation(((
+      hostname: string,
+      options: unknown,
+      cb?: unknown,
+    ) => {
+      if (hostname.startsWith("nonexistent-rel-")) {
+        const callback = (typeof options === "function" ? options : cb) as (
+          err: NodeJS.ErrnoException | null,
+        ) => void;
+        const err = Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), {
+          code: "ENOTFOUND",
+        });
+        queueMicrotask(() => callback(err));
+        return;
+      }
+      return (origLookup as (...args: unknown[]) => unknown)(hostname, options, cb);
+    }) as typeof dns.lookup);
 
-    await fc.assert(
-      fc.asyncProperty(
-        fc.constantFrom<"ssrf-502" | "timeout-504" | "cross-pool-502">(
-          "ssrf-502",
-          "timeout-504",
-          "cross-pool-502",
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom<"ssrf-502" | "timeout-504" | "cross-pool-502">(
+            "ssrf-502",
+            "timeout-504",
+            "cross-pool-502",
+          ),
+          fc.constantFrom(
+            "public, max-age=3600",
+            "public, s-maxage=86400",
+            "public, max-age=60, stale-while-revalidate=300",
+          ),
+          safeToken,
+          async (failureKind, cc, etagBody) => {
+            const resolvedHeaders = new Headers({
+              "cache-control": cc,
+              "cdn-cache-control": "public, max-age=600",
+              "surrogate-control": "max-age=600",
+              expires: "Wed, 21 Oct 2030 07:28:00 GMT",
+              etag: `"${etagBody}"`,
+              "content-type": "application/json",
+            });
+
+            const front = await startFront(
+              failureKind === "cross-pool-502"
+                ? {
+                    kind: "route",
+                    pool: "unreachable-pool",
+                    matchedPathname: "/api/down",
+                    routeMatches: null,
+                    resolvedHeaders,
+                  }
+                : {
+                    kind: "external-rewrite",
+                    url:
+                      failureKind === "ssrf-502"
+                        ? new URL("http://169.254.169.254/latest/meta-data/")
+                        : new URL(`http://127.0.0.1:${hangingUpstream.port}/hang`),
+                    resolvedHeaders,
+                  },
+              failureKind === "timeout-504"
+                ? { externalRewritePolicy: ALLOW_LOOPBACK_POLICY, proxyTimeoutMs: 60 }
+                : { releaseName: "nonexistent-rel", buildId: "dead1", handlerTimeoutMs: 500 },
+            );
+
+            const res = await sendHttp({ port: front.port, method: "GET", path: "/fail" });
+            expect(res.status).toBe(failureKind === "timeout-504" ? 504 : 502);
+            expect(res.headers["cache-control"]).toBeUndefined();
+            expect(res.headers["cdn-cache-control"]).toBeUndefined();
+            expect(res.headers["surrogate-control"]).toBeUndefined();
+            expect(res.headers["expires"]).toBeUndefined();
+            expect(res.headers["etag"]).toBeUndefined();
+            expect(res.headers["content-type"]).toContain("text/plain");
+          },
         ),
-        fc.constantFrom(
-          "public, max-age=3600",
-          "public, s-maxage=86400",
-          "public, max-age=60, stale-while-revalidate=300",
-        ),
-        safeToken,
-        async (failureKind, cc, etagBody) => {
-          const resolvedHeaders = new Headers({
-            "cache-control": cc,
-            "cdn-cache-control": "public, max-age=600",
-            "surrogate-control": "max-age=600",
-            expires: "Wed, 21 Oct 2030 07:28:00 GMT",
-            etag: `"${etagBody}"`,
-            "content-type": "application/json",
-          });
-
-          const front = await startFront(
-            failureKind === "cross-pool-502"
-              ? {
-                  kind: "route",
-                  pool: "unreachable-pool",
-                  matchedPathname: "/api/down",
-                  routeMatches: null,
-                  resolvedHeaders,
-                }
-              : {
-                  kind: "external-rewrite",
-                  url:
-                    failureKind === "ssrf-502"
-                      ? new URL("http://169.254.169.254/latest/meta-data/")
-                      : new URL(`http://127.0.0.1:${hangingUpstream.port}/hang`),
-                  resolvedHeaders,
-                },
-            failureKind === "timeout-504"
-              ? { externalRewritePolicy: ALLOW_LOOPBACK_POLICY, proxyTimeoutMs: 60 }
-              : { releaseName: "nonexistent-rel", buildId: "dead1", handlerTimeoutMs: 100 },
-          );
-
-          const res = await sendHttp({ port: front.port, method: "GET", path: "/fail" });
-          expect(res.status).toBe(failureKind === "timeout-504" ? 504 : 502);
-          expect(res.headers["cache-control"]).toBeUndefined();
-          expect(res.headers["cdn-cache-control"]).toBeUndefined();
-          expect(res.headers["surrogate-control"]).toBeUndefined();
-          expect(res.headers["expires"]).toBeUndefined();
-          expect(res.headers["etag"]).toBeUndefined();
-          expect(res.headers["content-type"]).toContain("text/plain");
-        },
-      ),
-      { numRuns: 12 },
-    );
+        { numRuns: 12 },
+      );
+    } finally {
+      lookupSpy.mockRestore();
+    }
   });
 
   it("relays upstream redirect Location intact and prevents protocol-relative open redirects in middleware redirects", async () => {
