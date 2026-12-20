@@ -887,7 +887,7 @@ export function computeDispatchProof(secret: string, inputs: DispatchProofInputs
   updateProofField(hmac, String(names.length));
   for (const name of names) {
     updateProofField(hmac, name);
-    updateProofField(hmac, inputs.headers[name]);
+    updateProofField(hmac, Object.hasOwn(inputs.headers, name) ? inputs.headers[name] : undefined);
   }
   return `${DISPATCH_PROOF_PREFIX}.${issuedAt}.${digest}.${hmac.digest("hex")}`;
 }
@@ -925,14 +925,16 @@ export function dispatchProofInputsFromRequest(
     body?: Buffer | undefined;
   },
 ): DispatchProofInputs {
-  const headers: Record<string, ProofFieldValue> = {};
+  const headers: Record<string, ProofFieldValue> = Object.create(null);
   for (const name of proofCoveredHeaderNames(request.proofHeaderNames)) {
-    headers[name] = wireHeaderBytes(name, request.headers[name]);
+    const raw = Object.hasOwn(request.headers, name) ? request.headers[name] : undefined;
+    headers[name] = wireHeaderBytes(name, raw);
   }
+  const rawHost = Object.hasOwn(request.headers, "host") ? request.headers["host"] : undefined;
   return {
     method: request.method ?? "GET",
     target: Buffer.from(request.target ?? "/", "latin1"),
-    authority: wireHeaderBytes("host", request.headers["host"]),
+    authority: wireHeaderBytes("host", rawHost),
     headers,
     proofHeaderNames: request.proofHeaderNames,
     issuedAtMs: options?.issuedAtMs ?? Date.now(),
@@ -1062,9 +1064,14 @@ function conditionPresent(cond: RouteHasCondition, headers: Headers, url: URL): 
       const cookie = headers.get("cookie");
       if (cookie && cond.key) {
         for (const part of cookie.split(";")) {
-          const [k, ...v] = part.trim().split("=");
+          // Match Next's cookie parser (next/dist/compiled/cookie): skip valueless segments
+          // with no `=` so `Cookie: session; session=real` cannot shadow the real cookie, and
+          // trim whitespace around `=` on both the name and value.
+          const eq = part.indexOf("=");
+          if (eq === -1) continue;
+          const k = part.slice(0, eq).trim();
           if (k === cond.key) {
-            let value = v.join("=").trim();
+            let value = part.slice(eq + 1).trim();
             if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
             try {
               actual = decodeURIComponent(value);
@@ -2910,7 +2917,9 @@ export function applyRewriteSignalHeaders(
  * of bug routing-common.ts exists to prevent.
  */
 export function serializeHeaderMap(headers: Headers): string | null {
-  const obj: Record<string, string | string[]> = {};
+  // Null-prototype object so a header literally named `__proto__` is stored as data rather than
+  // invoking Object.prototype's setter and vanishing from the serialized dispatch header map.
+  const obj: Record<string, string | string[]> = Object.create(null);
   for (const [key, value] of headers.entries()) {
     if (key.toLowerCase() === "set-cookie") continue;
     obj[key] = value;
@@ -2983,9 +2992,10 @@ export function localeAlignedRouteParamPathname(
 // Throws (→ 400 at the call site) when the Host header is not a bare authority.
 export function parseRequestUrl(target: string, hostHeader: string | undefined): URL {
   const rawHost = hostHeader ?? "localhost";
-  // A Host header with `/` or `\` (e.g. "example.com/" or "example.com\\") parses with
-  // `base.pathname === "/"` under WHATWG URL normalization, so reject slashes explicitly.
-  if (/[/\\]/.test(rawHost)) {
+  // A Host header with `/`, `\`, `?`, `#`, or `@` (e.g. "example.com/", "example.com?",
+  // "example.com#", ":@example.com") can normalize to empty search/hash/userinfo under WHATWG
+  // URL parsing; RFC 9110 §7.2 Host = uri-host [ ":" port ] forbids all of them.
+  if (/[/\\?#@]/.test(rawHost)) {
     throw new Error("malformed Host header");
   }
   const base = new URL(`http://${rawHost}`);

@@ -16,12 +16,63 @@ export function staticAssetEtag(content: Buffer): string {
   return `"${createHash("sha1").update(content).digest("base64url")}"`;
 }
 
+/**
+ * Weak comparison for RFC 9110 §13.1.2 `If-None-Match` (`"*"` or a comma-delimited list of
+ * entity-tags `[W/]"..."`). Commas are legal characters inside an opaque-tag, so splitting on
+ * `,` without quote awareness would let `"a,*,b"` falsely match `*` (spurious 304). `W/*` is
+ * likewise invalid and never matches.
+ */
 export function ifNoneMatchMatches(value: string | undefined, etag: string): boolean {
   if (!value) return false;
-  return value.split(",").some((candidate) => {
-    const normalized = candidate.trim().replace(/^W\//, "");
-    return normalized === "*" || normalized === etag;
-  });
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+
+  const targetOpaque = etag.replace(/^W\//, "");
+  let i = 0;
+  while (i < trimmed.length) {
+    while (
+      i < trimmed.length &&
+      (trimmed[i] === " " || trimmed[i] === "\t" || trimmed[i] === ",")
+    ) {
+      i++;
+    }
+    if (i >= trimmed.length) break;
+
+    if (trimmed.startsWith("W/", i)) i += 2;
+    if (trimmed[i] !== '"') {
+      // Unquoted or malformed member (e.g. `W/*` or bare token): skip to next comma.
+      const nextComma = trimmed.indexOf(",", i);
+      if (nextComma === -1) break;
+      i = nextComma + 1;
+      continue;
+    }
+
+    const start = i;
+    i++;
+    let escaped = false;
+    while (i < trimmed.length) {
+      const ch = trimmed[i]!;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') break;
+      i++;
+    }
+    if (i >= trimmed.length) break; // unterminated quoted entity-tag
+    const candidate = trimmed.slice(start, i + 1);
+    i++;
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i++;
+    if (i < trimmed.length && trimmed[i] !== ",") {
+      // Trailing garbage after closing quote: skip to next comma rather than matching.
+      const nextComma = trimmed.indexOf(",", i);
+      if (nextComma === -1) break;
+      i = nextComma + 1;
+      continue;
+    }
+    if (candidate === targetOpaque) return true;
+    if (i < trimmed.length && trimmed[i] === ",") i++;
+  }
+  return false;
 }
 
 /**

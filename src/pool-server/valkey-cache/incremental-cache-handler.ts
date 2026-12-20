@@ -422,7 +422,9 @@ function encodeValue(value: Record<string, unknown> | null): unknown {
   // IMAGE entries (kind === "IMAGE", used when images.customCacheHandler is on) carry a raw Buffer.
   if (Buffer.isBuffer(value.buffer)) out.buffer = { __b64: value.buffer.toString("base64") };
   if (value.segmentData instanceof Map) {
-    const seg: Record<string, string> = {};
+    // Null-prototype object so a segment key named "__proto__" is serialized as an own
+    // property rather than invoking Object.prototype.__proto__ and being dropped.
+    const seg: Record<string, string> = Object.create(null);
     for (const [k, v] of value.segmentData as Map<string, Buffer>) seg[k] = v.toString("base64");
     out.segmentData = { __segmap: seg };
   }

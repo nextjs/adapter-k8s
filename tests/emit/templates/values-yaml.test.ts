@@ -100,13 +100,15 @@ describe("renderValuesYaml", () => {
 
   it("N60: fills each scaling field independently, so a partial object can't emit `undefined`", () => {
     const values = JSON.parse(
-      render({ scaling: { min: 4 } }).slice(render({ scaling: { min: 4 } }).indexOf("{")),
+      render({ scaling: { min: 2 } }).slice(render({ scaling: { min: 2 } }).indexOf("{")),
     );
     expect(values.pools.ssr.replicas).toEqual({
-      min: 4,
+      min: 2,
       max: DEFAULT_POOL_SCALING.max,
       targetCPU: DEFAULT_POOL_SCALING.targetCPU,
     });
+    expect(() => render({ scaling: { min: 4 } })).toThrow(/scaling\.min \(4\) is greater than/);
+    expect(() => render({ scaling: { max: 0 } })).toThrow(/scaling\.max \(0\) must be at least 1/);
   });
 
   // -------------------------------------------------------------------------

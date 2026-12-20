@@ -55,7 +55,11 @@ export function routingManifestSnapshotName(releaseName: string, buildId: string
 }
 
 export function compositionPlanResourceName(releaseName: string, buildId: string): string {
-  return sanitizeK8sName(`${releaseName}-composition-${buildId}`);
+  // Same 8-hex digest suffix scheme as routingManifestSnapshotName: a 40-char release plus
+  // `-composition-` leaves only 10 chars before the 63-char cap, so without a digest distinct
+  // build ids sharing a prefix (e.g. date-prefixed CI builds) would truncate to the same name.
+  const digest = createHash("sha256").update(buildId).digest("hex").slice(0, 8);
+  return sanitizeK8sName(`${releaseName}-composition-${buildId}`, `-${digest}`);
 }
 
 /**
@@ -337,7 +341,11 @@ const RELEASE_NAME_RE = /^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/;
 const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const GCP_RESOURCE_NAME_RE = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
 const GKE_CLUSTER_NAME_RE = /^[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?$/;
-const REGISTRY_HOST_RE = /^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?$/;
+// OCI path component per distribution-spec (`[a-z0-9]+((.|_|__|-+)[a-z0-9]+)*`): allows
+// consecutive hyphens (valid in GCP projectIds, releaseNames, poolNames, and punycode hosts)
+// and double underscores while still rejecting `..` and edge separators.
+const OCI_SEGMENT = "[a-z0-9]+(?:(?:\\.|_|__|-+)[a-z0-9]+)*";
+const REGISTRY_HOST_RE = new RegExp(`^${OCI_SEGMENT}(?::([1-9][0-9]{0,4}))?$`);
 const VPC_NETWORK_PATH_RE =
   /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/global\/networks\/[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
 const CUSTOM_IAM_ROLE_ID_RE = /^[A-Za-z0-9_.]{3,64}$/;
@@ -347,13 +355,11 @@ const REGION_RE = /^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const HOSTNAME_RE =
   /^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 // OCI registry/repository prefix (no tag — the tag is the build id, applied separately).
-// Lowercase alnum with `.`/`_`/`-` separators and `/` path segments. The FIRST segment may
-// carry a `:port` — that is standard OCI host syntax (localhost:5511/x, registry.lan:5000/x),
-// and only a colon in the LAST segment would be a tag. This validator used to reject every
-// ported registry while its sibling IMAGE_REFERENCE_RE below allowed them — found by Phase
-// 2's first local-cluster deploy dying on "localhost:5511/adapter-e2e".
-const IMAGE_REGISTRY_RE =
-  /^[a-z0-9]+([._-][a-z0-9]+)*(:[0-9]{1,5})?(\/[a-z0-9]+([._-][a-z0-9]+)*)*$/;
+// Lowercase alnum with OCI separators and `/` path segments. The FIRST segment may carry a
+// `:port` (1..65535) — standard OCI host syntax (localhost:5511/x, registry.lan:5000/x).
+const IMAGE_REGISTRY_RE = new RegExp(
+  `^${OCI_SEGMENT}(?::([1-9][0-9]{0,4}))?(?:\\/${OCI_SEGMENT})*$`,
+);
 // Next.js build ids (default or from `generateBuildId()` — commonly a git ref in CI).
 // Excludes helm `--set` metacharacters (`,` `\`) and YAML/template breakouts (`"` `'` `{`).
 // Exported for non-throwing call sites (type guards such as cli/state.ts's isAdapterState)
@@ -393,8 +399,18 @@ export function assertSafeHostname(hostname: string): void {
  */
 export const UNCONFIGURED_IMAGE_REGISTRY = "REGISTRY";
 
+function isValidOptionalPort(portText: string | undefined): boolean {
+  if (portText === undefined) return true;
+  const port = Number(portText);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 export function assertSafeImageRegistry(registry: string): void {
-  if (typeof registry !== "string" || registry.length > 255 || !IMAGE_REGISTRY_RE.test(registry)) {
+  const match =
+    typeof registry === "string" && registry.length <= 255
+      ? IMAGE_REGISTRY_RE.exec(registry)
+      : null;
+  if (!match || !isValidOptionalPort(match[1])) {
     throw new Error(
       `Invalid image registry ${JSON.stringify(registry)}: must be a lowercase registry/repository ` +
         `path (e.g. "us-central1-docker.pkg.dev/my-project/nextjs"), no tag or scheme.`,
@@ -407,11 +423,14 @@ export function assertSafeImageRegistry(registry: string): void {
 // could break the scalar, and any scheme.
 // A port must precede a slash. Otherwise a numeric tag on a bare image can be
 // misread as a port, bypassing the tag length limit or permitting two tags.
-const IMAGE_REFERENCE_RE =
-  /^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5}(?=\/))?(\/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(@sha256:[a-f0-9]{64})?$/;
+const IMAGE_REFERENCE_RE = new RegExp(
+  `^${OCI_SEGMENT}(?::([1-9][0-9]{0,4})(?=\\/))?(?:\\/${OCI_SEGMENT})*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`,
+);
 
 export function assertSafeImageReference(image: string): void {
-  if (typeof image !== "string" || image.length > 512 || !IMAGE_REFERENCE_RE.test(image)) {
+  const match =
+    typeof image === "string" && image.length <= 512 ? IMAGE_REFERENCE_RE.exec(image) : null;
+  if (!match || !isValidOptionalPort(match[1])) {
     throw new Error(
       `Invalid image reference ${JSON.stringify(image)}: must be a plain OCI reference ` +
         `(e.g. "us-central1-docker.pkg.dev/p/r/nextjs-app-ssr:build1" or the same with ` +
@@ -779,7 +798,8 @@ export function assertSafeRegistryHost(
   host: unknown,
   field = "registry host",
 ): asserts host is string {
-  if (typeof host !== "string" || host.length > 253 || !REGISTRY_HOST_RE.test(host)) {
+  const match = typeof host === "string" && host.length <= 253 ? REGISTRY_HOST_RE.exec(host) : null;
+  if (!match || !isValidOptionalPort(match[1])) {
     throw new Error(
       `Invalid ${field} ${JSON.stringify(host)}: expected a lowercase hostname with optional :port.`,
     );
@@ -1048,6 +1068,19 @@ export const RESERVED_ENV_NAMES = new Set([
  * NODE-runtime middleware reads process.env in the ROUTING container, and only pools
  * rendered user env (full run, middleware-general "allows to access env variables").
  */
+// YAML 1.1 (used by sigs.k8s.io/yaml -> go-yaml v2 in Helm/apiserver) parses unquoted
+// boolean/null words (`Y`, `N`, `ON`, `OFF`, `YES`, `NO`, `TRUE`, `FALSE`, `NULL`), bare
+// exponent tokens (`E0`, `e1`), merge (`<<`), and leading-digit/sign/dot tokens (`010`,
+// `1.20`, `.inf`) as non-strings, which the API server then rejects for string fields and
+// map keys. Quote only ambiguous keys so ordinary names (`API_URL`, `routing-manifest.json`)
+// stay unquoted and byte-identical.
+const YAML_11_AMBIGUOUS_BARE_KEY_RE =
+  /^(?:y|yes|n|no|true|false|on|off|null|<<|e[+-]?[0-9]+)$|^[0-9+.~-]/i;
+
+export function formatYaml11Key(key: string): string {
+  return YAML_11_AMBIGUOUS_BARE_KEY_RE.test(key) ? escapeHelmActions(JSON.stringify(key)) : key;
+}
+
 export function renderUserEnvBlocks(
   env: Record<string, EnvValue> | undefined,
   envFrom: EnvFromSource[] | undefined,
@@ -1068,15 +1101,16 @@ export function renderUserEnvBlocks(
         `Environment variable "${name}" is reserved by adapter-k8s and cannot be overridden in user env.`,
       );
     }
+    const yamlName = formatYaml11Key(name);
     if (typeof value === "string") {
-      return `            - name: ${name}\n              value: ${yamlStr(value)}`;
+      return `            - name: ${yamlName}\n              value: ${yamlStr(value)}`;
     }
     const isSecret = "secret" in value;
     const refKind = isSecret ? "secretKeyRef" : "configMapKeyRef";
     const refName = isSecret ? value.secret : value.configMap;
     const optional = value.optional === true ? `\n                  optional: true` : "";
     return (
-      `            - name: ${name}\n` +
+      `            - name: ${yamlName}\n` +
       `              valueFrom:\n` +
       `                ${refKind}:\n` +
       `                  name: ${yamlStr(refName)}\n` +

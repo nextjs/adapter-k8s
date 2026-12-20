@@ -359,7 +359,12 @@ function scanFrameEnd(
           `RESP protocol error: invalid bulk length ${JSON.stringify(buf.toString("utf8", offset + 1, lineEnd))}`,
         );
       }
-      if (len === -1) return { end: after };
+      if (len === -1) {
+        if (after > limit) {
+          throw new RespError(`RESP reply frame of ${after} bytes exceeds the ${limit}-byte cap`);
+        }
+        return { end: after };
+      }
       const end = after + len + 2;
       if (end > limit) {
         throw new RespError(`RESP reply frame of ${len} bytes exceeds the ${limit}-byte cap`);
@@ -378,7 +383,12 @@ function scanFrameEnd(
           `RESP protocol error: invalid array count ${JSON.stringify(buf.toString("utf8", offset + 1, lineEnd))}`,
         );
       }
-      if (count === -1) return { end: after };
+      if (count === -1) {
+        if (after > limit) {
+          throw new RespError(`RESP reply frame of ${after} bytes exceeds the ${limit}-byte cap`);
+        }
+        return { end: after };
+      }
       // S21: cumulative element cap across nested arrays inside the framing pass.
       if (count > budget.remaining) {
         throw new RespError(

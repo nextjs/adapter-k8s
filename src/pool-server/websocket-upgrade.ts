@@ -192,12 +192,34 @@ function exactHttpOrigin(value: string): URL | undefined {
 // legitimate same-origin `Origin: https://host`. The validated x-forwarded-proto witness is the
 // same signal the HTTP path uses (requestProtocol in dispatch.ts); socket.encrypted is only the
 // fallback for a direct connection that carries no witness at all.
+// Unlike RFC 6454 `Origin`, RFC 9110 `Host` legitimately carries uppercase letters, uppercase
+// IPv6 hex, and explicit default ports (`:443` on https / `:80` on http), so validate it as an
+// authority and let WHATWG URL canonicalize `.origin` for comparison.
 function webSocketRequestAuthority(req: IncomingMessage): URL | undefined {
   const hosts = rawHeaderValues(req, "host");
-  if (hosts.length !== 1 || !hosts[0] || /\s|[\\/@?#,]/.test(hosts[0])) return undefined;
+  const rawHost = hosts[0];
+  if (hosts.length !== 1 || !rawHost || rawHost.endsWith(":") || /\s|[\\/@?#,%]/.test(rawHost)) {
+    return undefined;
+  }
   const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
   const scheme = validatedForwardedProtocol(req) ?? (encrypted ? "https" : "http");
-  return exactHttpOrigin(`${scheme}://${hosts[0]}`);
+  try {
+    const url = new URL(`${scheme}://${rawHost}`);
+    if (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === "" &&
+      !url.hostname.includes("*")
+    ) {
+      return url;
+    }
+  } catch {
+    // Malformed Host header -> 400.
+  }
+  return undefined;
 }
 
 function validateWebSocketHandshake(

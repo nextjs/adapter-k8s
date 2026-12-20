@@ -709,7 +709,14 @@ export class ValkeyCacheHandler implements CacheHandler {
         const tags = [...meta.tags, ...softTags];
         const manifest = await this.tagStates(tags);
         const clock = await sampleValkeyClock(this.client, this.now);
-        const serverTimestamp = entry.timestamp + clock.serverNow - clock.localNow;
+        // Mirror STORE_USE_CACHE_ENTRY_SCRIPT's `math.min(now, now + entryTimestamp - clientNow)`
+        // clamp so a pod clock stepping backward between render start and `set()` cannot admit
+        // an entry with a future timestamp that outlives Valkey's stored expiry or defeats a
+        // subsequent tag invalidation in the local front.
+        const serverTimestamp = Math.min(
+          clock.serverNow,
+          clock.serverNow + entry.timestamp - clientNow,
+        );
         const freshness = evaluateEntry(
           { ...entry, timestamp: serverTimestamp, tags },
           manifest,
@@ -730,7 +737,7 @@ export class ValkeyCacheHandler implements CacheHandler {
             tags: meta.tags,
             verifiedSoftTags: softTags,
             stale: entry.stale,
-            timestamp: entry.timestamp,
+            timestamp: clock.toLocal(serverTimestamp),
             tagExpiresAt: clock.toLocal(nextTagExpiration(serverTimestamp, manifest)),
             expire: entry.expire,
             revalidate: entry.revalidate,

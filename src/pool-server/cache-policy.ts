@@ -33,13 +33,27 @@ export interface PprRouteMatcherOptions {
   rscConfig?: RscConfig | undefined;
 }
 
+// Interception markers select a route-tree branch and consume no concrete URL segment.
+const INTERCEPTION_MARKER_PREFIX_RE = /^(?:\(\.{1,3}\))+/;
+
+function stripInterceptionMarkers(template: string): string {
+  return (
+    "/" +
+    template
+      .split("/")
+      .slice(1)
+      .map((segment) => segment.replace(INTERCEPTION_MARKER_PREFIX_RE, ""))
+      .join("/")
+  );
+}
+
 // Compile one output-id template (`/blog/[slug]`, `/[locale]/(.)[user]/p/[id]`) to a regex over
 // concrete pathnames. Mirrors dispatch.ts extractRouteParams' segment grammar: interception
 // markers select a route-tree branch and consume no URL segment, `[[...x]]` is optional.
 function templateToRegExp(template: string): RegExp {
   let pattern = "";
   for (const rawSegment of template.split("/").slice(1)) {
-    const segment = rawSegment.replace(/^(?:\(\.{1,3}\))+/, "");
+    const segment = rawSegment.replace(INTERCEPTION_MARKER_PREFIX_RE, "");
     if (/^\[\[\.\.\..+\]\]$/.test(segment)) pattern += "(?:/.*)?";
     else if (/^\[\.\.\..+\]$/.test(segment)) pattern += "/.+";
     else if (/^\[.+\]$/.test(segment)) pattern += "/[^/]+";
@@ -64,7 +78,13 @@ export function createPprRouteMatcher(
     for (const form of new Set([template, ...rscParentCandidates(template, rscConfig)])) {
       for (const withBase of new Set([form, stripBasePath(form, basePath)])) {
         if (withBase.includes("[")) patterns.push(templateToRegExp(withBase));
-        else for (const variant of trailingSlashVariants(withBase)) exact.add(variant);
+        else {
+          // Static interception templates (`/(.)photo`) carry no `[param]` but still drop their
+          // interception marker on the concrete public URL (`/photo`).
+          for (const concrete of new Set([withBase, stripInterceptionMarkers(withBase)])) {
+            for (const variant of trailingSlashVariants(concrete)) exact.add(variant);
+          }
+        }
       }
     }
   }

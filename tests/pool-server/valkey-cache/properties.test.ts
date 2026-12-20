@@ -9,9 +9,12 @@ import {
 import {
   chunkManifestTags,
   computeTagUpdate,
+  evaluateEntry,
   filterManifestTags,
+  isRootParamTag,
   parseTagState,
   TAG_MANIFEST_EPOCH_FIELD,
+  type TagState,
 } from "../../../src/pool-server/valkey-cache/tag-manifest.js";
 
 const tag = fc.oneof(
@@ -89,5 +92,75 @@ it.prop([fc.stringMatching(/^[a-z]{1,16}$/), fc.boolean()])(
     expect(buildSeedSources(assets).get(pathname)?.rscPath).toBe(rsc.filePath);
     const pages = { ...html, filePath: `.next/server/pages${pathname}.html` };
     expect(buildSeedSources([pages]).has(pathname)).toBe(false);
+  },
+);
+
+const FRESHNESS_RANK = { fresh: 0, stale: 1, expired: 2 } as const;
+
+it.prop([
+  fc.integer({ min: 1_000, max: 100_000 }),
+  fc.integer({ min: 1, max: 600 }),
+  fc.integer({ min: 1, max: 1200 }),
+  fc.integer({ min: 0, max: 1500 }),
+  fc.integer({ min: 0, max: 1500 }),
+  fc.option(fc.integer({ min: 0, max: 600 }), { nil: undefined }),
+  fc.boolean(),
+])(
+  "evaluateEntry is monotonic in wall-clock time and tag invalidation never makes an entry fresher",
+  (timestamp, revalidate, expire, delta1, delta2, profileExpire, hasInvalidation) => {
+    const t1 = timestamp + Math.min(delta1, delta2) * 1000;
+    const t2 = timestamp + Math.max(delta1, delta2) * 1000;
+    const entry = { timestamp, revalidate, expire, tags: ["tag-a"] };
+    const emptyManifest = new Map<string, TagState>();
+    const invManifest = new Map<string, TagState>();
+    if (hasInvalidation) {
+      invManifest.set(
+        "tag-a",
+        computeTagUpdate(
+          undefined,
+          timestamp + 500,
+          profileExpire !== undefined ? { expire: profileExpire } : undefined,
+        ),
+      );
+    }
+
+    const atT1 = evaluateEntry(entry, invManifest, t1);
+    const atT2 = evaluateEntry(entry, invManifest, t2);
+    expect(FRESHNESS_RANK[atT2.state]).toBeGreaterThanOrEqual(FRESHNESS_RANK[atT1.state]);
+
+    const withoutInv = evaluateEntry(entry, emptyManifest, t1);
+    expect(FRESHNESS_RANK[atT1.state]).toBeGreaterThanOrEqual(FRESHNESS_RANK[withoutInv.state]);
+  },
+);
+
+it.prop([fc.string({ unit: "binary", maxLength: 128 })])(
+  "parseTagState never throws on arbitrary input and only emits finite numeric watermarks",
+  (raw) => {
+    const parsed = parseTagState(raw);
+    if (parsed !== undefined) {
+      if (parsed.stale !== undefined) expect(Number.isFinite(parsed.stale)).toBe(true);
+      if (parsed.expired !== undefined) expect(Number.isFinite(parsed.expired)).toBe(true);
+      if (parsed.at !== undefined) expect(Number.isFinite(parsed.at)).toBe(true);
+    }
+  },
+);
+
+it.prop([
+  fc.array(fc.stringMatching(/^[a-z0-9-]{1,40}$/), { maxLength: 40 }),
+  fc.uniqueArray(fc.stringMatching(/^_N_RP_[a-z0-9]{1,30}$/), { maxLength: 20 }),
+])(
+  "capTags preserves every unique root-param marker even under heavy ordinary tag load and bounds UTF-8 bytes",
+  (ordinary, rootParams) => {
+    const filler = Array.from({ length: 300 }, (_, i) => `t${i}-${"x".repeat(240)}`);
+    const input = [...ordinary, ...filler, ...rootParams];
+    const stored = capTags(input);
+    for (const rp of rootParams) {
+      expect(stored).toContain(rp);
+    }
+    const reservedBytes = stored
+      .filter(isRootParamTag)
+      .reduce((sum, t) => sum + Buffer.byteLength(t, "utf8") + 1, 0);
+    const totalBytes = stored.reduce((sum, t) => sum + Buffer.byteLength(t, "utf8") + 1, 0);
+    expect(totalBytes).toBeLessThanOrEqual(Math.max(64 * 1024, reservedBytes));
   },
 );

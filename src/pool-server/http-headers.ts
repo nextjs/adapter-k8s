@@ -72,7 +72,13 @@ export function stripHopByHopHeaders(
 export function stripRequestHopByHopHeaders(
   headers: IncomingMessage["headers"],
 ): Record<string, string | string[] | undefined> {
-  const nominated = parseConnectionNominatedHeaders(headers["connection"]);
+  const connectionValues: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined || name.toLowerCase() !== "connection") continue;
+    if (Array.isArray(value)) connectionValues.push(...value);
+    else connectionValues.push(value);
+  }
+  const nominated = parseConnectionNominatedHeaders(connectionValues);
   const out: Record<string, string | string[] | undefined> = {};
   for (const [name, value] of Object.entries(headers)) {
     if (value === undefined) continue;
@@ -160,10 +166,11 @@ export function filterWriteHeadHeadersArg(
 /** Read the first matching header value (case-insensitive) from `writeHead` rest args. */
 export function writeHeadHeaderValue(args: unknown[], wantedName: string): unknown {
   const headersArg = args[typeof args[0] === "string" ? 1 : 0];
+  const wantedLower = wantedName.toLowerCase();
   let found: unknown = undefined;
   let matched = false;
   forEachWriteHeadHeader(headersArg, (name, value) => {
-    if (!matched && name.toLowerCase() === wantedName) {
+    if (!matched && name.toLowerCase() === wantedLower) {
       found = value;
       matched = true;
     }
@@ -209,6 +216,10 @@ export function recordWriteHeadHeaders(
       else target[name] = [existing, val];
     });
   } else if (headersArg && typeof headersArg === "object") {
-    Object.assign(target, headersArg as Record<string, string | string[]>);
+    for (const [rawName, rawVal] of Object.entries(headersArg as Record<string, unknown>)) {
+      if (rawVal === undefined) continue;
+      const name = rawName.toLowerCase();
+      target[name] = Array.isArray(rawVal) ? rawVal.map(String) : String(rawVal);
+    }
   }
 }

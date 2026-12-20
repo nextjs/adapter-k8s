@@ -16,7 +16,9 @@ import type { ResolveResult } from "./resolve.js";
 import type { StaticAssetEntry } from "../types.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
+  INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   timingSafeStringEqual,
   localeAlignedRouteParamPathname,
   parseRequestUrl,
@@ -417,17 +419,15 @@ export function mergeResolvedHeadersIntoHeadersArg(
       handlerHeaders[key] = value;
     }
     if (resolvedSetCookies.length > 0) {
-      const existingKey = Object.keys(handlerHeaders).find(
-        (name) => name.toLowerCase() === "set-cookie",
-      );
-      const existing = existingKey ? handlerHeaders[existingKey] : undefined;
-      const cookies = Array.isArray(existing)
-        ? [...existing, ...resolvedSetCookies]
-        : existing
-          ? [existing, ...resolvedSetCookies]
-          : resolvedSetCookies;
-      if (existingKey && existingKey !== "set-cookie") delete handlerHeaders[existingKey];
-      handlerHeaders["set-cookie"] = cookies;
+      const existingCookies: string[] = [];
+      for (const existingKey of Object.keys(handlerHeaders)) {
+        if (existingKey.toLowerCase() !== "set-cookie") continue;
+        const val = handlerHeaders[existingKey];
+        if (Array.isArray(val)) existingCookies.push(...val);
+        else if (val) existingCookies.push(val);
+        delete handlerHeaders[existingKey];
+      }
+      handlerHeaders["set-cookie"] = [...existingCookies, ...resolvedSetCookies];
     }
     return handlerHeaders;
   }
@@ -504,7 +504,9 @@ function mergeResolvedHeadersIntoWebSocketFallback(
       lower.startsWith("x-middleware-") ||
       lower.startsWith("x-nextjs-") ||
       lower === INTERNAL_SECRET_HEADER ||
-      (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower)
+      lower === INTERNAL_DISPATCH_PROOF_HEADER ||
+      (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
+      (PRERENDER_REVALIDATE_REQUEST_HEADERS as readonly string[]).includes(lower)
     );
   };
 
@@ -528,7 +530,9 @@ export function applyMiddlewareRequestHeaders(
 ): void {
   if (!middlewareRequestHeaders) return;
   const originalHost = req.headers.host;
-  const nextHeaders: IncomingMessage["headers"] = {};
+  // Null-prototype map matches Node's own IncomingMessage.headers and preserves valid
+  // HTTP token header names like "__proto__" instead of invoking Object.prototype setters.
+  const nextHeaders: IncomingMessage["headers"] = Object.create(null);
   for (const [key, value] of middlewareRequestHeaders.entries()) {
     if (key === "x-middleware-set-cookie") {
       // WebSocket routing is split across Node's `upgrade` event and Next's generated
