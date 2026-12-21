@@ -27,6 +27,7 @@ import {
   stripBasePath,
   templateOutputCandidates,
   trailingSlashVariants,
+  unsafeHtmlLimitedBotsPattern,
   type RscConfig,
 } from "../routing-common.js";
 import { nextCacheTags } from "../next-cache-tags.js";
@@ -410,13 +411,52 @@ const HTML_LIMITED_BOT_UA_RE =
 // no real UA string exceeds this bound, so skip bot regex evaluation on oversized inputs.
 const MAX_USER_AGENT_LENGTH = 1024;
 
-function compileHtmlLimitedBotsRegex(htmlLimitedBots?: string): RegExp {
-  if (!htmlLimitedBots) return HTML_LIMITED_BOT_UA_RE;
-  try {
-    return new RegExp(htmlLimitedBots, "i");
-  } catch {
-    return FALLBACK_BLOCKING_BOT_UA_RE;
+// Bounded cache + WeakSet of validated RegExp instances so hot-path requests stay O(1) while
+// untrusted/custom patterns (including raw RegExp arguments) are still checked against size and
+// ReDoS hazards before evaluating attacker-controlled User-Agent strings.
+const HTML_LIMITED_BOTS_CACHE_MAX = 64;
+const htmlLimitedBotsRegexCache = new Map<string, RegExp>();
+const validatedHtmlLimitedBotsRegexes = new WeakSet<RegExp>([HTML_LIMITED_BOT_UA_RE]);
+
+/**
+ * Compile a custom `htmlLimitedBots` pattern safely with ASCII-only `/i` matching (matching
+ * upstream `next/dist/server/lib/streaming-metadata.js`, deliberately without `/u` Unicode
+ * case-folding). Rejects oversized (> 4096 bytes), invalid, or ReDoS-vulnerable patterns and
+ * falls back to Next's default `HTML_LIMITED_BOT_UA_RE`.
+ */
+export function compileHtmlLimitedBotsRegex(htmlLimitedBots?: string): RegExp {
+  if (!htmlLimitedBots || htmlLimitedBots === HTML_LIMITED_BOT_UA_RE.source) {
+    return HTML_LIMITED_BOT_UA_RE;
   }
+  const cached = htmlLimitedBotsRegexCache.get(htmlLimitedBots);
+  if (cached) return cached;
+
+  let compiled: RegExp = HTML_LIMITED_BOT_UA_RE;
+  const unsafe = unsafeHtmlLimitedBotsPattern(htmlLimitedBots);
+  if (unsafe) {
+    console.warn(
+      `[pool-server] Refusing unsafe htmlLimitedBots pattern ` +
+        `(${JSON.stringify(htmlLimitedBots.slice(0, 120))}): ${unsafe}. ` +
+        `Falling back to Next.js's default HTML-limited bot list.`,
+    );
+  } else {
+    try {
+      // Deliberately `"i"` (NOT `"iu"`): upstream Next compiles `new RegExp(pattern, "i")`,
+      // so Unicode case-folding characters (U+212A Kelvin sign, U+0130 İ, U+017F ſ) must NOT
+      // fold onto ASCII bot names.
+      compiled = new RegExp(htmlLimitedBots, "i");
+      validatedHtmlLimitedBotsRegexes.add(compiled);
+    } catch {
+      compiled = HTML_LIMITED_BOT_UA_RE;
+    }
+  }
+
+  if (htmlLimitedBotsRegexCache.size >= HTML_LIMITED_BOTS_CACHE_MAX) {
+    const oldest = htmlLimitedBotsRegexCache.keys().next().value;
+    if (oldest !== undefined) htmlLimitedBotsRegexCache.delete(oldest);
+  }
+  htmlLimitedBotsRegexCache.set(htmlLimitedBots, compiled);
+  return compiled;
 }
 
 /**
@@ -433,7 +473,9 @@ export function shouldServeStreamingMetadata(
   }
   const re =
     htmlLimitedBots instanceof RegExp
-      ? htmlLimitedBots
+      ? validatedHtmlLimitedBotsRegexes.has(htmlLimitedBots)
+        ? htmlLimitedBots
+        : compileHtmlLimitedBotsRegex(htmlLimitedBots.source)
       : compileHtmlLimitedBotsRegex(htmlLimitedBots);
   return !re.test(userAgent);
 }

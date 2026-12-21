@@ -69,10 +69,13 @@ export const INTERNAL_DISPATCH_HEADERS = [
 
 // Next.js treats these as private request-control headers. `next-resume: 1` tells the App Router
 // to deserialize the request body as trusted postponed state; `x-next-resume-state-length` frames
-// postponed state prepended to a Server Action body. They are NOT part of the adapter's
-// secret-gated dispatch protocol: no network hop is allowed to preserve client-supplied values.
-// The pool creates either header only after this boundary, so stripping them at both public
-// ingress tiers does not interfere with legitimate resume handling.
+// postponed state prepended to a Server Action body; `x-next-internal-*` and
+// `x-nextjs-switchyard-connection` are internal proxy/switchyard tokens (Next 16.5 `INTERNAL_HEADERS`
+// and `native-headers.js`); `x-next-cache-tags`, `x-next-prelude-metadata`, and `x-next-error-status`
+// are internal server/response metadata headers that untrusted clients must never supply on ingress.
+// They are NOT part of the adapter's secret-gated dispatch protocol: no network hop is allowed to
+// preserve client-supplied values. The pool creates resume/response metadata only after this
+// boundary, so stripping them at both public ingress tiers does not interfere with legitimate handling.
 export const UNTRUSTED_NEXT_REQUEST_HEADERS = [
   "x-middleware-rewrite",
   "x-middleware-redirect",
@@ -83,9 +86,35 @@ export const UNTRUSTED_NEXT_REQUEST_HEADERS = [
   "x-now-route-matches",
   "x-matched-path",
   "x-nextjs-data",
+  "x-nextjs-switchyard-connection",
+  "x-next-internal-go-token",
+  "x-next-internal-go-rewrite-host",
+  "x-next-cache-tags",
+  "x-next-prelude-metadata",
+  "x-next-error-status",
   "next-resume",
   "x-next-resume-state-length",
 ] as const;
+
+/**
+ * Header prefixes reserved by Next.js for internal proxy/native-router hops (matches Next 16.5's
+ * `prepareNativeRequestHeaders` in `server/lib/native-headers.js`). Stripped dynamically at both
+ * ingress tiers so any new `x-next-internal-*` header is blocked without waiting for a static list
+ * update.
+ */
+export const UNTRUSTED_NEXT_REQUEST_HEADER_PREFIXES = ["x-next-internal-"] as const;
+
+const UNTRUSTED_NEXT_REQUEST_HEADER_SET = new Set<string>(UNTRUSTED_NEXT_REQUEST_HEADERS);
+
+/** True if a request header name is an untrusted Next.js private control header or prefix. */
+export function isUntrustedNextRequestHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (UNTRUSTED_NEXT_REQUEST_HEADER_SET.has(lower)) return true;
+  for (const prefix of UNTRUSTED_NEXT_REQUEST_HEADER_PREFIXES) {
+    if (lower.startsWith(prefix)) return true;
+  }
+  return false;
+}
 
 /**
  * P1 (SECURITY). Next's on-demand-revalidation credential headers. Their value is the build's
@@ -1440,6 +1469,185 @@ export function unsafeSourceRegexPattern(
   return null;
 }
 
+/**
+ * Maximum UTF-8 byte length accepted for a custom `htmlLimitedBots` regular expression.
+ * Bounds both first-request compilation work and per-branch ReDoS analysis.
+ */
+export const MAX_HTML_LIMITED_BOTS_BYTES = 4096;
+
+/**
+ * Split a regex source on top-level `|` alternations (ignoring `|` inside character classes or
+ * parenthesized groups). Returns `null` if brackets/parentheses are unbalanced.
+ */
+function splitTopLevelRegexAlternations(pattern: string): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let inCharacterClass = false;
+  let start = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth === 0) return null;
+      depth--;
+      continue;
+    }
+    if (ch === "|" && depth === 0) {
+      parts.push(pattern.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (depth !== 0 || inCharacterClass) return null;
+  parts.push(pattern.slice(start));
+  return parts;
+}
+
+/**
+ * Unwrap a single outermost non-quantified group (`(?:...)` or `(...)`) so patterns like
+ * `(Discordbot|Twitterbot|...|MyBot)` can be analyzed branch-by-branch without NFA blowup.
+ */
+function unwrapOuterNonQuantifiedGroup(pattern: string): string {
+  if (!pattern.startsWith("(") || !pattern.endsWith(")")) return pattern;
+  let depth = 0;
+  let inCharacterClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        if (i !== pattern.length - 1) return pattern;
+        if (pattern.startsWith("(?:")) return pattern.slice(3, -1);
+        if (!pattern.startsWith("(?")) return pattern.slice(1, -1);
+        return pattern;
+      }
+    }
+  }
+  return pattern;
+}
+
+function branchHasQuantifierOrBackref(branch: string): boolean {
+  let inCharacterClass = false;
+  for (let i = 0; i < branch.length; i++) {
+    const ch = branch[i]!;
+    if (ch === "\\") {
+      const next = branch[i + 1];
+      if (!inCharacterClass && next !== undefined && next >= "1" && next <= "9") return true;
+      i++;
+      continue;
+    }
+    if (inCharacterClass) {
+      if (ch === "]") inCharacterClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharacterClass = true;
+      continue;
+    }
+    if (ch === "*" || ch === "+" || ch === "{" || (ch === "?" && branch[i - 1] !== "(")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate a custom `next.config.htmlLimitedBots` regex source against size and ReDoS hazards.
+ *
+ * Returns `null` when safe to compile as `new RegExp(pattern, "i")`, or a sentence fragment
+ * explaining why it was rejected. Top-level alternation branches are analyzed individually so
+ * legitimate multi-bot lists (such as Next's 26-bot default plus custom bots) stay well within
+ * `redos-detector`'s deterministic step budget, while nested quantifiers, quantified alternations,
+ * and superlinear branches are rejected before evaluation against request User-Agents.
+ */
+export function unsafeHtmlLimitedBotsPattern(pattern: string): string | null {
+  if (Buffer.byteLength(pattern, "utf8") > MAX_HTML_LIMITED_BOTS_BYTES) {
+    return `the pattern exceeds the ${MAX_HTML_LIMITED_BOTS_BYTES}-byte limit`;
+  }
+  const hazard = quantifiedGroupHazard(pattern);
+  if (hazard === "nested quantifier") {
+    return (
+      "a quantified group containing another quantifier can backtrack exponentially against a " +
+      "request-controlled User-Agent, blocking the event loop"
+    );
+  }
+  if (hazard === "alternation") {
+    return (
+      "a quantified group containing alternation can backtrack exponentially against a " +
+      "request-controlled User-Agent, blocking the event loop"
+    );
+  }
+  if (/\\k</.test(pattern)) {
+    return "named backreferences are not supported by the bounded automaton analysis";
+  }
+  try {
+    // Verify JS RegExp syntax first so invalid patterns get a clear syntax rejection.
+    // eslint-disable-next-line no-new
+    new RegExp(pattern, "i");
+  } catch {
+    return "the pattern is not a valid regular expression";
+  }
+
+  const normalized = stripInlineFlagGroupsForAnalysis(
+    stripNamedCaptureGroupsForAnalysis(pattern),
+  ).pattern;
+  const branches = splitTopLevelRegexAlternations(unwrapOuterNonQuantifiedGroup(normalized));
+  if (!branches) {
+    return "the pattern has unbalanced groups or character classes";
+  }
+  for (const branch of branches) {
+    if (branch.length === 0) continue;
+    // A branch with no quantifiers and no backreferences has finite fixed-length paths and
+    // cannot exhibit superlinear backtracking.
+    if (!branchHasQuantifierOrBackref(branch)) continue;
+    try {
+      const analysis = isSafePattern(branch, {
+        maxScore: 200,
+        maxSteps: 10_000,
+        caseInsensitive: true,
+      });
+      if (!analysis.safe) {
+        return (
+          "bounded automaton analysis found ambiguous matching paths or could not prove a " +
+          "branch safe within its fixed budget; synchronous evaluation could block the event loop"
+        );
+      }
+    } catch {
+      return (
+        "bounded automaton analysis could not parse or prove this pattern safe for synchronous " +
+        "evaluation against a request-controlled User-Agent"
+      );
+    }
+  }
+  return null;
+}
+
 export function conditionRegex(value: string): RegExp | null {
   const cached = conditionRegexCache.get(value);
   if (cached !== undefined) return cached;
@@ -2018,7 +2226,10 @@ export function prepareRequest(
   // Snapshot before deleting so iteration never depends on Map mutation semantics.
   // oxlint-disable-next-line unicorn/no-useless-spread
   for (const name of [...headers.keys()]) {
-    if (name.startsWith("x-middleware-") && name !== "x-middleware-prefetch") {
+    if (
+      isUntrustedNextRequestHeader(name) ||
+      (name.startsWith("x-middleware-") && name !== "x-middleware-prefetch")
+    ) {
       headers.delete(name);
     }
   }

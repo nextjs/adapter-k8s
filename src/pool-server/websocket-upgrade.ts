@@ -20,6 +20,7 @@ import {
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_EXECUTION_DEADLINE_HEADER,
   INTERNAL_SECRET_HEADER,
+  isUntrustedNextRequestHeader,
   MW_EVALUATED_TRUSTED,
   PRERENDER_REVALIDATE_REQUEST_HEADERS,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
@@ -134,7 +135,7 @@ function isPrivateResponseHeader(name: string): boolean {
     lower === INTERNAL_SECRET_HEADER ||
     lower === INTERNAL_DISPATCH_PROOF_HEADER ||
     (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
-    (UNTRUSTED_NEXT_REQUEST_HEADERS as readonly string[]).includes(lower) ||
+    isUntrustedNextRequestHeader(lower) ||
     (PRERENDER_REVALIDATE_REQUEST_HEADERS as readonly string[]).includes(lower) ||
     lower.startsWith("x-middleware-")
   );
@@ -374,13 +375,21 @@ function removePrivateRawRequestHeaders(req: IncomingMessage): void {
   ]);
   for (const name of Object.keys(req.headers)) {
     const lower = name.toLowerCase();
-    if (stripFromNormalizedHeaders.has(lower) || lower.startsWith("x-middleware-")) {
+    if (
+      stripFromNormalizedHeaders.has(lower) ||
+      isUntrustedNextRequestHeader(lower) ||
+      lower.startsWith("x-middleware-")
+    ) {
       delete req.headers[name];
     }
   }
   const isPrivate = (name: string) => {
     const lower = name.toLowerCase();
-    return privateNames.has(lower) || lower.startsWith("x-middleware-");
+    return (
+      privateNames.has(lower) ||
+      isUntrustedNextRequestHeader(lower) ||
+      lower.startsWith("x-middleware-")
+    );
   };
   // Node derives headersDistinct lazily from rawHeaders while retaining the parser's original
   // field count. Materialize and sanitize it BEFORE compacting rawHeaders; doing this in the
@@ -752,7 +761,7 @@ function forwardedUpgradeHeaders(
       lower === "x-adapter-middle-cache" ||
       lower === "x-adapter-asset" ||
       (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
-      (UNTRUSTED_NEXT_REQUEST_HEADERS as readonly string[]).includes(lower) ||
+      isUntrustedNextRequestHeader(lower) ||
       (PRERENDER_REVALIDATE_REQUEST_HEADERS as readonly string[]).includes(lower) ||
       lower.startsWith("x-middleware-") ||
       HOP_BY_HOP_REQUEST_HEADERS.has(lower) ||

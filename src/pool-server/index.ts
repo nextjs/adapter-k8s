@@ -26,6 +26,7 @@ import {
   ensureNextNodeEnvironment,
   registerInstrumentationHook,
 } from "../next-runtime/instrumentation.js";
+import { installActionRedirectGuard } from "../next-runtime/action-redirect-guard.js";
 import {
   getRscConfig,
   grantsSharedCacheFreshness,
@@ -591,6 +592,10 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
 
   // Initialize Next.js runtime BEFORE anything else
   await ensureNextNodeEnvironment();
+  // GHSA-4f2j-f7g9-g3gf: keep Next 16.3.8–16.5.1 internal Server Action redirect fetches on-origin
+  // so x-next-revalidate-tag-token / cookies never leak cross-origin. Installed before route
+  // modules load so Next's patchFetch wraps this guarded fetch.
+  installActionRedirectGuard();
   const poolName = process.env.POOL_NAME;
   if (!poolName) throw new Error("POOL_NAME environment variable is required");
 

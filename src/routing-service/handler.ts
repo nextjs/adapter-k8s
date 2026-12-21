@@ -46,6 +46,7 @@ import {
   EDGE_STRIPPED_REQUEST_HEADERS,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  isUntrustedNextRequestHeader,
   PROOF_COVERED_CONTEXT_HEADERS,
   routeGraphUsesPreviewPlaceholder,
 } from "../routing-common.js";
@@ -124,6 +125,29 @@ function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undef
 
 const STRIPPED_INCOMING_HEADERS = new Set<string>(EDGE_STRIPPED_REQUEST_HEADERS);
 
+function isEdgeStrippedIncomingHeader(lower: string): boolean {
+  return (
+    STRIPPED_INCOMING_HEADERS.has(lower) ||
+    isUntrustedNextRequestHeader(lower) ||
+    (lower.startsWith("x-middleware-") && lower !== "x-middleware-prefetch")
+  );
+}
+
+/**
+ * Exact header names Envoy's `removeHeaders` must strip on egress for this request: the static
+ * `EDGE_STRIPPED_REQUEST_HEADERS` list plus any concrete incoming header matching a private
+ * prefix (`x-next-internal-*`, `x-middleware-*` other than `x-middleware-prefetch`).
+ */
+export function edgeStrippedHeadersForRequest(requestHeaders: HeaderValue[]): string[] {
+  const remove = new Set<string>(EDGE_STRIPPED_REQUEST_HEADERS);
+  for (const h of requestHeaders) {
+    if (h.key.startsWith(":")) continue;
+    const lower = h.key.toLowerCase();
+    if (isEdgeStrippedIncomingHeader(lower)) remove.add(lower);
+  }
+  return [...remove];
+}
+
 /**
  * Build the request `Headers` object from raw ext_proc wire entries using the SAME byte-level
  * coalescing rule (`coalesceWireHeaderBytes`) and Latin-1 ByteString decoding that Node's HTTP
@@ -140,7 +164,7 @@ function buildRequestHeaders(requestHeaders: HeaderValue[]): Headers {
   for (const h of requestHeaders) {
     if (h.key.startsWith(":")) continue;
     const lower = h.key.toLowerCase();
-    if (STRIPPED_INCOMING_HEADERS.has(lower)) continue;
+    if (isEdgeStrippedIncomingHeader(lower)) continue;
     const bytes = h.rawValue ?? (h.value ? Buffer.from(h.value, "utf8") : Buffer.alloc(0));
     let entry = grouped.get(lower);
     if (!entry) {
@@ -601,7 +625,7 @@ export function createRequestHandler(
     // proof), so ext_proc never answers gateway-routed probes with 308 (trailingSlash: true)
     // or 307/401 (catch-all middleware).
     if (!retry && (RESERVED_PROBE_PATHS as readonly string[]).includes(url.pathname)) {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
 
     // Ingress hygiene: a client can send any x-* header, and the egress mutations
@@ -623,7 +647,7 @@ export function createRequestHandler(
         headers.get("next-action") ?? undefined,
       ))
     ) {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
     if (shedSignal?.aborted) {
       throw shedSignal.reason ?? new DOMException("Aborted", "AbortError");
@@ -632,7 +656,7 @@ export function createRequestHandler(
     // Delegate before middleware executes. Otherwise its side effects run
     // again in the pool when the two tiers derive different schemes.
     if (internalSecret && scheme !== poolScheme) {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
 
     // Edge middleware requires Next's sandbox, which only the pool runtime owns today. Do not
@@ -641,7 +665,7 @@ export function createRequestHandler(
     // During observed build skew the receiving build owns the entire decision,
     // including any redirects. Do not run middleware before delegating.
     if (poolOnlyEdgeMiddleware || (buildMismatch && (await buildMismatch()))) {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
 
     // P1. A request presenting the draft-mode cookie may match a route this build gates on the
@@ -652,7 +676,7 @@ export function createRequestHandler(
     // restores the id from its image, validates the cookie, and runs middleware itself. Requests
     // presenting the cookie (valid or not) skip edge resolution and pay one resolution in the pool.
     if (draftModeRoutesNeedPool && hasCookie(headers.get("cookie"), "__prerender_bypass")) {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
 
     // N18 (SECURITY): does this request's `_rsc` authenticate its RSC headers? Read off the
@@ -702,7 +726,7 @@ export function createRequestHandler(
     // extension and have the pool dispatch straight to a handler, bypassing middleware auth.
     // No secret is added, so the pool treats the request as untrusted → runs Phase 1.
     if (middlewareModule && method !== "GET" && method !== "HEAD") {
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
 
     let middlewareResponse: Response | undefined;
@@ -1044,7 +1068,7 @@ export function createRequestHandler(
     // Every internal dispatch header the extension does NOT set this response must be actively
     // removed, so a client can't smuggle one past the extension (setHeaders only overwrites the
     // keys it lists). We start by clearing all of them, then un-clear each key we set below.
-    const clear = new Set<string>(EDGE_STRIPPED_REQUEST_HEADERS);
+    const clear = new Set<string>(edgeStrippedHeadersForRequest(requestHeaders));
     const setDispatch = (key: string, value: string) => {
       mutations.push({ key, value });
       clear.delete(key);
@@ -1302,7 +1326,7 @@ export function createRequestHandler(
           `(${projectedBytes} bytes projected); handing the request to the pool untrusted so it ` +
           `re-resolves locally`,
       );
-      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      return buildHeaderMutationResponse([], edgeStrippedHeadersForRequest(requestHeaders));
     }
 
     const response = buildHeaderMutationResponse(mutations, [...clear]);
