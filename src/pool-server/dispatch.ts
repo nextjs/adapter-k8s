@@ -132,6 +132,9 @@ export interface PprInvocationDecisionInput {
   shellInjected: boolean;
   staleStoredEntry: boolean;
   requiresBlockingMetadata?: boolean;
+  /** True when the dispatcher has both `platformCache.readStored` and `platformCache.write`
+   * wired for durable cross-replica persistence of minimal-mode `onCacheEntryV2` entries. */
+  platformCacheWritable?: boolean;
 }
 
 /**
@@ -153,6 +156,7 @@ export function decidePprInvocation({
   shellInjected,
   staleStoredEntry,
   requiresBlockingMetadata = false,
+  platformCacheWritable = false,
 }: PprInvocationDecisionInput): {
   forceNonMinimal: boolean;
   capturePostponedState: boolean;
@@ -162,14 +166,25 @@ export function decidePprInvocation({
   const capturableDocument = requestKind === "capturable-document";
   const needsNextShellOwner = routeKind === "build-shell" || routeKind === "root-params";
   const blockingMetadataOnPpr = requiresBlockingMetadata && routeKind !== "none";
+  const runtimeCapturePersistable =
+    sharedCache &&
+    routeKind === "runtime-capture" &&
+    platformFullyKeyed &&
+    capturableDocument &&
+    platformCacheWritable;
   const forceNonMinimal =
     blockingMetadataOnPpr ||
     (routeKind === "runtime-capture" && !capturableDocument) ||
-    // With `sharedCache` enabled (even when `partialPrefetching` is false), running a fully-keyed
-    // `runtime-capture` route (e.g. `ensureStatic = "navigation"`) in minimal mode skips
-    // `incrementalCache.get`/`set`, causing concrete paths to re-render on every HTML request
-    // instead of persisting and hitting Valkey.
-    (sharedCache && routeKind === "runtime-capture" && platformFullyKeyed) ||
+    // With `sharedCache` enabled, a fully-keyed `runtime-capture` route (`fallback: null`) needs
+    // Valkey persistence so subsequent requests hit the cached entry. When `platformCache.write`
+    // is wired, a cold miss runs minimal + Option-D `onCacheEntryV2` persistence (single blocking
+    // prerender, avoiding `next start`'s double-render regression on novel slugs), a fresh hit
+    // serves/resumes from Valkey, and a stale entry hands off to Next non-minimally for SWR.
+    // Without `platformCache.write`, fall back to Next's non-minimal ResponseCache path.
+    (sharedCache &&
+      routeKind === "runtime-capture" &&
+      platformFullyKeyed &&
+      (!runtimeCapturePersistable || staleStoredEntry)) ||
     (needsNextShellOwner &&
       (entrypointOwnsPprShell ||
         partialPrefetching ||
@@ -182,7 +197,7 @@ export function decidePprInvocation({
       !forceNonMinimal &&
       capturableDocument &&
       ((sharedCache && routeKind === "build-shell" && !shellInjected && !staleStoredEntry) ||
-        routeKind === "runtime-capture"),
+        (routeKind === "runtime-capture" && !shellInjected && !staleStoredEntry)),
     forceNonMinimal,
   };
 }
@@ -1230,6 +1245,17 @@ export interface DispatcherOptions {
       key: string,
       ctx?: { kind?: string },
     ) => Promise<{ lastModified?: number | undefined; value: unknown } | null>;
+    /** Persist a validated pre-resume `APP_PAGE` entry captured from minimal-mode `onCacheEntryV2`
+     * into the shared incremental cache (Valkey) under the route's exact `storedKey`. */
+    write?: (
+      key: string,
+      data: Record<string, unknown>,
+      ctx?: {
+        revalidate?: number | false;
+        cacheControl?: { revalidate?: number | false; expire?: number };
+        tags?: string[];
+      },
+    ) => Promise<void>;
   };
   rscConfig?: RscConfig | undefined;
   /** All output ids in this pool's manifest — used to map concrete prerender
@@ -1758,18 +1784,18 @@ export function createDispatcher(options: DispatcherOptions) {
         }
       }
       const hasHandler = resolution.kind === "route" && handlerLoader.has(handlerPathname);
+      const storedKeyForRoute = async (pathname: string): Promise<string> =>
+        hasHandler && handlerLoader.storedKey
+          ? await handlerLoader.storedKey(handlerPathname, pathname)
+          : pathname === "/"
+            ? "/index"
+            : pathname;
       const readStoredForRoute = async (
         pathname: string,
         ctx: { kind: string; softTags?: string[] },
       ) => {
         if (!platformCache?.readStored) return null;
-        const key =
-          hasHandler && handlerLoader.storedKey
-            ? await handlerLoader.storedKey(handlerPathname, pathname)
-            : pathname === "/"
-              ? "/index"
-              : pathname;
-        return platformCache.readStored(key, ctx);
+        return platformCache.readStored(await storedKeyForRoute(pathname), ctx);
       };
       const handlerOutputInfo = hasHandler ? handlerLoader.get(handlerPathname) : undefined;
 
@@ -3334,6 +3360,105 @@ export function createDispatcher(options: DispatcherOptions) {
               : pprCapableCandidates.some((candidate) => pprCapableResumeRoutes.has(candidate))
                 ? "runtime-capture"
                 : "none";
+
+          // Durable Valkey persistence for fully-keyed shell-less PPR routes (`fallback: null`,
+          // e.g. cache-components-allow-otel-spans /novel/server): check Valkey before rendering.
+          // Fresh complete entries serve directly; fresh postponed entries inject shell+token for
+          // minimal resume; stale entries fall through to non-minimal SWR; cold misses run minimal
+          // blocking prerender + Option D and persist the validated pre-resume entry from
+          // `onCacheEntryV2` into Valkey under the route's exact `storedKey`.
+          const platformCacheWritable =
+            !!platformCache?.readStored && !!platformCache?.write && !bypassPlatformCache;
+          let persistCapturedEntry:
+            | ((
+                data: Record<string, unknown>,
+                cacheControl?: { revalidate?: number | false; expire?: number },
+              ) => Promise<void>)
+            | undefined;
+          if (
+            pprRouteKind === "runtime-capture" &&
+            incrementalCacheShared &&
+            platformFullyKeyed &&
+            platformCacheWritable &&
+            pprRequestKind === "capturable-document" &&
+            !requiresBlockingMetadata
+          ) {
+            const concreteReadPath = manifestPathname(
+              requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
+            );
+            const storedRuntimeEntry = await readStoredForRoute(concreteReadPath, {
+              kind: "APP_PAGE",
+            }).catch(() => null);
+            const rv = storedRuntimeEntry?.value as
+              | {
+                  kind?: string;
+                  html?: unknown;
+                  postponed?: unknown;
+                  headers?: Record<string, string>;
+                  status?: number;
+                }
+              | undefined;
+            const rvPostponed =
+              typeof rv?.postponed === "string" && rv.postponed.length > 0
+                ? rv.postponed
+                : undefined;
+            const rvHtml =
+              rv?.html !== undefined && rv.html !== null
+                ? Buffer.isBuffer(rv.html)
+                  ? rv.html
+                  : Buffer.from(String(rv.html))
+                : undefined;
+            if (storedRuntimeEntry?.isStale === true) {
+              stalePlatformEntry = true;
+            } else if (
+              rv?.kind === "APP_PAGE" &&
+              rvHtml !== undefined &&
+              rvPostponed === undefined
+            ) {
+              sendDirectBody(
+                req,
+                res,
+                rv.status ?? 200,
+                {
+                  "content-type": "text/html; charset=utf-8",
+                  "x-nextjs-prerender": "1",
+                  ...storedDocumentHeaders(rv.headers),
+                },
+                rvHtml,
+              );
+              return;
+            } else if (
+              rv?.kind === "APP_PAGE" &&
+              rvHtml !== undefined &&
+              rvPostponed !== undefined
+            ) {
+              const meta = ((req as any)[NEXT_REQUEST_META] as Record<string, unknown>) ?? {};
+              meta.postponed = rvPostponed;
+              (req as any)[NEXT_REQUEST_META] = meta;
+              pprShellInjected = true;
+              pprResponsePrefix = {
+                content: rvHtml,
+                headers: sanitizeStoredEntryHeaders(rv.headers),
+                ...(rv.status ? { status: rv.status } : {}),
+              };
+            } else {
+              const concreteImplicitTag = `_N_T_${stripBasePath(concreteReadPath, basePath)}`;
+              persistCapturedEntry = async (data, cacheControl) => {
+                const key = await storedKeyForRoute(concreteReadPath);
+                const existingTags = nextCacheTags(
+                  data.headers as Record<string, unknown> | undefined,
+                );
+                const tags = existingTags.includes(concreteImplicitTag)
+                  ? existingTags
+                  : [...existingTags, concreteImplicitTag];
+                await platformCache.write!(key, data, {
+                  ...(cacheControl ? { cacheControl } : {}),
+                  tags,
+                });
+              };
+            }
+          }
+
           const pprDecision = decidePprInvocation({
             routeKind: pprRouteKind,
             requestKind: pprRequestKind,
@@ -3344,6 +3469,7 @@ export function createDispatcher(options: DispatcherOptions) {
             shellInjected: pprShellInjected,
             staleStoredEntry: stalePlatformEntry,
             requiresBlockingMetadata,
+            platformCacheWritable,
           });
 
           // First serve of a fully-keyed platform entry — record it so later
@@ -3544,6 +3670,7 @@ export function createDispatcher(options: DispatcherOptions) {
               // that state and performs the canonical POST resume only for the request/route shapes
               // selected by decidePprInvocation; actions and existing resumes are never captured.
               capturePostponedState: !bypassPlatformCache && pprDecision.capturePostponedState,
+              ...(persistCapturedEntry ? { onPersistCacheEntry: persistCapturedEntry } : {}),
               buildFallbackBacked: !!pprInfo,
               ...(platformCacheSeen !== undefined ? { platformCacheSeen } : {}),
               ...(revalidate ? { revalidate } : {}),

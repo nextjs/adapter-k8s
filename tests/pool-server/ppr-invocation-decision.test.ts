@@ -132,6 +132,44 @@ describe("decidePprInvocation", () => {
       capturePostponedState: false,
     },
     {
+      name: "captures and persists a cold fully-keyed runtime-capture document when platformCache.write is wired",
+      input: {
+        routeKind: "runtime-capture",
+        sharedCache: true,
+        partialPrefetching: true,
+        platformFullyKeyed: true,
+        platformCacheWritable: true,
+      },
+      forceNonMinimal: false,
+      capturePostponedState: true,
+    },
+    {
+      name: "resumes a fresh persisted runtime-capture shell in minimal mode without re-capturing",
+      input: {
+        routeKind: "runtime-capture",
+        sharedCache: true,
+        partialPrefetching: true,
+        platformFullyKeyed: true,
+        platformCacheWritable: true,
+        shellInjected: true,
+      },
+      forceNonMinimal: false,
+      capturePostponedState: false,
+    },
+    {
+      name: "hands a stale persisted runtime-capture entry to Next non-minimally for SWR regeneration",
+      input: {
+        routeKind: "runtime-capture",
+        sharedCache: true,
+        partialPrefetching: true,
+        platformFullyKeyed: true,
+        platformCacheWritable: true,
+        staleStoredEntry: true,
+      },
+      forceNonMinimal: true,
+      capturePostponedState: false,
+    },
+    {
       name: "keeps non-fully-keyed runtime-capture minimal with shared cache and partialPrefetching=false",
       input: {
         routeKind: "runtime-capture",

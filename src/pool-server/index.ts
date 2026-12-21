@@ -1490,6 +1490,15 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
               platformCacheHandler!.getStored(key, ctx ?? {}),
             readSeed: (key: string, ctx?: { kind?: string }) =>
               platformCacheHandler!.getSeed(key, ctx ?? {}),
+            write: (
+              key: string,
+              data: Record<string, unknown>,
+              ctx?: {
+                revalidate?: number | false;
+                cacheControl?: { revalidate?: number | false; expire?: number };
+                tags?: string[];
+              },
+            ) => platformCacheHandler!.set(key, data, ctx),
           },
         }
       : {}),

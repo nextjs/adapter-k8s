@@ -152,6 +152,10 @@ function writeStagedDir(
   // SVG bytes hiding behind a raster extension: the dangerouslyAllowSVG gate must
   // fire on the sniffed type, not the claimed one.
   writeFileSync(path.join(dir, "public", "evil.png"), SVG_BODY);
+  // AVIF/SVG signature confusion (upstream avif-svg-signature-confusion): an SVG
+  // prefixed with an HTML comment containing `ftypavif` must be rejected with 400
+  // when dangerouslyAllowSVG is false, never passed through as image/avif.
+  writeFileSync(path.join(dir, "public", "avif-svg-spoof.avif"), `<!--ftypavif-->${SVG_BODY}`);
   writeFileSync(path.join(dir, "public", "favicon.ico"), ICO_BODY);
   writeFileSync(path.join(dir, "public", "bitmap.bmp"), BMP_BODY);
   // ICO bytes under a .png name: the bypass decision must come from the sniff too.
@@ -558,6 +562,18 @@ describe("image optimizer parity — default config", () => {
     // An SVG at /evil.png previously classified as image/png from the extension and
     // sailed past the dangerouslyAllowSVG gate into sharp.
     const res = await fetch(`http://127.0.0.1:${port}/_next/image?url=/evil.png&w=640&q=75`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  it("400s an SVG prefixed with <!--ftypavif--> when dangerouslyAllowSVG is off (avif-svg-signature-confusion)", async () => {
+    // Covers upstream test/e2e/app-dir/avif-svg-signature-confusion, whose isNextDeploy branch
+    // asserts Vercel CDN's `200 image/avif` SVG passthrough. adapter-k8s matches `next start`
+    // and rejects the spoofed SVG with 400.
+    const res = await fetch(
+      `http://127.0.0.1:${port}/_next/image?url=/avif-svg-spoof.avif&w=640&q=75`,
+      { headers: { accept: "image/avif,image/webp,*/*" } },
+    );
     expect(res.status).toBe(400);
     expect(await res.text()).toBe('"url" parameter is valid but image type is not allowed');
   });

@@ -311,3 +311,325 @@ describe("minimal invocations carry a fresh x-invocation-id (matrix B-cluster)",
     expect(seen).not.toBe("attacker-chosen");
   });
 });
+
+describe("durable onCacheEntryV2 Valkey persistence for fully-keyed shell-less PPR routes", () => {
+  const FULLY_KEYED = {
+    "/[slug]/server": { rootParams: [] as string[], allowQuery: ["nxtPslug"] },
+  };
+
+  function memoryPlatformCache() {
+    const store = new Map<
+      string,
+      { lastModified: number; value: Record<string, unknown>; isStale?: boolean; tags?: string[] }
+    >();
+    const writes: Array<{ key: string; data: Record<string, unknown>; ctx: unknown }> = [];
+    return {
+      store,
+      writes,
+      platformCache: {
+        read: vi.fn(async (key: string) => store.get(key) ?? null),
+        readStored: vi.fn(async (key: string) => store.get(key) ?? null),
+        readSeed: vi.fn(async () => null),
+        write: vi.fn(async (key: string, data: Record<string, unknown>, ctx?: any) => {
+          writes.push({ key, data, ctx });
+          store.set(key, { lastModified: Date.now(), value: data, tags: ctx?.tags });
+        }),
+      },
+    };
+  }
+
+  it("persists a postponed PPR shell on Request 1 and reuses that exact shell on Request 2 with fresh dynamic resumes", async () => {
+    const { store, writes, platformCache } = memoryPlatformCache();
+    let prerenderCount = 0;
+    let resumeCount = 0;
+    const handler: NodeHandler = async (req, res, ctx) => {
+      const injectedPostponed = ctx?.requestMeta?.postponed as string | undefined;
+      if (injectedPostponed) {
+        resumeCount++;
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(`<resumed-${resumeCount}-from-${injectedPostponed}>`);
+        return;
+      }
+      if (req.headers["next-resume"] === "1" && req.method === "POST") {
+        resumeCount++;
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(`<resumed-${resumeCount}-from-${Buffer.concat(chunks).toString()}>`);
+        return;
+      }
+      prerenderCount++;
+      const spanId = `SPAN-${prerenderCount}`;
+      const handled = await ctx?.requestMeta?.onCacheEntryV2?.(
+        {
+          value: {
+            kind: "APP_PAGE",
+            postponed: `STATE-${prerenderCount}`,
+            html: {
+              isDynamic: false,
+              toUnchunkedString: () => `<!DOCTYPE html><span id="t7">${spanId}</span>`,
+            },
+            headers: { "x-next-cache-tags": "_N_T_/layout,custom-tag" },
+            status: 200,
+          },
+          cacheControl: { revalidate: 3600 },
+        },
+        { url: "https://app.example.com/novel/server" },
+      );
+      if (handled) return;
+      res.writeHead(200, { "content-type": "text/html", "x-nextjs-postponed": "1" });
+      res.end("SHOULD-NOT-FALL-THROUGH");
+    };
+
+    const dispatcher = createDispatcher({
+      handlerLoader: handlerLoaderFor("/[slug]/server", handler),
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      pprCapableRoutes: FULLY_KEYED,
+      incrementalCacheShared: true,
+      partialPrefetching: true,
+      platformCache,
+    });
+    const resMatch = routeResolution({
+      matchedPathname: "/[slug]/server",
+      routeMatches: { slug: "novel" },
+    });
+
+    // Request 1 (cold miss): single blocking prerender persists shell + postponed state,
+    // then Option D appends the resumed dynamic tail onto that exact shell.
+    const res1 = mockRes();
+    await dispatcher.dispatch(mockReq("/novel/server"), res1, resMatch);
+    expect(prerenderCount).toBe(1);
+    expect(resumeCount).toBe(1);
+    expect(res1._status).toBe(200);
+    expect(res1._body).toBe('<!DOCTYPE html><span id="t7">SPAN-1</span><resumed-1-from-STATE-1>');
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.key).toBe("/novel/server");
+    expect((writes[0]!.ctx as { tags?: string[] }).tags).toEqual([
+      "_N_T_/layout",
+      "custom-tag",
+      "_N_T_/novel/server",
+    ]);
+    expect(store.has("/novel/server")).toBe(true);
+
+    // Request 2 (warm hit, simulating another replica reading the same Valkey entry):
+    // reuses SPAN-1 shell from Valkey without re-prerendering and resumes fresh dynamic holes.
+    const res2 = mockRes();
+    await dispatcher.dispatch(mockReq("/novel/server"), res2, resMatch);
+    expect(prerenderCount).toBe(1);
+    expect(resumeCount).toBe(2);
+    expect(res2._status).toBe(200);
+    expect(res2._body).toBe('<!DOCTYPE html><span id="t7">SPAN-1</span><resumed-2-from-STATE-1>');
+  });
+
+  it("persists a complete static APP_PAGE entry, returns true to avoid spurious PPR sentinel, and serves Request 2 directly from Valkey", async () => {
+    const { writes, platformCache } = memoryPlatformCache();
+    let invocations = 0;
+    const handler: NodeHandler = async (_req, res, ctx) => {
+      invocations++;
+      res.setHeader("x-nextjs-prerender", "1");
+      const handled = await ctx?.requestMeta?.onCacheEntryV2?.(
+        {
+          value: {
+            kind: "APP_PAGE",
+            html: {
+              isDynamic: false,
+              toUnchunkedString: () => "<!DOCTYPE html><main>Complete static</main>",
+            },
+            headers: { "x-next-cache-tags": "_N_T_/novel/server" },
+            status: 200,
+          },
+          cacheControl: { revalidate: 3600 },
+        },
+        { url: "https://app.example.com/novel/server" },
+      );
+      if (handled) return;
+      // If onCacheEntryV2 returned false, Next's test-mode minimal fallback would prepend
+      // <!-- PPR_BOUNDARY_SENTINEL --> before <!DOCTYPE html>.
+      res.end("<!-- PPR_BOUNDARY_SENTINEL --><!DOCTYPE html><main>Complete static</main>");
+    };
+
+    const dispatcher = createDispatcher({
+      handlerLoader: handlerLoaderFor("/[slug]/server", handler),
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      pprCapableRoutes: FULLY_KEYED,
+      incrementalCacheShared: true,
+      platformCache,
+    });
+    const resMatch = routeResolution({
+      matchedPathname: "/[slug]/server",
+      routeMatches: { slug: "novel" },
+    });
+
+    const res1 = mockRes();
+    await dispatcher.dispatch(mockReq("/novel/server"), res1, resMatch);
+    expect(invocations).toBe(1);
+    expect(writes).toHaveLength(1);
+    expect(res1._body).toBe("<!DOCTYPE html><main>Complete static</main>");
+    expect(res1._body).not.toContain("PPR_BOUNDARY_SENTINEL");
+
+    const res2 = mockRes();
+    await dispatcher.dispatch(mockReq("/novel/server"), res2, resMatch);
+    expect(invocations).toBe(1); // served directly from Valkey without invoking handler
+    expect(res2._body).toBe(res1._body);
+    expect(res2._headers["x-nextjs-prerender"]).toBe("1");
+  });
+
+  it("never persists 5xx errors, revalidate:0 entries, or live dynamic RenderResults, and fails open on Valkey write errors", async () => {
+    const cases = [
+      {
+        name: "500 error shell",
+        entry: {
+          value: {
+            kind: "APP_PAGE",
+            status: 500,
+            html: { isDynamic: false, toUnchunkedString: () => "<error>" },
+          },
+          cacheControl: { revalidate: 3600 },
+        },
+      },
+      {
+        name: "revalidate: 0",
+        entry: {
+          value: {
+            kind: "APP_PAGE",
+            status: 200,
+            html: { isDynamic: false, toUnchunkedString: () => "<uncacheable>" },
+          },
+          cacheControl: { revalidate: 0 },
+        },
+      },
+      {
+        name: "dynamic RenderResult stream",
+        entry: {
+          value: {
+            kind: "APP_PAGE",
+            status: 200,
+            html: {
+              isDynamic: true,
+              toUnchunkedString: () => {
+                throw new Error("must not consume dynamic stream");
+              },
+            },
+          },
+          cacheControl: { revalidate: 3600 },
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const { writes, platformCache } = memoryPlatformCache();
+      const handler: NodeHandler = async (_req, res, ctx) => {
+        const handled = await ctx?.requestMeta?.onCacheEntryV2?.(tc.entry, {
+          url: "https://app.example.com/novel/server",
+        });
+        expect(handled, tc.name).toBe(false);
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<fallback-rendered>");
+      };
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/[slug]/server", handler),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        pprCapableRoutes: FULLY_KEYED,
+        incrementalCacheShared: true,
+        platformCache,
+      });
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/novel/server"),
+        res,
+        routeResolution({ matchedPathname: "/[slug]/server", routeMatches: { slug: "novel" } }),
+      );
+      expect(writes, tc.name).toHaveLength(0);
+      expect(res._body, tc.name).toBe("<fallback-rendered>");
+    }
+
+    // Fail-open when Valkey write throws: foreground response still succeeds.
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const failingPlatformCache = {
+        read: vi.fn(async () => null),
+        readStored: vi.fn(async () => null),
+        readSeed: vi.fn(async () => null),
+        write: vi.fn(async () => {
+          throw new Error("valkey connection reset");
+        }),
+      };
+      const handler: NodeHandler = async (_req, res, ctx) => {
+        const handled = await ctx?.requestMeta?.onCacheEntryV2?.(
+          {
+            value: {
+              kind: "APP_PAGE",
+              status: 200,
+              html: { isDynamic: false, toUnchunkedString: () => "<!DOCTYPE html><p>ok</p>" },
+            },
+            cacheControl: { revalidate: 60 },
+          },
+          { url: "https://app.example.com/novel/server" },
+        );
+        if (handled) return;
+        res.end("unused");
+      };
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/[slug]/server", handler),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        pprCapableRoutes: FULLY_KEYED,
+        incrementalCacheShared: true,
+        platformCache: failingPlatformCache,
+      });
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/novel/server"),
+        res,
+        routeResolution({ matchedPathname: "/[slug]/server", routeMatches: { slug: "novel" } }),
+      );
+      expect(res._status).toBe(200);
+      expect(res._body).toBe("<!DOCTYPE html><p>ok</p>");
+      expect(errSpy).toHaveBeenCalledWith(
+        expect.stringContaining("failed to persist onCacheEntryV2 entry"),
+        expect.any(Error),
+      );
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("hands stale Valkey entries to Next non-minimally for SWR regeneration", async () => {
+    const { store, platformCache } = memoryPlatformCache();
+    store.set("/novel/server", {
+      lastModified: Date.now() - 10_000,
+      isStale: true,
+      value: { kind: "APP_PAGE", html: "<stale>" },
+    });
+    let observedMinimal: boolean | undefined;
+    const handler: NodeHandler = async (_req, res, ctx) => {
+      observedMinimal = ctx?.requestMeta?.minimalMode;
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<swr-regenerated>");
+    };
+    const dispatcher = createDispatcher({
+      handlerLoader: handlerLoaderFor("/[slug]/server", handler),
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      pprCapableRoutes: FULLY_KEYED,
+      incrementalCacheShared: true,
+      platformCache,
+    });
+    const res = mockRes();
+    await dispatcher.dispatch(
+      mockReq("/novel/server"),
+      res,
+      routeResolution({ matchedPathname: "/[slug]/server", routeMatches: { slug: "novel" } }),
+    );
+    expect(observedMinimal).toBe(false);
+    expect(res._body).toBe("<swr-regenerated>");
+  });
+});
