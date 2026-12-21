@@ -225,8 +225,15 @@ fi
 echo "Topology:  ${NEXT_TEST_DEPLOY_SCRIPT_PATH}"
 
 runner=(node)
+_gke_ctx_re='^gke_[a-z][a-z0-9-]{4,28}[a-z0-9]_[a-z]+-[a-z]+[0-9](-[a-z])?_[a-z][a-z0-9-]{0,39}$'
+_is_cluster_suite_ctx=0
+if [[ ${K3S_TEST_CONTEXT:-} == k3s-lab ]]; then
+  _is_cluster_suite_ctx=1
+elif [[ ${K3S_TEST_CONTEXT:-} =~ $_gke_ctx_re && -n ${K3S_SUITE_DIR:-} && ${KUBECONFIG:-} == "${K3S_SUITE_DIR}/kubeconfig" ]]; then
+  _is_cluster_suite_ctx=1
+fi
 if [[ "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "$ADAPTER_DIR/scripts/e2e-deploy.sh" ||
-      ( ${K3S_TEST_CONTEXT:-} == k3s-lab && ${K3S_TEST_FIXTURE:-} == helm &&
+      ( $_is_cluster_suite_ctx -eq 1 && ${K3S_TEST_FIXTURE:-} == helm &&
         -n ${K3S_SUITE_DIR:-} && "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "${K3S_SUITE_DIR:-}/deploy" ) ]] &&
     grep -q 'public async getRuntimeLogs' test/lib/next-modes/next-deploy.ts; then
   runner+=(--require "$SCRIPT_DIR/e2e-jest-runner.cjs")

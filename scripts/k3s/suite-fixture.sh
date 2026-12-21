@@ -3,12 +3,22 @@
 # to authorize cleanup. The API must also match this invocation's random label.
 set -euo pipefail
 umask 077
-[[ ${K3S_TEST_CONTEXT:-} == k3s-lab && ${K3S_TEST_FIXTURE:-} == helm &&
+GKE_CONTEXT_RE='^gke_[a-z][a-z0-9-]{4,28}[a-z0-9]_[a-z]+-[a-z]+[0-9](-[a-z])?_[a-z][a-z0-9-]{0,39}$'
+allowed_context(){
+  if [[ ${K3S_TEST_CONTEXT:-} == k3s-lab ]]; then
+    return 0
+  fi
+  [[ ${K3S_TEST_CONTEXT:-} =~ $GKE_CONTEXT_RE &&
+     -n ${K3S_SUITE_DIR:-} &&
+     ${KUBECONFIG:-} == "$K3S_SUITE_DIR/kubeconfig" &&
+     -f "$K3S_SUITE_DIR/kubeconfig" ]]
+}
+allowed_context && [[ ${K3S_TEST_FIXTURE:-} == helm &&
    ${K3S_SUITE_RUN:-} =~ ^[a-f0-9]{32}$ && -d ${K3S_SUITE_DIR:?}/live ]] || exit 2
 dir="$K3S_SUITE_DIR"
 label=adapter-k8s.dev/suite
 marker=".adapter-k3s-$K3S_SUITE_RUN"
-cluster(){ "${KUBECTL:-kubectl}" --context=k3s-lab --request-timeout=60s "$@"; }
+cluster(){ "${KUBECTL:-kubectl}" --context="$K3S_TEST_CONTEXT" --request-timeout=60s "$@"; }
 owned(){ [[ $ns =~ ^adapter-e2e-$K3S_SUITE_RUN-[a-z0-9]{5}$ && -f "$dir/live/$ns" ]]; }
 record_failure(){
   # The upstream harness can swallow hook errors. Keep a reason per namespace
@@ -41,7 +51,7 @@ diagnose(){
         grep -Eio 'forwarding from|handling connection|connection refused|lost connection|error forwarding port|unexpected EOF|i/o timeout' |
         tail -n 8 || true
     fi
-    local get=("${KUBECTL:-kubectl}" --context=k3s-lab --namespace="$ns" --request-timeout=5s get)
+    local get=("${KUBECTL:-kubectl}" --context="$K3S_TEST_CONTEXT" --namespace="$ns" --request-timeout=5s get)
     "${get[@]}" pods -o 'custom-columns=NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,WAITING:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].lastState.terminated.exitCode' ||
       echo "pod status unavailable"
     "${get[@]}" events --field-selector=type=Warning -o 'custom-columns=KIND:.involvedObject.kind,NAME:.involvedObject.name,REASON:.reason,COUNT:.count' |
@@ -102,7 +112,7 @@ cleanup)
 forward)
   ns=${K3S_TEST_NAMESPACE:?}
   owned || exit 1
-  "${KUBECTL:-kubectl}" --context=k3s-lab --namespace="$ns" port-forward --address 127.0.0.1 pod/pool :8080 &
+  "${KUBECTL:-kubectl}" --context="$K3S_TEST_CONTEXT" --namespace="$ns" port-forward --address 127.0.0.1 pod/pool :8080 &
   pid=$!
   stop(){
     trap - TERM HUP INT EXIT

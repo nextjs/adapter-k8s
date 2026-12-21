@@ -27,6 +27,7 @@ const DENY_EXACT = new Set([
   "NODE_OPTIONS",
   "PORT",
   "HELM_KUBECONTEXT",
+  "KUBECONFIG",
   "NEXTJS_DIR",
 ]);
 
@@ -59,7 +60,17 @@ const DENY_RUNNER = new Set([
 
 const ALLOW_EXACT = new Set(["NEXT_TEST_CACHE_TAG_PREFIX"]);
 
-const DENY_PREFIX = ["NEXT_TEST_", "ADAPTER_K8S_", "__NEXT_", "npm_", "JEST_", "K3S_"];
+const DENY_PREFIX = [
+  "NEXT_TEST_",
+  "ADAPTER_K8S_",
+  "__NEXT_",
+  "npm_",
+  "JEST_",
+  "K3S_",
+  "GKE_",
+  "GCP_",
+  "CLOUDSDK_",
+];
 
 /**
  * Names the adapter itself emits into every pool container. Forwarding one would be rejected

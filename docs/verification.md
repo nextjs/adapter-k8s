@@ -143,6 +143,33 @@ npm run test:e2e:k3s:suite -- k3s-lab --full 4
 
 Results and checksums are written under `reports/k3s-suite-*`. Check both the wrapper exit code and Jest totals; if forcibly killed, clean up namespaces labeled with the printed run ID.
 
+#### Upstream suite on GKE Standard
+
+Runs the same isolated multi-replica Helm + Envoy + Valkey suite harness against a zonal GKE Standard cluster with a `$0`-idle on-demand worker pool (`0 -> 2 x e2-standard-8 -> 0`, or opt-in Spot via `--spot`) and an isolated temporary `KUBECONFIG`:
+
+```bash
+# 1. One-time bootstrap (creates a 0-node Dataplane V2 + Gateway API standard cluster
+#    labeled adapter-k8s-e2e=true and a 0-node on-demand worker pool e2e-workers)
+npm run test:e2e:gke:suite -- bootstrap --project <gcp-project> --zone us-central1-a
+
+# 2. Run a targeted suite or the full 1,273-suite sweep (scales 0 -> 2 -> 0 automatically)
+npm run test:e2e:gke:suite -- run --project <gcp-project> --zone us-central1-a \
+  --pattern 'test/e2e/compression/compression.test.ts' --workers 1
+npm run test:e2e:gke:suite -- run --project <gcp-project> --zone us-central1-a \
+  --pattern --full --workers 4 --retries 2
+
+# Optional: shard --full across CI matrix jobs (--group i/n + --skip-scale),
+# preview commands without cloud changes (--dry-run), or use a throwaway cluster (--ephemeral)
+npm run test:e2e:gke:suite -- run --project <gcp-project> --pattern --full --group 1/4 --skip-scale
+npm run test:e2e:gke:suite -- run --project <gcp-project> --dry-run
+npm run test:e2e:gke:suite -- run --project <gcp-project> --ephemeral --pattern --full
+
+# Tear down the bootstrapped cluster when no longer needed
+npm run test:e2e:gke:suite -- destroy --project <gcp-project> --zone us-central1-a
+```
+
+`run` and `destroy` refuse any cluster that does not carry the `adapter-k8s-e2e=true` GCP resource label, sweep all `adapter-k8s.dev/suite=<run>` namespaces on exit, scale the node pool back to `0` (or delete the ephemeral cluster), and remove the temporary kubeconfig and auth-plugin token cache before writing evidence under `reports/gke-suite-*`. All flags also accept environment variables (`GCP_PROJECT`, `GCP_ZONE`, `GKE_CLUSTER`, `GKE_NODE_POOL`, `NEXTJS_REF`, `SUITE_PATTERN`, `TEST_GROUP`, `GKE_SKIP_SCALE`, `NEXT_TEST_CONCURRENCY`, `NEXT_TEST_RETRIES`) for non-interactive CI runs.
+
 #### Live Envoy Gateway and multi-node CLI lifecycle on K3s
 
 Install Envoy Gateway `1.8.3` into a dedicated lab namespace (`adapter-eg-system`) on a cluster with Gateway API v1.7 CRDs:

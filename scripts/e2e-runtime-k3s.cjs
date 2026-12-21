@@ -6,6 +6,17 @@ const { promisify } = require("node:util");
 
 const run = promisify(execFile);
 const MAX_BYTES = 8 * 1024 * 1024;
+const GKE_CONTEXT_RE =
+  /^gke_[a-z][a-z0-9-]{4,28}[a-z0-9]_[a-z]+-[a-z]+[0-9](-[a-z])?_[a-z][a-z0-9-]{0,39}$/;
+
+function isAllowedSuiteContext(context, suite) {
+  if (context === "k3s-lab") return true;
+  return (
+    GKE_CONTEXT_RE.test(context ?? "") &&
+    isAbsolute(suite ?? "") &&
+    process.env.KUBECONFIG === join(suite, "kubeconfig")
+  );
+}
 
 async function marker(path) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -82,7 +93,7 @@ async function readK3sRuntimeLogs(dir, { since, query, deadline }) {
     K3S_TEST_FIXTURE,
   } = process.env;
   if (
-    K3S_TEST_CONTEXT !== "k3s-lab" ||
+    !isAllowedSuiteContext(K3S_TEST_CONTEXT, suite) ||
     K3S_TEST_FIXTURE !== "helm" ||
     !/^[a-f0-9]{32}$/.test(id ?? "") ||
     !isAbsolute(suite ?? "")
@@ -103,7 +114,12 @@ async function readK3sRuntimeLogs(dir, { since, query, deadline }) {
     try {
       const { stdout } = await run(
         process.env.KUBECTL || "kubectl",
-        ["--context=k3s-lab", "--namespace=" + namespace, "--request-timeout=10s", ...args],
+        [
+          "--context=" + K3S_TEST_CONTEXT,
+          "--namespace=" + namespace,
+          "--request-timeout=10s",
+          ...args,
+        ],
         { timeout, killSignal: "SIGKILL", maxBuffer },
       );
       return stdout;
