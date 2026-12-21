@@ -24,6 +24,11 @@ const TYPE_SLONG = 9;
 const MAX_IFD0_ENTRIES = 1024;
 const MINIMAL_TIFF_BYTES = 26;
 const AVIF_MINIMAL_EXIF_BYTES = 4 + MINIMAL_TIFF_BYTES; // 4-byte exif_tiff_header_offset + TIFF
+// Hard bounds on AVIF `iloc` parsing and EXIF extent assembly to prevent zero-stride CPU/memory
+// DoS and overlapping-extent OOM amplification on crafted containers.
+const MAX_AVIF_ILOC_ITEMS = 65_536;
+const MAX_AVIF_ILOC_EXTENTS = 1024;
+const MAX_AVIF_EXIF_BYTES = 1024 * 1024;
 
 // Pure-JS IEEE 802.3 CRC-32 table so PNG chunk rewriting works on Node 20.16+ as well as 22/24.
 const CRC32_TABLE = (() => {
@@ -628,20 +633,26 @@ function parseMetaBoxes(
   const itemCount = version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
   pos += itemCountSize;
 
-  for (let i = 0; i < itemCount && pos < ilocBox.end; i++) {
-    const idSize = version < 2 ? 2 : 4;
-    if (pos + idSize > ilocBox.end) break;
+  const idSize = version < 2 ? 2 : 4;
+  const minItemHeaderSize =
+    idSize + (version === 1 || version === 2 ? 2 : 0) + 2 + baseOffsetSize + 2;
+  const extentStride = indexSize + offsetSize + lengthSize;
+  let totalParsedExtents = 0;
+
+  for (
+    let i = 0;
+    i < itemCount && i < MAX_AVIF_ILOC_ITEMS && pos + minItemHeaderSize <= ilocBox.end;
+    i++
+  ) {
     const itemId = version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
     pos += idSize;
 
     let constructionMethod = 0;
     if (version === 1 || version === 2) {
-      if (pos + 2 > ilocBox.end) break;
       constructionMethod = buf.readUInt16BE(pos) & 0x0f;
       pos += 2;
     }
 
-    if (pos + 2 + baseOffsetSize + 2 > ilocBox.end) break;
     pos += 2; // data_reference_index
     const baseOffset = readSizedUInt(buf, pos, baseOffsetSize);
     if (baseOffset === null) break;
@@ -649,44 +660,60 @@ function parseMetaBoxes(
     const extentCount = buf.readUInt16BE(pos);
     pos += 2;
 
+    if (extentStride === 0) {
+      // Guard against O(itemCount * 65535) CPU/memory amplification when indexSize = offsetSize =
+      // lengthSize = 0: every extent record consumes 0 bytes so `pos` would never advance.
+      // Rejecting any zero-stride extent (extentCount > 0) breaks out cleanly; any unparsed Exif
+      // items are neutralized safely to `"free"` in `sanitizeAvifExif`.
+      if (extentCount > 0) break;
+      if (!exifIds.has(itemId)) continue;
+    } else {
+      // Reject truncated or inflated extentCount in O(1) before looping, and skip non-Exif
+      // items in O(1) so tiled AVIFs with thousands of image items do not starve Exif parsing.
+      if (extentCount > Math.floor((ilocBox.end - pos) / extentStride)) break;
+      if (!exifIds.has(itemId)) {
+        pos += extentCount * extentStride;
+        continue;
+      }
+    }
+
+    // Enforce a hard global cap on extents parsed across the `iloc` box so crafted AVIFs
+    // cannot hang the event loop or allocate unbounded extent arrays. Any Exif items left
+    // unparsed are neutralized safely to `"free"` in `sanitizeAvifExif`.
+    if (extentCount > MAX_AVIF_ILOC_EXTENTS - totalParsedExtents) break;
+
     const extents: AvifIlocExtent[] = [];
     let validExtents = true;
-    const extentStep = indexSize + offsetSize + lengthSize;
-    // Guard against O(itemCount * 65535) CPU/memory amplification when indexSize = offsetSize =
-    // lengthSize = 0: every extent record consumes 0 bytes so `pos` would never advance.
-    if (extentStep === 0 && extentCount > 0) {
-      validExtents = false;
-    } else {
-      for (let e = 0; e < extentCount; e++) {
-        if (pos + extentStep > ilocBox.end) {
-          validExtents = false;
-          break;
-        }
-        pos += indexSize;
-        const extOffset = readSizedUInt(buf, pos, offsetSize);
-        pos += offsetSize;
-        const lengthFieldOffset = pos;
-        const extLength = readSizedUInt(buf, pos, lengthSize);
-        pos += lengthSize;
-        if (extOffset === null || extLength === null) {
-          validExtents = false;
-          break;
-        }
-        if (exifIds.has(itemId)) {
-          const originBase =
-            constructionMethod === 0
-              ? baseOffset
-              : constructionMethod === 1 && idatDataOffset !== null
-                ? idatDataOffset + baseOffset
-                : -1;
-          if (originBase >= 0) {
-            extents.push({
-              fileOffset: originBase + extOffset,
-              length: extLength,
-              lengthFieldOffset,
-              lengthFieldSize: lengthSize,
-            });
-          }
+    for (let e = 0; e < extentCount; e++) {
+      if (pos + extentStride > ilocBox.end) {
+        validExtents = false;
+        break;
+      }
+      totalParsedExtents++;
+      pos += indexSize;
+      const extOffset = readSizedUInt(buf, pos, offsetSize);
+      pos += offsetSize;
+      const lengthFieldOffset = pos;
+      const extLength = readSizedUInt(buf, pos, lengthSize);
+      pos += lengthSize;
+      if (extOffset === null || extLength === null) {
+        validExtents = false;
+        break;
+      }
+      if (exifIds.has(itemId)) {
+        const originBase =
+          constructionMethod === 0
+            ? baseOffset
+            : constructionMethod === 1 && idatDataOffset !== null
+              ? idatDataOffset + baseOffset
+              : -1;
+        if (originBase >= 0) {
+          extents.push({
+            fileOffset: originBase + extOffset,
+            length: extLength,
+            lengthFieldOffset,
+            lengthFieldSize: lengthSize,
+          });
         }
       }
     }
@@ -747,6 +774,15 @@ function sanitizeAvifExif(buf: Buffer): Buffer {
 
   // Clone once so every mutation is in-place with zero box/offset shifts.
   const out = Buffer.from(buf);
+  // Legitimate non-overlapping EXIF extents can never exceed the container itself (nor 1 MiB).
+  // Capping cumulative extent bytes prevents overlapping-extent OOM amplification in Buffer.concat
+  // and repeated multi-MiB zero-fill loops.
+  const maxExifBytes = Math.min(MAX_AVIF_EXIF_BYTES, out.length);
+  const isExtentInBounds = (ext: AvifIlocExtent): boolean =>
+    ext.fileOffset >= 0 &&
+    ext.length >= 0 &&
+    ext.fileOffset <= out.length &&
+    ext.length <= out.length - ext.fileOffset;
 
   for (const { exifItems, ilocItems } of parsedMetas) {
     if (exifItems.length === 0) continue;
@@ -757,13 +793,20 @@ function sanitizeAvifExif(buf: Buffer): Buffer {
       const iloc = ilocItems.get(item.itemId);
       if (!iloc || iloc.extents.length === 0) continue;
       const parts: Buffer[] = [];
+      let totalBytes = 0;
+      let exceededLimit = false;
       for (const ext of iloc.extents) {
-        if (ext.fileOffset >= 0 && ext.fileOffset + ext.length <= out.length) {
+        if (isExtentInBounds(ext)) {
+          if (ext.length > maxExifBytes - totalBytes) {
+            exceededLimit = true;
+            break;
+          }
+          totalBytes += ext.length;
           parts.push(out.subarray(ext.fileOffset, ext.fileOffset + ext.length));
         }
       }
-      if (parts.length > 0) {
-        const payload = parts.length === 1 ? parts[0]! : Buffer.concat(parts);
+      if (!exceededLimit && parts.length > 0) {
+        const payload = parts.length === 1 ? parts[0]! : Buffer.concat(parts, totalBytes);
         const found = extractOrientationFromAvifExifPayload(payload);
         if (found !== null) {
           orientation = found;
@@ -787,8 +830,8 @@ function sanitizeAvifExif(buf: Buffer): Buffer {
         orientation !== null &&
         singleExtent &&
         singleExtent.length >= AVIF_MINIMAL_EXIF_BYTES &&
-        singleExtent.fileOffset >= 0 &&
-        singleExtent.fileOffset + singleExtent.length <= out.length &&
+        singleExtent.length <= maxExifBytes &&
+        isExtentInBounds(singleExtent) &&
         !overlapsProtected(singleExtent.fileOffset, singleExtent.fileOffset + singleExtent.length)
       ) {
         // Rewrite the Exif item payload in-place with 4-byte zero offset + 26-byte canonical TIFF,
@@ -812,22 +855,35 @@ function sanitizeAvifExif(buf: Buffer): Buffer {
         ]);
         wroteCanonicalExif = true;
       } else {
-        // Neutralize the Exif item without shifting file offsets: rename infe item_type to "free"
-        // so libheif/libexif never parses it as EXIF, and zero any in-bounds extent bytes that do
-        // not overlap container metadata or the canonical EXIF block.
-        out.write("free", item.infeTypeOffset, "ascii");
+        // Neutralize the Exif item without shifting file offsets: zero in-bounds extent bytes
+        // that do not overlap container metadata or the canonical EXIF block when cumulative
+        // bytes stay within `maxExifBytes` (avoiding amplified memset loops on overlapping
+        // extents), then rename infe item_type to "free" so libheif/libexif never parses it as
+        // EXIF.
         if (iloc) {
+          let cumulativeZeroBytes = 0;
+          let oversized = false;
           for (const ext of iloc.extents) {
-            const extEnd = ext.fileOffset + ext.length;
-            if (
-              ext.fileOffset >= 0 &&
-              extEnd <= out.length &&
-              !overlapsProtected(ext.fileOffset, extEnd)
-            ) {
-              out.fill(0, ext.fileOffset, extEnd);
+            if (isExtentInBounds(ext)) {
+              if (ext.length > maxExifBytes - cumulativeZeroBytes) {
+                oversized = true;
+                break;
+              }
+              cumulativeZeroBytes += ext.length;
+            }
+          }
+          if (!oversized) {
+            for (const ext of iloc.extents) {
+              if (isExtentInBounds(ext)) {
+                const extEnd = ext.fileOffset + ext.length;
+                if (!overlapsProtected(ext.fileOffset, extEnd)) {
+                  out.fill(0, ext.fileOffset, extEnd);
+                }
+              }
             }
           }
         }
+        out.write("free", item.infeTypeOffset, "ascii");
       }
     }
   }

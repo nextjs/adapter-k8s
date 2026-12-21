@@ -38,6 +38,34 @@ export const HOP_BY_HOP_UPGRADE_RESPONSE_HEADERS: ReadonlySet<string> = new Set(
   "content-length",
 ]);
 
+/**
+ * End-to-end, forwarding-witness, framing, and Next.js request headers that RFC 9110 §7.6.1
+ * `Connection` header nomination must NEVER strip on a proxy hop. Classic hop-by-hop abuse
+ * (`Connection: host, origin, cookie, x-forwarded-proto, next-action`) would otherwise let a
+ * client strip auth/origin/forwarding/action headers before reaching an upstream or retained pod.
+ */
+export const PROTECTED_REQUEST_HEADERS_FROM_NOMINATION: ReadonlySet<string> = new Set([
+  "host",
+  "origin",
+  "referer",
+  "cookie",
+  "authorization",
+  "x-forwarded-proto",
+  "x-forwarded-host",
+  "x-forwarded-for",
+  "x-forwarded-port",
+  "forwarded",
+  "next-action",
+  "x-deployment-id",
+  "rsc",
+  "next-router-state-tree",
+  "next-router-prefetch",
+  "next-url",
+  "content-type",
+  "content-length",
+  "content-encoding",
+]);
+
 /** Parse header names nominated as connection-scoped via RFC 9110 §7.6.1 `Connection`. */
 export function parseConnectionNominatedHeaders(
   connection: string | string[] | null | undefined,

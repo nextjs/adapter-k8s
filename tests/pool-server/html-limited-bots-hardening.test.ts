@@ -107,6 +107,8 @@ describe("htmlLimitedBots ReDoS and size hardening", () => {
         "Googlebot|(a+)+bot",
         "((x|y))+bot",
         "a*a*a*a*a*b",
+        // Quantifier-free sequential alternation: 2^25 ambiguous paths without any quantifier.
+        "(a|aa)".repeat(25) + "z",
       ];
       const adversarialUa = "a".repeat(60) + "!";
       for (const pattern of unsafePatterns) {
@@ -120,6 +122,8 @@ describe("htmlLimitedBots ReDoS and size hardening", () => {
         expect(shouldServeStreamingMetadata(adversarialUa, new RegExp(pattern, "i"))).toBe(true);
         expect(performance.now() - start).toBeLessThan(100);
       }
+      // Safe non-ambiguous inner alternations remain accepted while unsafe ones are rejected.
+      expect(unsafeHtmlLimitedBotsPattern("(?:Preview|Link)Bot|Discordbot")).toBeNull();
       // Fallback still matches default HTML-limited bots while keeping headless Googlebot streaming
       expect(shouldServeStreamingMetadata("Discordbot/2.0", "(a+)+bot")).toBe(false);
       expect(shouldServeStreamingMetadata("Googlebot/2.1", "(a+)+bot")).toBe(true);

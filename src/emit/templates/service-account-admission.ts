@@ -11,27 +11,41 @@
 // can be forged by a Pod creator. This policy enforces **requester identity**
 // (`request.userInfo.username`):
 // - `pods`: ONLY `system:serviceaccount:kube-system:job-controller` may create/update Pods using
-//   either lifecycle ServiceAccount (plus strict container command/args/env/image contract).
+//   either lifecycle ServiceAccount (plus strict container command/args/env/image/mounts/lifecycle
+//   contract).
 // - `pods/ephemeralcontainers`: ALWAYS denied on Pods selecting either lifecycle ServiceAccount.
 // - `batch/v1` `jobs`:
 //   - `retention-cleanup` SA: ONLY `system:serviceaccount:kube-system:cronjob-controller` may
-//     create/update Jobs selecting this ServiceAccount.
+//     create/update Jobs selecting this ServiceAccount (plus strict container/mounts/lifecycle
+//     contract).
 //   - `cutover-sa`: enforces the exact container contract (no command/args override, allowlisted
-//     env names only — blocking `NODE_OPTIONS` injection — zero initContainers, digest-pinned
-//     image when supplied) AND restricts creator identity to `allowedCutoverJobCreators` when set.
+//     env names only — blocking `NODE_OPTIONS` injection — no lifecycle hooks, exact volumeMounts/
+//     volumes only, zero initContainers, digest-pinned image when supplied) AND restricts creator
+//     identity to `allowedCutoverJobCreators` when set.
+// - `batch/v1` `cronjobs`:
+//   - `retention-cleanup` SA: enforces the exact CronJob name, labels, and container/mounts/
+//     lifecycle contract so a CronJob creator cannot smuggle arbitrary code or volumeMounts
+//     through `kube-system:cronjob-controller`.
+//   - `cutover-sa`: ALWAYS denied (cutover runs only as a per-build `batch/v1` Job, never a
+//     CronJob).
 //
 // Opt-in in the Helm chart (`admission.reserveLifecycleServiceAccounts: true`) because
 // ValidatingAdmissionPolicy objects are cluster-scoped and namespace-only Helm installs lack
 // cluster-admin create permissions.
 import { createHash } from "node:crypto";
 import {
+  assertSafeKubernetesObjectName,
   assertSafeNamespace,
   assertSafeReleaseName,
   escapeHelmActions,
   sanitizeK8sName,
 } from "./utils.js";
 import { retentionCleanupServiceAccountName } from "./retention-cleanup.js";
-import { CUTOVER_JOB_COMPONENT, cutoverServiceAccountName } from "./cutover-job.js";
+import {
+  CUTOVER_JOB_COMPONENT,
+  EMIT_METADATA_MOUNT_DIR,
+  cutoverServiceAccountName,
+} from "./cutover-job.js";
 
 const POD_CONTROLLER_USERNAMES = [
   "system:serviceaccount:kube-system:job-controller",
@@ -55,6 +69,11 @@ export interface LifecycleServiceAccountAdmissionOptions {
   retentionImage?: string;
   /** Optional exact digest-pinned image reference required for the cutover-job container. */
   cutoverImage?: string;
+  /**
+   * Optional exact per-build emit-metadata ConfigMap name allowed for the cutover Job's
+   * `emit-metadata` volume. When omitted, any `<releaseName>-emit-meta-*` ConfigMap is accepted.
+   */
+  emitMetadataConfigMapName?: string;
   /**
    * Optional static list of Kubernetes usernames authorized to create/update `batch/v1` Jobs
    * selecting `<release>-cutover-sa` (e.g. Argo CD or Flux controller ServiceAccount).
@@ -82,7 +101,21 @@ function celStringLiteral(value: string): string {
   return JSON.stringify(value);
 }
 
-function buildRetentionContainerClauses(specPath: string, retentionImage?: string): string[] {
+// Kubernetes' built-in ServiceAccount mutating admission plugin injects a projected
+// `kube-api-access-*` token volume onto Pods with `automountServiceAccountToken: true` BEFORE
+// ValidatingAdmissionPolicy runs. Allow ONLY that exact read-only projected token mount on Pod
+// specs (`allowProjectedServiceAccountVolume = true`), never on Job or CronJob templates.
+const KUBE_API_ACCESS_MOUNT_CLAUSE =
+  `(m.name.startsWith('kube-api-access-') && ` +
+  `m.mountPath == '/var/run/secrets/kubernetes.io/serviceaccount' && ` +
+  `has(m.readOnly) && m.readOnly == true)`;
+const KUBE_API_ACCESS_VOLUME_CLAUSE = `(v.name.startsWith('kube-api-access-') && has(v.projected))`;
+
+function buildRetentionContainerClauses(
+  specPath: string,
+  retentionImage?: string,
+  allowProjectedServiceAccountVolume = false,
+): string[] {
   const c = `${specPath}.containers[0]`;
   const clauses = [
     `(!has(${specPath}.initContainers) || size(${specPath}.initContainers) == 0)`,
@@ -91,6 +124,13 @@ function buildRetentionContainerClauses(specPath: string, retentionImage?: strin
     `(!has(${c}.args) || size(${c}.args) == 0)`,
     `(!has(${c}.env) || ${c}.env.all(e, e.name in ['RELEASE_NAME', 'NAMESPACE']))`,
     `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
+    `!has(${c}.lifecycle)`,
+    allowProjectedServiceAccountVolume
+      ? `(!has(${c}.volumeMounts) || ${c}.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr) && ${KUBE_API_ACCESS_MOUNT_CLAUSE}))`
+      : `(!has(${c}.volumeMounts) || size(${c}.volumeMounts) == 0)`,
+    allowProjectedServiceAccountVolume
+      ? `(!has(${specPath}.volumes) || ${specPath}.volumes.all(v, ${KUBE_API_ACCESS_VOLUME_CLAUSE}))`
+      : `(!has(${specPath}.volumes) || size(${specPath}.volumes) == 0)`,
   ];
   if (retentionImage) {
     clauses.push(`${c}.image == ${celStringLiteral(retentionImage)}`);
@@ -98,8 +138,27 @@ function buildRetentionContainerClauses(specPath: string, retentionImage?: strin
   return clauses;
 }
 
-function buildCutoverContainerClauses(specPath: string, cutoverImage?: string): string[] {
+function buildCutoverContainerClauses(
+  specPath: string,
+  releaseName: string,
+  cutoverImage?: string,
+  emitMetadataConfigMapName?: string,
+  allowProjectedServiceAccountVolume = false,
+): string[] {
   const c = `${specPath}.containers[0]`;
+  const allowedMounts = [
+    `(m.name == 'emit-metadata' && m.mountPath == ${celStringLiteral(EMIT_METADATA_MOUNT_DIR)} && has(m.readOnly) && m.readOnly == true)`,
+    `(m.name == 'tmp' && m.mountPath == '/tmp')`,
+    ...(allowProjectedServiceAccountVolume ? [KUBE_API_ACCESS_MOUNT_CLAUSE] : []),
+  ];
+  const cmNameClause = emitMetadataConfigMapName
+    ? `v.configMap.name == ${celStringLiteral(emitMetadataConfigMapName)}`
+    : `v.configMap.name.startsWith(${celStringLiteral(`${releaseName}-emit-meta-`)})`;
+  const allowedVolumes = [
+    `(v.name == 'emit-metadata' && has(v.configMap) && ${cmNameClause})`,
+    `(v.name == 'tmp' && has(v.emptyDir))`,
+    ...(allowProjectedServiceAccountVolume ? [KUBE_API_ACCESS_VOLUME_CLAUSE] : []),
+  ];
   const clauses = [
     `(!has(${specPath}.initContainers) || size(${specPath}.initContainers) == 0)`,
     `size(${specPath}.containers) == 1`,
@@ -107,6 +166,9 @@ function buildCutoverContainerClauses(specPath: string, cutoverImage?: string): 
     `(!has(${c}.args) || size(${c}.args) == 0)`,
     `(!has(${c}.env) || ${c}.env.all(e, e.name in ['RELEASE_NAME', 'NAMESPACE', 'EMIT_METADATA_PATH', 'FORCE_PROMOTION']))`,
     `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
+    `!has(${c}.lifecycle)`,
+    `(!has(${c}.volumeMounts) || ${c}.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr) && (${allowedMounts.join(" || ")})))`,
+    `(!has(${specPath}.volumes) || ${specPath}.volumes.all(v, ${allowedVolumes.join(" || ")}))`,
   ];
   if (cutoverImage) {
     clauses.push(`${c}.image == ${celStringLiteral(cutoverImage)}`);
@@ -131,11 +193,15 @@ export function renderLifecycleServiceAccountAdmission(
     reserveCutoverJob = false,
     retentionImage,
     cutoverImage,
+    emitMetadataConfigMapName,
     allowedCutoverJobCreators,
     helmGated = false,
   } = options;
   assertSafeReleaseName(releaseName);
   assertSafeNamespace(namespace);
+  if (emitMetadataConfigMapName !== undefined) {
+    assertSafeKubernetesObjectName(emitMetadataConfigMapName, "emit-metadata ConfigMap");
+  }
   if (!reserveRetentionCleanup && !reserveCutoverJob) {
     return "";
   }
@@ -146,6 +212,7 @@ export function renderLifecycleServiceAccountAdmission(
   const isPodCreateOrUpdate = `request.resource.group == '' && request.resource.resource == 'pods' && (!has(request.subResource) || request.subResource == '')`;
   const isPodEphemeralContainers = `request.resource.group == '' && request.resource.resource == 'pods' && has(request.subResource) && request.subResource == 'ephemeralcontainers'`;
   const isBatchJob = `request.resource.group == 'batch' && request.resource.resource == 'jobs' && (!has(request.subResource) || request.subResource == '')`;
+  const isBatchCronJob = `request.resource.group == 'batch' && request.resource.resource == 'cronjobs' && (!has(request.subResource) || request.subResource == '')`;
   const podControllersList = `[${POD_CONTROLLER_USERNAMES.map(celStringLiteral).join(", ")}]`;
   const cronjobControllersList = `[${JOB_CREATOR_CONTROLLER_USERNAMES.map(celStringLiteral).join(", ")}]`;
 
@@ -156,7 +223,7 @@ export function renderLifecycleServiceAccountAdmission(
       `has(object.metadata.labels)`,
       `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
       `object.metadata.labels['app.kubernetes.io/component'] == 'retention-cleanup'`,
-      ...buildRetentionContainerClauses("object.spec", retentionImage),
+      ...buildRetentionContainerClauses("object.spec", retentionImage, true),
     ];
     validations.push({
       expression:
@@ -174,9 +241,34 @@ export function renderLifecycleServiceAccountAdmission(
         `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
         `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
         `(request.userInfo.username in ${cronjobControllersList} && ` +
-        buildRetentionContainerClauses("object.spec.template.spec", retentionImage).join(" && ") +
+        buildRetentionContainerClauses("object.spec.template.spec", retentionImage, false).join(
+          " && ",
+        ) +
         `)`,
       message: `ServiceAccount ${sa} may only be selected on Jobs created by kube-system:cronjob-controller for release ${releaseName}.`,
+    });
+    const cronJobClauses = [
+      `object.metadata.name == ${celStringLiteral(sa)}`,
+      `has(object.metadata.labels)`,
+      `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
+      `object.metadata.labels['app.kubernetes.io/component'] == 'retention-cleanup'`,
+      `has(object.spec.jobTemplate.spec.template.metadata.labels)`,
+      `object.spec.jobTemplate.spec.template.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
+      `object.spec.jobTemplate.spec.template.metadata.labels['app.kubernetes.io/component'] == 'retention-cleanup'`,
+      ...buildRetentionContainerClauses(
+        "object.spec.jobTemplate.spec.template.spec",
+        retentionImage,
+        false,
+      ),
+    ];
+    validations.push({
+      expression:
+        `!(${isBatchCronJob}) || ` +
+        `!has(object.spec.jobTemplate.spec.template.spec.serviceAccountName) || ` +
+        `object.spec.jobTemplate.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || (` +
+        cronJobClauses.join(" && ") +
+        `)`,
+      message: `ServiceAccount ${sa} may only be selected on release ${releaseName}'s retention-cleanup CronJob contract.`,
     });
   }
 
@@ -187,7 +279,13 @@ export function renderLifecycleServiceAccountAdmission(
       `has(object.metadata.labels)`,
       `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
       `object.metadata.labels['app.kubernetes.io/component'] == ${celStringLiteral(CUTOVER_JOB_COMPONENT)}`,
-      ...buildCutoverContainerClauses("object.spec", cutoverImage),
+      ...buildCutoverContainerClauses(
+        "object.spec",
+        releaseName,
+        cutoverImage,
+        emitMetadataConfigMapName,
+        true,
+      ),
     ];
     validations.push({
       expression:
@@ -203,7 +301,10 @@ export function renderLifecycleServiceAccountAdmission(
 
     const jobContract = buildCutoverContainerClauses(
       "object.spec.template.spec",
+      releaseName,
       cutoverImage,
+      emitMetadataConfigMapName,
+      false,
     ).join(" && ");
     if (allowedCutoverJobCreators && allowedCutoverJobCreators.length > 0) {
       const list = `[${allowedCutoverJobCreators.map(celStringLiteral).join(", ")}]`;
@@ -241,6 +342,16 @@ export function renderLifecycleServiceAccountAdmission(
         message: `ServiceAccount ${sa} may only be selected on cutover Jobs matching release ${releaseName}'s cutover contract.`,
       });
     }
+
+    // Cutover runs strictly as a per-build batch/v1 Job, never a CronJob; denying CronJobs
+    // closes the bypass where a CronJob creator launders Job creation via cronjob-controller.
+    validations.push({
+      expression:
+        `!(${isBatchCronJob}) || ` +
+        `!has(object.spec.jobTemplate.spec.template.spec.serviceAccountName) || ` +
+        `object.spec.jobTemplate.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)}`,
+      message: `ServiceAccount ${sa} may not be selected on CronJobs; release ${releaseName}'s cutover workflow runs only as a per-build Job.`,
+    });
   }
 
   const validationsYaml = validations
@@ -269,7 +380,7 @@ spec:
       - apiGroups: ["batch"]
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["jobs"]
+        resources: ["jobs", "cronjobs"]
   validations:
 ${validationsYaml}
 ---
