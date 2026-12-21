@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Zonal GKE Standard runner for the multi-replica Next.js e2e suite (Option A).
 # One Helm install, Valkey, Envoy, and two pool replicas per deployment namespace.
-# Scales a dedicated Spot node pool 0 -> N -> 0 (or creates/deletes an ephemeral
+# Scales a dedicated worker node pool 0 -> N -> 0 (or creates/deletes an ephemeral
 # cluster with --ephemeral), using an isolated temporary KUBECONFIG so ambient
 # kubectl contexts are never mutated.
+#
+# Defaults to on-demand VMs (Spot saved ~$0.75 per 3.5h run in benchmarking while
+# a single preemption caused 42/44 failures via Konnectivity "No agent available").
+# Pass --spot to opt into Spot VMs when preemption noise is acceptable.
 #
 # Designed for local use now and thin GitHub Actions (WIF) wrapping later:
 # every gcloud invocation is non-interactive (--quiet) with explicit --project
@@ -22,7 +26,7 @@ Usage:
 Commands:
   bootstrap   Create a $0-idle zonal GKE Standard suite cluster (0 nodes,
               Dataplane V2, Gateway API standard CRDs, label adapter-k8s-e2e=true)
-              and a 0-node Spot worker pool. Safe to re-run idempotently.
+              and a 0-node on-demand worker pool (or Spot with --spot). Idempotent.
   run         Wake the worker pool (0 -> N), run the Next.js e2e suite in isolated
               per-deployment namespaces, archive results, sweep namespaces, and
               scale the pool back to 0 on exit (even on failure or Ctrl-C).
@@ -34,14 +38,17 @@ Options (flags override matching environment variables):
   --zone <zone>          Zonal GKE location (default: us-central1-a; env: GCP_ZONE)
   --cluster <name>       GKE cluster name (default: adapter-k8s-e2e, or
                          adapter-e2e-<8hex> for --ephemeral; env: GKE_CLUSTER)
-  --node-pool <name>     Worker node pool name (default: e2e-spot; env: GKE_NODE_POOL)
+  --node-pool <name>     Worker node pool name (default: e2e-workers; env: GKE_NODE_POOL)
   --machine-type <type>  Node machine type (default: e2-standard-8; env: GKE_MACHINE_TYPE)
   --nodes <1-8>          Worker node count during run (default: 2; env: GKE_NODES)
   --disk-size <gb>       Boot disk size in GB (default: 50; env: GKE_DISK_SIZE)
-  --on-demand            Use on-demand VMs instead of Spot VMs (env: GKE_SPOT=0)
+  --spot                 Use Spot VMs instead of on-demand VMs (env: GKE_SPOT=1)
+  --on-demand            Use on-demand VMs (default; env: GKE_SPOT=0)
   --ephemeral            (run) Create a throwaway cluster and delete it on exit
   --keep-nodes           (run) Leave the worker pool scaled up on exit (non-ephemeral only)
+  --skip-scale           (run) Do not resize the pool on start/exit (for sharded CI matrices)
   --pattern <pat|--full> Next.js test pattern or --full (default: --full; env: SUITE_PATTERN)
+  --group <i/n>          Shard index/total for --full runs (default: 1/1; env: TEST_GROUP)
   --workers <1-4>        Parallel Next.js test workers (default: 4; env: NEXT_TEST_CONCURRENCY)
   --retries <0-5>        Next.js test retries (default: 2; env: NEXT_TEST_RETRIES)
   --nextjs-ref <ref>     Pinned Next.js git ref (default: v16.5.1; env: NEXTJS_REF)
@@ -78,14 +85,16 @@ ZONE="${GCP_ZONE:-us-central1-a}"
 CLUSTER="${GKE_CLUSTER:-}"
 CLUSTER_EXPLICIT=0
 if [[ -n "$CLUSTER" ]]; then CLUSTER_EXPLICIT=1; fi
-NODE_POOL="${GKE_NODE_POOL:-e2e-spot}"
+NODE_POOL="${GKE_NODE_POOL:-e2e-workers}"
 MACHINE_TYPE="${GKE_MACHINE_TYPE:-e2-standard-8}"
 NODES="${GKE_NODES:-2}"
 DISK_SIZE="${GKE_DISK_SIZE:-50}"
-SPOT="${GKE_SPOT:-1}"
+SPOT="${GKE_SPOT:-0}"
 EPHEMERAL=0
 KEEP_NODES=0
+SKIP_SCALE="${GKE_SKIP_SCALE:-0}"
 PATTERN="${SUITE_PATTERN:---full}"
+GROUP="${TEST_GROUP:-1/1}"
 WORKERS="${NEXT_TEST_CONCURRENCY:-4}"
 RETRIES="${NEXT_TEST_RETRIES:-2}"
 NEXTJS_REF="${NEXTJS_REF:-v16.5.1}"
@@ -111,10 +120,13 @@ while [[ $# -gt 0 ]]; do
     --machine-type) need_value "$@"; MACHINE_TYPE="$2"; shift 2 ;;
     --nodes)        need_value "$@"; NODES="$2"; shift 2 ;;
     --disk-size)    need_value "$@"; DISK_SIZE="$2"; shift 2 ;;
+    --spot)         SPOT=1; shift ;;
     --on-demand)    SPOT=0; shift ;;
     --ephemeral)    EPHEMERAL=1; shift ;;
     --keep-nodes)   KEEP_NODES=1; shift ;;
+    --skip-scale)   SKIP_SCALE=1; shift ;;
     --pattern)      need_value "$@"; PATTERN="$2"; shift 2 ;;
+    --group)        need_value "$@"; GROUP="$2"; shift 2 ;;
     --workers)      need_value "$@"; WORKERS="$2"; shift 2 ;;
     --retries)      need_value "$@"; RETRIES="$2"; shift 2 ;;
     --nextjs-ref)   need_value "$@"; NEXTJS_REF="$2"; shift 2 ;;
@@ -153,8 +165,20 @@ if [[ "$KEEP_NODES" -eq 1 && "$COMMAND" != "run" ]]; then
   echo "ERROR: --keep-nodes is only valid with the 'run' command" >&2
   exit 2
 fi
+if [[ "$SKIP_SCALE" != "0" && "$SKIP_SCALE" != "1" ]]; then
+  echo "ERROR: GKE_SKIP_SCALE must be 0 or 1, got: $SKIP_SCALE" >&2
+  exit 2
+fi
+if [[ "$SKIP_SCALE" -eq 1 && "$COMMAND" != "run" ]]; then
+  echo "ERROR: --skip-scale is only valid with the 'run' command" >&2
+  exit 2
+fi
 if [[ "$EPHEMERAL" -eq 1 && "$KEEP_NODES" -eq 1 ]]; then
   echo "ERROR: --ephemeral and --keep-nodes cannot be combined" >&2
+  exit 2
+fi
+if [[ "$EPHEMERAL" -eq 1 && "$SKIP_SCALE" -eq 1 ]]; then
+  echo "ERROR: --ephemeral and --skip-scale cannot be combined" >&2
   exit 2
 fi
 
@@ -196,6 +220,14 @@ if [[ "$SPOT" != "0" && "$SPOT" != "1" ]]; then
 fi
 if [[ ! "$WORKERS" =~ ^[1-4]$ ]]; then
   echo "ERROR: --workers must be between 1 and 4 (higher values cause browser/image contention), got: $WORKERS" >&2
+  exit 2
+fi
+if [[ ! "$GROUP" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+  echo "ERROR: --group must have the form <index>/<total> (e.g. 1/4), got: $GROUP" >&2
+  exit 2
+fi
+if (( 10#${BASH_REMATCH[1]} > 10#${BASH_REMATCH[2]} )); then
+  echo "ERROR: --group index (${BASH_REMATCH[1]}) cannot exceed total (${BASH_REMATCH[2]})" >&2
   exit 2
 fi
 if [[ ! "$RETRIES" =~ ^[0-5]$ ]]; then
@@ -270,11 +302,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
       ;;
     run)
       echo "Pattern:      $PATTERN"
+      echo "Group:        $GROUP"
       echo "Workers:      $WORKERS"
       echo "Retries:      $RETRIES"
       echo "Next.js ref:  $NEXTJS_REF"
       echo "Ephemeral:    $EPHEMERAL"
       echo "Keep nodes:   $KEEP_NODES"
+      echo "Skip scale:   $SKIP_SCALE"
       echo "Planned commands:"
       if [[ "$EPHEMERAL" -eq 1 ]]; then
         print_cmd "$GCLOUD_BIN" container clusters create "$CLUSTER" \
@@ -294,19 +328,21 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
         print_cmd "$GCLOUD_BIN" container node-pools describe "$NODE_POOL" \
           "--cluster=$CLUSTER" "--project=$PROJECT" "--location=$ZONE" \
           "--format=value(status)" --quiet
-        print_cmd "$GCLOUD_BIN" container clusters resize "$CLUSTER" \
-          "--project=$PROJECT" "--location=$ZONE" \
-          "--node-pool=$NODE_POOL" "--num-nodes=$NODES" --quiet
+        if [[ "$SKIP_SCALE" -eq 0 ]]; then
+          print_cmd "$GCLOUD_BIN" container clusters resize "$CLUSTER" \
+            "--project=$PROJECT" "--location=$ZONE" \
+            "--node-pool=$NODE_POOL" "--num-nodes=$NODES" --quiet
+        fi
       fi
       print_cmd "$GCLOUD_BIN" container clusters get-credentials "$CLUSTER" \
         "--project=$PROJECT" "--location=$ZONE" --quiet
       print_cmd "$KUBECTL_BIN" "--context=$GKE_CONTEXT" get crd \
         gateways.gateway.networking.k8s.io httproutes.gateway.networking.k8s.io
-      print_cmd bash "$here/e2e-local.sh" "$([[ $PATTERN == --full ]] && echo "" || echo "$PATTERN")" "$NEXTJS_REF"
+      print_cmd bash "$here/e2e-local.sh" "$([[ $PATTERN == --full ]] && echo "" || echo "$PATTERN")" "$NEXTJS_REF" "$GROUP"
       if [[ "$EPHEMERAL" -eq 1 ]]; then
         print_cmd "$GCLOUD_BIN" container clusters delete "$CLUSTER" \
           "--project=$PROJECT" "--location=$ZONE" --quiet
-      elif [[ "$KEEP_NODES" -eq 0 ]]; then
+      elif [[ "$KEEP_NODES" -eq 0 && "$SKIP_SCALE" -eq 0 ]]; then
         print_cmd "$GCLOUD_BIN" container clusters resize "$CLUSTER" \
           "--project=$PROJECT" "--location=$ZONE" \
           "--node-pool=$NODE_POOL" --num-nodes=0 --quiet
@@ -572,12 +608,14 @@ if [[ "$EPHEMERAL" -eq 1 ]]; then
     "--disk-size=$DISK_SIZE" \
     "${spot_args[@]}" \
     --quiet
-else
+elif [[ "$SKIP_SCALE" -eq 0 ]]; then
   scaled_up=1
   echo "Scaling GKE node pool $NODE_POOL to $NODES node(s) in $CLUSTER ($PROJECT/$ZONE)..."
   "$GCLOUD_BIN" container clusters resize "$CLUSTER" \
     "--project=$PROJECT" "--location=$ZONE" \
     "--node-pool=$NODE_POOL" "--num-nodes=$NODES" --quiet
+else
+  echo "Skipping GKE node pool resize (--skip-scale); expecting at least $NODES Ready node(s) in $NODE_POOL."
 fi
 
 # Fetch credentials into the isolated temporary kubeconfig.
@@ -641,7 +679,7 @@ compgen -e | sort > "$K3S_SUITE_DIR/.env-baseline"
 export ADAPTER_K8S_E2E_ENV_SNAPSHOT="$K3S_SUITE_DIR/.env-baseline"
 
 cd "$root"
-bash "$here/e2e-local.sh" "$suite_pattern" "$NEXTJS_REF" >"$K3S_SUITE_DIR/runner.log" 2>&1 &
+bash "$here/e2e-local.sh" "$suite_pattern" "$NEXTJS_REF" "$GROUP" >"$K3S_SUITE_DIR/runner.log" 2>&1 &
 runner=$!
 rc=0
 wait "$runner" || rc=$?

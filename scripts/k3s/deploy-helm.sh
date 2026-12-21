@@ -50,12 +50,14 @@ function upload_stage() {
 }
 
 function stage_replicas() (
-  local component="$1" context="$2" count="$3" names name archive entry=pool-server.cjs
+  local component="$1" context="$2" count="$3" names name entry=pool-server.cjs
   if [[ $component == routing-service ]]; then entry=routing-service.cjs; fi
   # Finish packing before starting the upload. A local tar error must never
   # look like a successful deployment of a partially generated context.
+  # Keep `archive` non-local inside this subshell so the EXIT trap still sees
+  # the path after `return 1` unwinds function-local bindings.
   archive=$(mktemp)
-  trap 'rm -f -- "$archive"' EXIT
+  trap 'rm -f -- "${archive:-}"' EXIT
   tar -C "$context" -czf "$archive" .
   local selector="app.kubernetes.io/component=$component"
   for _ in {1..40}; do

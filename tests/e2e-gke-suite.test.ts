@@ -16,7 +16,7 @@ import { describe, expect, it } from "vitest";
 const PROJECT = "my-e2e-proj-1";
 const ZONE = "us-central1-a";
 const CLUSTER = "adapter-k8s-e2e";
-const NODE_POOL = "e2e-spot";
+const NODE_POOL = "e2e-workers";
 const EXPECTED_CONTEXT = `gke_${PROJECT}_${ZONE}_${CLUSTER}`;
 
 describe("e2e-gke-suite.sh argument validation and dry-run", () => {
@@ -30,10 +30,15 @@ describe("e2e-gke-suite.sh argument validation and dry-run", () => {
     [["run", "--project", PROJECT, "--node-pool", "Bad_Pool"]],
     [["run", "--project", PROJECT, "--nodes", "9"]],
     [["run", "--project", PROJECT, "--workers", "5"]],
+    [["run", "--project", PROJECT, "--group", "0/4"]],
+    [["run", "--project", PROJECT, "--group", "5/4"]],
+    [["run", "--project", PROJECT, "--group", "bad"]],
     [["run", "--project", PROJECT, "--retries", "6"]],
     [["run", "--project", PROJECT, "--nextjs-ref", "-bad"]],
     [["run", "--project", PROJECT, "--ephemeral", "--keep-nodes"]],
+    [["run", "--project", PROJECT, "--ephemeral", "--skip-scale"]],
     [["bootstrap", "--project", PROJECT, "--ephemeral"]],
+    [["bootstrap", "--project", PROJECT, "--skip-scale"]],
     [["destroy", "--project", PROJECT, "--keep-nodes"]],
   ])("rejects invalid arguments %j", (args) => {
     const result = spawnSync("bash", ["scripts/e2e-gke-suite.sh", ...args], {
@@ -56,7 +61,24 @@ describe("e2e-gke-suite.sh argument validation and dry-run", () => {
     expect(boot.stdout).toContain("--gateway-api=standard");
     expect(boot.stdout).toContain("--labels=adapter-k8s-e2e=true");
     expect(boot.stdout).toContain("container node-pools create");
-    expect(boot.stdout).toContain("--spot");
+    expect(boot.stdout).not.toContain("--spot");
+
+    const bootSpot = spawnSync(
+      "bash",
+      [
+        "scripts/e2e-gke-suite.sh",
+        "bootstrap",
+        "--project",
+        PROJECT,
+        "--zone",
+        ZONE,
+        "--spot",
+        "--dry-run",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(bootSpot.status, bootSpot.stderr).toBe(0);
+    expect(bootSpot.stdout).toContain("--spot");
 
     const run = spawnSync(
       "bash",
@@ -67,6 +89,8 @@ describe("e2e-gke-suite.sh argument validation and dry-run", () => {
         PROJECT,
         "--zone",
         ZONE,
+        "--group",
+        "2/4",
         "--on-demand",
         "--dry-run",
       ],
@@ -77,6 +101,7 @@ describe("e2e-gke-suite.sh argument validation and dry-run", () => {
     expect(run.stdout).toContain("--num-nodes=2");
     expect(run.stdout).toContain("--num-nodes=0");
     expect(run.stdout).toContain("gateways.gateway.networking.k8s.io");
+    expect(run.stdout).toContain("e2e-local.sh '' v16.5.1 2/4");
 
     const eph = spawnSync(
       "bash",
@@ -239,6 +264,8 @@ echo http://localhost:31966
       `#!/bin/bash
 set -euo pipefail
 [[ "$NEXT_TEST_CONCURRENCY" == "2" && "$NEXT_TEST_RETRIES" == "1" ]]
+[[ -n "$3" ]]
+echo "$3" > "$K3S_SUITE_DIR/received-group"
 [[ -s "\${ADAPTER_K8S_E2E_ENV_SNAPSHOT:-}" ]]
 export ADAPTER_DIR="$PWD"
 cd "$TMPDIR"
@@ -303,7 +330,7 @@ if [[ "$FAULT" != lost ]]; then "$NEXT_TEST_CLEANUP_SCRIPT_PATH" || true; fi
 }
 
 describe("e2e-gke-suite.sh bootstrap and destroy", () => {
-  it("bootstraps a 0-node Dataplane V2 + Gateway API cluster and Spot pool", () => {
+  it("bootstraps a 0-node Dataplane V2 + Gateway API cluster and on-demand worker pool by default", () => {
     const { result, gcloudCalls } = runHarness({
       args: ["bootstrap", "--project", PROJECT, "--zone", ZONE],
       clusterExists: false,
@@ -316,7 +343,19 @@ describe("e2e-gke-suite.sh bootstrap and destroy", () => {
     expect(gcloudCalls.some((c) => c.includes("--gateway-api=standard"))).toBe(true);
     expect(gcloudCalls.some((c) => c.includes("--labels=adapter-k8s-e2e=true"))).toBe(true);
     expect(gcloudCalls.some((c) => c.includes("container node-pools create"))).toBe(true);
-    expect(gcloudCalls.some((c) => c.includes("--spot"))).toBe(true);
+    expect(gcloudCalls.some((c) => c.includes("--spot"))).toBe(false);
+  });
+
+  it("supports --spot opt-in during bootstrap", () => {
+    const { result, gcloudCalls } = runHarness({
+      args: ["bootstrap", "--project", PROJECT, "--zone", ZONE, "--spot"],
+      clusterExists: false,
+      poolExists: false,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(
+      gcloudCalls.some((c) => c.includes("container node-pools create") && c.includes("--spot")),
+    ).toBe(true);
   });
 
   it("refuses to bootstrap or destroy an existing cluster lacking adapter-k8s-e2e=true", () => {
@@ -463,6 +502,31 @@ describe("e2e-gke-suite.sh run lifecycle and fail-closed safety", () => {
     expect(kubeconfigsLeft).toEqual([]);
     expect(result.stderr).toContain("--keep-nodes was set");
     expect(gcloudCalls.some((c) => c.includes("--num-nodes=0"))).toBe(false);
+    expect(kubectlCalls.at(-1)).toMatch(
+      /delete namespace --selector=adapter-k8s\.dev\/suite=[a-f0-9]{32} /,
+    );
+  });
+
+  it("supports --skip-scale and --group for sharded CI matrix runs", () => {
+    const { result, gcloudCalls, kubectlCalls, kubeconfigsLeft } = runHarness({
+      args: [
+        "run",
+        "--project",
+        PROJECT,
+        "--zone",
+        ZONE,
+        "--workers",
+        "2",
+        "--retries",
+        "1",
+        "--group",
+        "3/4",
+        "--skip-scale",
+      ],
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(kubeconfigsLeft).toEqual([]);
+    expect(gcloudCalls.some((c) => c.includes("container clusters resize"))).toBe(false);
     expect(kubectlCalls.at(-1)).toMatch(
       /delete namespace --selector=adapter-k8s\.dev\/suite=[a-f0-9]{32} /,
     );
