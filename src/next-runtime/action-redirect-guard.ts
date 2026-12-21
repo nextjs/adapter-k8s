@@ -107,11 +107,14 @@ export function wrapFetchWithActionRedirectGuard(baseFetch: typeof fetch): typeo
         return response;
       }
 
-      // Stop before following any cross-origin or non-HTTP(S) redirect so private headers
-      // (x-next-revalidate-tag-token, cookies, auth) never leave the initial origin.
+      // Stop before following any cross-origin, non-HTTP(S), or credential-bearing redirect so
+      // private headers (x-next-revalidate-tag-token, cookies, auth) never leave the initial
+      // origin and `new Request(nextUrl)` / undici `fetch` cannot throw on embedded userinfo.
       if (
         (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") ||
-        nextUrl.origin !== allowedOrigin
+        nextUrl.origin !== allowedOrigin ||
+        nextUrl.username !== "" ||
+        nextUrl.password !== ""
       ) {
         return response;
       }

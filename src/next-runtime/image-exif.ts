@@ -15,7 +15,12 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
 const RAW_EXIF_TEXT_PREFIX = Buffer.from("Raw profile type exif\0", "ascii");
 
 const TAG_ORIENTATION = 0x0112;
+const TYPE_BYTE = 1;
 const TYPE_SHORT = 3;
+const TYPE_LONG = 4;
+const TYPE_SBYTE = 6;
+const TYPE_SSHORT = 8;
+const TYPE_SLONG = 9;
 const MAX_IFD0_ENTRIES = 1024;
 const MINIMAL_TIFF_BYTES = 26;
 const AVIF_MINIMAL_EXIF_BYTES = 4 + MINIMAL_TIFF_BYTES; // 4-byte exif_tiff_header_offset + TIFF
@@ -107,11 +112,19 @@ export function extractExifOrientation(raw: Uint8Array): number | null {
     if (tag === TAG_ORIENTATION) {
       const type = readUInt16(tiff, cursor + 2, littleEndian);
       const count = readUInt32(tiff, cursor + 4, littleEndian);
-      if (type === TYPE_SHORT && count >= 1) {
-        const value = readUInt16(tiff, cursor + 8, littleEndian);
-        return value >= 1 && value <= 8 ? value : null;
+      // Accept every TIFF integer type that libvips/libexif honors for Orientation (BYTE, SHORT,
+      // LONG, SBYTE, SSHORT, SLONG), reading inline only when `count * typeSize <= 4` so an
+      // out-of-line TIFF offset is never misinterpreted as an orientation value.
+      if (count < 1) return null;
+      let value: number | null = null;
+      if ((type === TYPE_BYTE || type === TYPE_SBYTE) && count <= 4) {
+        value = tiff[cursor + 8]!;
+      } else if ((type === TYPE_SHORT || type === TYPE_SSHORT) && count <= 2) {
+        value = readUInt16(tiff, cursor + 8, littleEndian);
+      } else if ((type === TYPE_LONG || type === TYPE_SLONG) && count === 1) {
+        value = readUInt32(tiff, cursor + 8, littleEndian);
       }
-      return null;
+      return value !== null && value >= 1 && value <= 8 ? value : null;
     }
     cursor += 12;
   }
@@ -511,12 +524,16 @@ function parseMetaBoxes(
 ): {
   exifItems: AvifExifItem[];
   ilocItems: Map<number, AvifIlocItem>;
+  protectedRanges: Array<[number, number]>;
 } {
   const exifItems: AvifExifItem[] = [];
   const ilocItems = new Map<number, AvifIlocItem>();
   // `meta` is a FullBox: 4 bytes version+flags before child boxes.
   const childStart = metaBox.start + metaBox.headerSize + 4;
-  if (childStart > metaBox.end) return { exifItems, ilocItems };
+  const protectedRanges: Array<[number, number]> = [
+    [metaBox.start, Math.min(childStart, metaBox.end)],
+  ];
+  if (childStart > metaBox.end) return { exifItems, ilocItems, protectedRanges };
 
   let idatDataOffset: number | null = null;
   let iinfBox: IsoBox | null = null;
@@ -525,10 +542,25 @@ function parseMetaBoxes(
   let cursor = childStart;
   while (cursor < metaBox.end) {
     const box = readIsoBox(buf, cursor, metaBox.end);
-    if (!box) break;
-    if (box.type === "iinf") iinfBox = box;
-    else if (box.type === "iloc") ilocBox = box;
-    else if (box.type === "idat") idatDataOffset = box.start + box.headerSize;
+    if (!box) {
+      // Preserve any unparseable tail inside meta so in-place writes cannot alter parsing on pass 2.
+      protectedRanges.push([cursor, metaBox.end]);
+      break;
+    }
+    if (box.type === "iinf") {
+      iinfBox = box;
+      protectedRanges.push([box.start, box.end]);
+    } else if (box.type === "iloc") {
+      ilocBox = box;
+      protectedRanges.push([box.start, box.end]);
+    } else if (box.type === "idat") {
+      idatDataOffset = box.start + box.headerSize;
+      // Protect only the idat header so legitimate construction_method=1 EXIF items stored in idat
+      // can still be rewritten in-place without corrupting box framing.
+      protectedRanges.push([box.start, box.start + box.headerSize]);
+    } else {
+      protectedRanges.push([box.start, box.end]);
+    }
     cursor = box.end;
   }
 
@@ -567,11 +599,11 @@ function parseMetaBoxes(
     }
   }
 
-  if (exifItems.length === 0 || !ilocBox) return { exifItems, ilocItems };
+  if (exifItems.length === 0 || !ilocBox) return { exifItems, ilocItems, protectedRanges };
 
   const exifIds = new Set(exifItems.map((i) => i.itemId));
   let pos = ilocBox.start + ilocBox.headerSize;
-  if (pos + 6 > ilocBox.end) return { exifItems, ilocItems };
+  if (pos + 6 > ilocBox.end) return { exifItems, ilocItems, protectedRanges };
   const version = buf[pos]!;
   pos += 4; // version + flags
   const byte0 = buf[pos++]!;
@@ -588,11 +620,11 @@ function parseMetaBoxes(
     !validSize(baseOffsetSize) ||
     !validSize(indexSize)
   ) {
-    return { exifItems, ilocItems };
+    return { exifItems, ilocItems, protectedRanges };
   }
 
   const itemCountSize = version < 2 ? 2 : 4;
-  if (pos + itemCountSize > ilocBox.end) return { exifItems, ilocItems };
+  if (pos + itemCountSize > ilocBox.end) return { exifItems, ilocItems, protectedRanges };
   const itemCount = version < 2 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
   pos += itemCountSize;
 
@@ -619,35 +651,42 @@ function parseMetaBoxes(
 
     const extents: AvifIlocExtent[] = [];
     let validExtents = true;
-    for (let e = 0; e < extentCount; e++) {
-      if (pos + indexSize + offsetSize + lengthSize > ilocBox.end) {
-        validExtents = false;
-        break;
-      }
-      pos += indexSize;
-      const extOffset = readSizedUInt(buf, pos, offsetSize);
-      pos += offsetSize;
-      const lengthFieldOffset = pos;
-      const extLength = readSizedUInt(buf, pos, lengthSize);
-      pos += lengthSize;
-      if (extOffset === null || extLength === null) {
-        validExtents = false;
-        break;
-      }
-      if (exifIds.has(itemId)) {
-        const originBase =
-          constructionMethod === 0
-            ? baseOffset
-            : constructionMethod === 1 && idatDataOffset !== null
-              ? idatDataOffset + baseOffset
-              : -1;
-        if (originBase >= 0) {
-          extents.push({
-            fileOffset: originBase + extOffset,
-            length: extLength,
-            lengthFieldOffset,
-            lengthFieldSize: lengthSize,
-          });
+    const extentStep = indexSize + offsetSize + lengthSize;
+    // Guard against O(itemCount * 65535) CPU/memory amplification when indexSize = offsetSize =
+    // lengthSize = 0: every extent record consumes 0 bytes so `pos` would never advance.
+    if (extentStep === 0 && extentCount > 0) {
+      validExtents = false;
+    } else {
+      for (let e = 0; e < extentCount; e++) {
+        if (pos + extentStep > ilocBox.end) {
+          validExtents = false;
+          break;
+        }
+        pos += indexSize;
+        const extOffset = readSizedUInt(buf, pos, offsetSize);
+        pos += offsetSize;
+        const lengthFieldOffset = pos;
+        const extLength = readSizedUInt(buf, pos, lengthSize);
+        pos += lengthSize;
+        if (extOffset === null || extLength === null) {
+          validExtents = false;
+          break;
+        }
+        if (exifIds.has(itemId)) {
+          const originBase =
+            constructionMethod === 0
+              ? baseOffset
+              : constructionMethod === 1 && idatDataOffset !== null
+                ? idatDataOffset + baseOffset
+                : -1;
+          if (originBase >= 0) {
+            extents.push({
+              fileOffset: originBase + extOffset,
+              length: extLength,
+              lengthFieldOffset,
+              lengthFieldSize: lengthSize,
+            });
+          }
         }
       }
     }
@@ -658,7 +697,7 @@ function parseMetaBoxes(
     }
   }
 
-  return { exifItems, ilocItems };
+  return { exifItems, ilocItems, protectedRanges };
 }
 
 function extractOrientationFromAvifExifPayload(payload: Uint8Array): number | null {
@@ -673,19 +712,36 @@ function extractOrientationFromAvifExifPayload(payload: Uint8Array): number | nu
   return extractExifOrientation(payload);
 }
 
+function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd && bStart < aEnd;
+}
+
 function sanitizeAvifExif(buf: Buffer): Buffer {
-  // Find top-level `meta` box(es).
+  // Find top-level `meta` box(es) and record container metadata ranges (`ftyp`, `meta`) that
+  // in-place EXIF rewriting/zeroing must never overwrite (prevents overlapping malicious `iloc`
+  // extents from corrupting box headers, breaking idempotence, or wiping canonical EXIF).
   const metaBoxes: IsoBox[] = [];
+  const protectedRanges: Array<[number, number]> = [];
   let cursor = 0;
   while (cursor < buf.length) {
     const box = readIsoBox(buf, cursor, buf.length);
     if (!box) break;
-    if (box.type === "meta") metaBoxes.push(box);
+    if (box.type === "ftyp") {
+      protectedRanges.push([box.start, box.end]);
+    } else if (box.type === "meta") {
+      metaBoxes.push(box);
+    } else {
+      // Protect top-level box headers (e.g. `mdat` header) so in-place writes never corrupt framing.
+      protectedRanges.push([box.start, box.start + box.headerSize]);
+    }
     cursor = box.end;
   }
   if (metaBoxes.length === 0) return buf;
 
   const parsedMetas = metaBoxes.map((meta) => parseMetaBoxes(buf, meta));
+  for (const m of parsedMetas) protectedRanges.push(...m.protectedRanges);
+  const overlapsProtected = (start: number, end: number): boolean =>
+    protectedRanges.some(([pStart, pEnd]) => rangesOverlap(start, end, pStart, pEnd));
   const hasAnyExif = parsedMetas.some((m) => m.exifItems.length > 0);
   if (!hasAnyExif) return buf;
 
@@ -732,7 +788,8 @@ function sanitizeAvifExif(buf: Buffer): Buffer {
         singleExtent &&
         singleExtent.length >= AVIF_MINIMAL_EXIF_BYTES &&
         singleExtent.fileOffset >= 0 &&
-        singleExtent.fileOffset + singleExtent.length <= out.length
+        singleExtent.fileOffset + singleExtent.length <= out.length &&
+        !overlapsProtected(singleExtent.fileOffset, singleExtent.fileOffset + singleExtent.length)
       ) {
         // Rewrite the Exif item payload in-place with 4-byte zero offset + 26-byte canonical TIFF,
         // zero-fill trailing bytes, and update iloc extent_length if present.
@@ -747,15 +804,27 @@ function sanitizeAvifExif(buf: Buffer): Buffer {
             AVIF_MINIMAL_EXIF_BYTES,
           );
         }
+        // Protect the canonical EXIF range so a second overlapping Exif item neutralized below
+        // cannot wipe the bytes we just wrote.
+        protectedRanges.push([
+          singleExtent.fileOffset,
+          singleExtent.fileOffset + AVIF_MINIMAL_EXIF_BYTES,
+        ]);
         wroteCanonicalExif = true;
       } else {
         // Neutralize the Exif item without shifting file offsets: rename infe item_type to "free"
-        // so libheif/libexif never parses it as EXIF, and zero any in-bounds extent bytes.
+        // so libheif/libexif never parses it as EXIF, and zero any in-bounds extent bytes that do
+        // not overlap container metadata or the canonical EXIF block.
         out.write("free", item.infeTypeOffset, "ascii");
         if (iloc) {
           for (const ext of iloc.extents) {
-            if (ext.fileOffset >= 0 && ext.fileOffset + ext.length <= out.length) {
-              out.fill(0, ext.fileOffset, ext.fileOffset + ext.length);
+            const extEnd = ext.fileOffset + ext.length;
+            if (
+              ext.fileOffset >= 0 &&
+              extEnd <= out.length &&
+              !overlapsProtected(ext.fileOffset, extEnd)
+            ) {
+              out.fill(0, ext.fileOffset, extEnd);
             }
           }
         }
