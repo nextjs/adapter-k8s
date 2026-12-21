@@ -15,24 +15,26 @@
 // regenerates), so the per-process `tags-manifest.external` check Next also runs is irrelevant here.
 import { nextCacheTags } from "../../next-cache-tags.js";
 import { decodeNextPathname } from "../../next-runtime/pathname.js";
+import { cacheKeys, type CacheScope } from "./keyspace.js";
 import type { ValkeyClient } from "./client.js";
 import { sampleValkeyClock } from "./valkey-clock.js";
 import { logErrorRateLimited, maxCacheEntryBytes, wallClockNow, warnOnce } from "./stream-codec.js";
 import {
   areTagsExpired,
   areTagsStale,
-  computeTagUpdate,
-  chunkManifestTags,
+  entryEpochKeys,
+  entryEpochScript,
+  renderEpochArgs,
+  updateManifest,
   filterManifestTags,
+  isManifestTag,
   isRootParamTag,
-  maxTagLength,
   MAX_CLOCK_SKEW_MS,
   parseTagState,
-  TAG_MANIFEST_TTL_SECONDS,
-  UPDATE_TAGS_SCRIPT,
   warnOnClockSkewClamp,
   type TagState,
 } from "./tag-manifest.js";
+import { taggedSeedAgeExpired } from "./seed-age.js";
 
 const SERVER_LAST_MODIFIED_MARKER = "__adapter_k8s_valkey_time__";
 
@@ -58,7 +60,8 @@ local marker = '{"lastModified":"${SERVER_LAST_MODIFIED_MARKER}"'
 if string.sub(payload, 1, string.len(marker)) ~= marker then
   return redis.error_reply('incremental entry timestamp marker missing')
 end
-local stamped = '{"lastModified":' .. now .. string.sub(payload, string.len(marker) + 1)
+${entryEpochScript(2, 4)}
+local stamped = '{"lastModified":' .. now .. epochField .. string.sub(payload, string.len(marker) + 1)
 redis.call('SET', KEYS[1], stamped, 'EX', ARGV[2])
 local clientNow = tonumber(ARGV[3])
 if clientNow and math.abs(now - clientNow) > ${MAX_CLOCK_SKEW_MS} then return 1 end
@@ -148,8 +151,7 @@ export function capTags(raw: readonly string[]): string[] {
   const seen = new Set<string>();
   let rootParamCount = 0;
   for (const tag of raw) {
-    if (typeof tag !== "string" || tag.length === 0) continue;
-    if (tag.length > maxTagLength(tag)) continue;
+    if (!isManifestTag(tag)) continue;
     if (seen.has(tag)) continue;
     if (isRootParamTag(tag) && ++rootParamCount > MAX_ROOT_PARAM_TAGS) {
       // The one case where a marker IS dropped. Never silent: this is the shape that made the
@@ -197,31 +199,13 @@ export function capTags(raw: readonly string[]): string[] {
   return tags;
 }
 
-/**
- * N82: `buildId` namespaces the whole cache keyspace (`k8s:<buildId>:…`), so it must not contain
- * the separator. `NEXT_BUILD_ID` was trusted verbatim at the point of consumption: a `:` in it
- * would let one build's `k8s:a:tags` key alias another's `k8s:a:tags` — e.g. buildId `a:entry`
- * makes `k8s:a:entry:tags` collide with build `a`'s entry key for cacheKey `tags`, so one build
- * reads another build's bytes. AGENTS.md requires validating operator/build-controlled values AT
- * the point of consumption even when they were validated upstream (the adapter's `modifyConfig`
- * generates a hashed, safe id — this is the second gate). Failing closed here is deliberate: the
- * alternative is silently serving another build's cached pages.
- */
-const SAFE_BUILD_ID = /^[A-Za-z0-9_.-]{1,128}$/;
-export function assertSafeBuildId(buildId: string): void {
-  if (!SAFE_BUILD_ID.test(buildId)) {
-    throw new Error(
-      "[valkey-cache] refusing to use an unsafe build id for the cache keyspace: it must match " +
-        "/^[A-Za-z0-9_.-]{1,128}$/ (a `:` would let one build's keys alias another's)",
-    );
-  }
-}
+export { assertSafeBuildId } from "./keyspace.js";
 
 // Minimal structural mirror of Next's classic CacheHandler contract (avoids a compile-time
 // dependency on Next internals). `value` is an `IncrementalCacheValue`; we serialize its binary
 // members (Buffers, the segmentData Map) to base64 for JSON storage.
 interface CacheHandlerValue {
-  cacheControl?: { revalidate: number | false; expire?: number };
+  cacheControl?: { revalidate?: number | false; expire?: number };
   lastModified?: number;
   value: unknown | null;
   /** getStored()-only: the entry is soft-stale by tag or age —
@@ -249,6 +233,7 @@ interface StoredEntry {
   value: unknown;
   tags: string[];
   lastModified: number;
+  tagEpoch?: number;
   /** Retention hint (seconds) for the Valkey key TTL; not the staleness source. */
   ttlSeconds: number;
   /** N80: the route's own `revalidate` window in seconds (`false` = never time-revalidate), kept
@@ -336,6 +321,7 @@ function parseStoredEntry(raw: string): StoredEntry | undefined {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   const e = parsed as Record<string, unknown>;
   if (!Number.isFinite(e.lastModified)) return undefined;
+  if (e.tagEpoch !== undefined && !Number.isSafeInteger(e.tagEpoch)) return undefined;
   if (!Array.isArray(e.tags) || !e.tags.every((tag) => typeof tag === "string")) return undefined;
   if (typeof e.ttlSeconds !== "number" || !Number.isFinite(e.ttlSeconds) || e.ttlSeconds <= 0) {
     return undefined;
@@ -360,11 +346,15 @@ export interface SeedEntry {
   lastModified: number;
   tags: string[];
   value: Record<string, unknown>;
+  cacheControl?: { revalidate?: number | false; expire?: number };
 }
 
 export interface ValkeyIncrementalCacheOptions {
   client: ValkeyClient;
   buildId: string;
+  scope?: CacheScope | undefined;
+  /** Stable build timestamp from the routing manifest, when available. */
+  seedBuiltAt?: string | undefined;
   now?: () => number;
   /**
    * Build-seed fallback (see build-seed-index.ts). `next start`'s filesystem cache STARTS
@@ -423,7 +413,9 @@ function encodeValue(value: Record<string, unknown> | null): unknown {
   // IMAGE entries (kind === "IMAGE", used when images.customCacheHandler is on) carry a raw Buffer.
   if (Buffer.isBuffer(value.buffer)) out.buffer = { __b64: value.buffer.toString("base64") };
   if (value.segmentData instanceof Map) {
-    const seg: Record<string, string> = {};
+    // Null-prototype object so a segment key named "__proto__" is serialized as an own
+    // property rather than invoking Object.prototype.__proto__ and being dropped.
+    const seg: Record<string, string> = Object.create(null);
     for (const [k, v] of value.segmentData as Map<string, Buffer>) seg[k] = v.toString("base64");
     out.segmentData = { __segmap: seg };
   }
@@ -491,17 +483,19 @@ export class ValkeyIncrementalCacheHandler {
   private readonly prefix: string;
   private readonly tagsKey: string;
   private readonly seedLookup: ValkeyIncrementalCacheOptions["seedLookup"];
+  private readonly seedBuiltAt: number | undefined;
 
   constructor(options: ValkeyIncrementalCacheOptions) {
     this.client = options.client;
     // N8: never Date.now — patched to throw inside tracked static renders (see wallClockNow).
     this.now = options.now ?? wallClockNow;
     // N82: validate at the point of consumption — this is where the build id becomes keyspace.
-    assertSafeBuildId(options.buildId);
-    // Same build-namespaced tag keyspace as the V2 handler, so `revalidateTag` is shared.
-    this.prefix = `k8s:${options.buildId}:`;
-    this.tagsKey = `${this.prefix}tags`;
+    const keys = cacheKeys(options.buildId, options.scope);
+    this.prefix = keys.prefix;
+    this.tagsKey = keys.tagsKey;
     this.seedLookup = options.seedLookup;
+    this.seedBuiltAt =
+      options.seedBuiltAt === undefined ? undefined : Date.parse(options.seedBuiltAt);
   }
 
   private entryKey(cacheKey: string): string {
@@ -611,6 +605,14 @@ export class ValkeyIncrementalCacheHandler {
         ctx.kind === "FETCH"
           ? [...capTags(ctx.tags ?? []), ...capTags(ctx.softTags ?? [])]
           : [...seed.tags, ...(ctx.softTags ?? ctx.tags ?? [])];
+      // Bound a tagged build artifact's trust lifetime to the shared tag-manifest retention
+      // window. Prefer the routing manifest's build timestamp when supplied (reproducible
+      // container builders such as Kaniko `--reproducible` or BuildKit `rewrite-timestamp`
+      // clamp layer file mtimes to epoch 0, which must not falsely expire a fresh build);
+      // fall back to the seed file mtime only when no manifest build timestamp was provided.
+      const seedAgeTimestamp =
+        this.seedBuiltAt === undefined ? seed.lastModified : this.seedBuiltAt;
+      if (taggedSeedAgeExpired(tags, seedAgeTimestamp, this.now())) return null;
       const manifest = await this.tagStates(tags);
       // Skip the Valkey TIME round trip when the seed has no tags to evaluate against the
       // shared manifest — local wall clock suffices for age checks and keeps untagged seeds
@@ -625,7 +627,7 @@ export class ValkeyIncrementalCacheHandler {
         serverNow = clock.serverNow;
         localNow = clock.localNow;
       }
-      // A build seed necessarily predates every event in this build-namespaced runtime manifest.
+      // A seed may predate an event from another build, even one that landed before pod startup.
       // Its filesystem mtime belongs to the build host's clock, so compare runtime events against
       // zero instead of mixing that third clock domain with Valkey's timestamps.
       if (areTagsExpired(tags, 0, manifest, serverNow)) return null;
@@ -651,15 +653,26 @@ export class ValkeyIncrementalCacheHandler {
         };
       }
       const signalStale = staleByTag || (ctx.kind === "FETCH" && staleByAge);
-      const result = {
+      const effectiveSeedRevalidate =
+        ctx.kind === "FETCH" ? seedRevalidate : seed.cacheControl?.revalidate;
+      const effectiveSeedExpire = ctx.kind === "FETCH" ? undefined : seed.cacheControl?.expire;
+      const result: CacheHandlerValue = {
+        ...(ctx.kind !== "FETCH" && seed.cacheControl !== undefined
+          ? { cacheControl: seed.cacheControl }
+          : {}),
         lastModified: signalStale
           ? staleByTagLastModified(
               {
                 lastModified: seed.lastModified,
-                ...(seedRevalidate !== undefined ? { revalidateSeconds: seedRevalidate } : {}),
+                ...(effectiveSeedRevalidate !== undefined
+                  ? { revalidateSeconds: effectiveSeedRevalidate }
+                  : {}),
+                ...(effectiveSeedExpire !== undefined
+                  ? { expireSeconds: effectiveSeedExpire }
+                  : {}),
               } as StoredEntry,
               localNow,
-              ctx.revalidate,
+              ctx.kind === "FETCH" ? ctx.revalidate : (effectiveSeedRevalidate ?? ctx.revalidate),
               ctx.kind === "FETCH",
             )
           : seed.lastModified,
@@ -733,7 +746,7 @@ export class ValkeyIncrementalCacheHandler {
           : [...entry.tags, ...(ctx.softTags ?? ctx.tags ?? [])];
       const manifest = await this.tagStates(tags);
       const clock = await sampleValkeyClock(this.client, this.now);
-      if (areTagsExpired(tags, entry.lastModified, manifest, clock.serverNow)) {
+      if (areTagsExpired(tags, entry.lastModified, manifest, clock.serverNow, entry.tagEpoch)) {
         // Leave the expired value for its bounded TTL. A blind DEL after this read can race a
         // concurrent regeneration and delete the fresh replacement.
         return null; // hard-revalidated → miss → Next regenerates + calls set
@@ -741,7 +754,7 @@ export class ValkeyIncrementalCacheHandler {
       // A stale (SWR) tag must make Next serve this value and revalidate BEHIND the request —
       // never block on a fresh render (N80, see `staleByTagLastModified`).
       //
-      const staleByTag = areTagsStale(tags, entry.lastModified, manifest);
+      const staleByTag = areTagsStale(tags, entry.lastModified, manifest, entry.tagEpoch);
       const effectiveFetchRevalidate =
         ctx.kind === "FETCH" && typeof ctx.revalidate === "number"
           ? ctx.revalidate
@@ -882,14 +895,17 @@ export class ValkeyIncrementalCacheHandler {
         );
         return;
       }
+      const keys = [this.entryKey(cacheKey), ...entryEpochKeys(this.tagsKey)];
       const clamped = await this.client.eval(
         STORE_INCREMENTAL_ENTRY_SCRIPT,
-        1,
-        this.entryKey(cacheKey),
+        keys.length,
+        ...keys,
         serialized,
         String(entry.ttlSeconds),
         String(clientNow),
+        ...renderEpochArgs(this.tagsKey),
       );
+      if (clamped === -1) return; // Do not update FETCH tag metadata for a rejected render.
       warnOnClockSkewClamp(clamped);
       if (data?.kind === "FETCH") {
         const valueTags = tagsFromFetchValue(data);
@@ -930,24 +946,7 @@ export class ValkeyIncrementalCacheHandler {
     if (list.length === 0) return;
     try {
       const now = this.now();
-      // Chunked, not truncated: every tag the caller passed gets invalidated, in as many
-      // EVALs as the per-call argv bound requires.
-      for (const chunk of chunkManifestTags(list)) {
-        const args: string[] = [];
-        for (const tag of chunk) {
-          args.push(tag, JSON.stringify(computeTagUpdate(undefined, now, durations)));
-        }
-        // The trailing argv refreshes the manifest key's own TTL on every write (M11), bounding
-        // the per-build manifest's lifetime the same way entry keys are bounded.
-        const clamped = await this.client.eval(
-          UPDATE_TAGS_SCRIPT,
-          1,
-          this.tagsKey,
-          ...args,
-          String(TAG_MANIFEST_TTL_SECONDS),
-        );
-        warnOnClockSkewClamp(clamped);
-      }
+      await updateManifest(this.client, this.tagsKey, list, now, durations);
     } catch (error) {
       // Best-effort; a missed manifest write means a revalidation is skipped, not a crash — but
       // it must be OBSERVABLE (M1). Rate-limited so a Valkey outage doesn't spam per-request logs.

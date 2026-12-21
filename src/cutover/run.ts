@@ -787,9 +787,20 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     // generation/updatedAt belong to writeState, and readinessPathSupported is the one
     // deliberate exception: it describes the build that is NOW serving, so rolling back to an
     // older build must conservatively clear it (see below).
-    const { generation, updatedAt, readinessPathSupported, ...durableState } = state;
+    const { generation, updatedAt, readinessPathSupported, poolScaling, ...durableState } = state;
     void updatedAt;
     void readinessPathSupported;
+    // Prune poolScaling to the exact two builds in play alongside poolTopologies:
+    // isAdapterState requires every poolScaling key to exist in poolTopologies, so carrying
+    // an older build's scaling entry past poolTopologies pruning would make the written state
+    // fail validation on the very next readState().
+    const prunedPoolScaling = poolScaling
+      ? Object.fromEntries(
+          Object.entries(poolScaling).filter(([build]) =>
+            [currentBuildId, previousBuildId].includes(build),
+          ),
+        )
+      : undefined;
     await writeState(
       projectDir,
       {
@@ -800,6 +811,9 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
           [previousBuildId]: [...poolNames],
           [currentBuildId]: [...currentPoolNames],
         },
+        ...(prunedPoolScaling && Object.keys(prunedPoolScaling).length > 0
+          ? { poolScaling: prunedPoolScaling }
+          : {}),
         ...(state.defaultPools
           ? {
               defaultPools: Object.fromEntries(

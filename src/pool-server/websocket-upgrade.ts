@@ -134,6 +134,8 @@ function isPrivateResponseHeader(name: string): boolean {
     lower === INTERNAL_SECRET_HEADER ||
     lower === INTERNAL_DISPATCH_PROOF_HEADER ||
     (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
+    (UNTRUSTED_NEXT_REQUEST_HEADERS as readonly string[]).includes(lower) ||
+    (PRERENDER_REVALIDATE_REQUEST_HEADERS as readonly string[]).includes(lower) ||
     lower.startsWith("x-middleware-")
   );
 }
@@ -192,12 +194,40 @@ function exactHttpOrigin(value: string): URL | undefined {
 // legitimate same-origin `Origin: https://host`. The validated x-forwarded-proto witness is the
 // same signal the HTTP path uses (requestProtocol in dispatch.ts); socket.encrypted is only the
 // fallback for a direct connection that carries no witness at all.
+// Unlike RFC 6454 `Origin`, RFC 9110 `Host` legitimately carries uppercase letters, uppercase
+// IPv6 hex, and explicit default ports (`:443` on https / `:80` on http), so validate it as an
+// authority and let WHATWG URL canonicalize `.origin` for comparison.
 function webSocketRequestAuthority(req: IncomingMessage): URL | undefined {
   const hosts = rawHeaderValues(req, "host");
-  if (hosts.length !== 1 || !hosts[0] || /\s|[\\/@?#,]/.test(hosts[0])) return undefined;
+  const rawHost = hosts[0];
+  if (
+    hosts.length !== 1 ||
+    !rawHost ||
+    rawHost.endsWith(":") ||
+    // eslint-disable-next-line no-control-regex
+    /[\x00-\x1f\x7f\s\\/@?#,%]/.test(rawHost)
+  ) {
+    return undefined;
+  }
   const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
   const scheme = validatedForwardedProtocol(req) ?? (encrypted ? "https" : "http");
-  return exactHttpOrigin(`${scheme}://${hosts[0]}`);
+  try {
+    const url = new URL(`${scheme}://${rawHost}`);
+    if (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.username === "" &&
+      url.password === "" &&
+      url.pathname === "/" &&
+      url.search === "" &&
+      url.hash === "" &&
+      !url.hostname.includes("*")
+    ) {
+      return url;
+    }
+  } catch {
+    // Malformed Host header -> 400.
+  }
+  return undefined;
 }
 
 function validateWebSocketHandshake(
@@ -331,9 +361,20 @@ function removePrivateRawRequestHeaders(req: IncomingMessage): void {
     // P1: an upgrade never legitimately carries Next's revalidation credential.
     ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
   ]);
+  // Strip private/untrusted fields from req.headers too (leaving INTERNAL_DISPATCH_HEADERS
+  // intact until trustedResolutionFromHeaders consumes and deletes them). An upgrade never
+  // legitimately carries Next's revalidation credential (P1) or private request-control headers.
+  const stripFromNormalizedHeaders = new Set<string>([
+    INTERNAL_SECRET_HEADER,
+    INTERNAL_DISPATCH_PROOF_HEADER,
+    "x-adapter-middle-cache",
+    "x-adapter-asset",
+    ...UNTRUSTED_NEXT_REQUEST_HEADERS,
+    ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
+  ]);
   for (const name of Object.keys(req.headers)) {
     const lower = name.toLowerCase();
-    if (lower === "x-adapter-middle-cache" || lower === "x-adapter-asset") {
+    if (stripFromNormalizedHeaders.has(lower) || lower.startsWith("x-middleware-")) {
       delete req.headers[name];
     }
   }
@@ -682,6 +723,26 @@ function forwardedUpgradeHeaders(
       if (name) nominated.add(name);
     }
   }
+  // RFC 9110 §7.6.1 Connection nomination must never let a client strip end-to-end,
+  // WebSocket-handshake, forwarding-witness, or proof-covered headers (classic hop-by-hop
+  // header abuse: `Connection: Upgrade, host, x-forwarded-proto` would drop `host` before
+  // signing while Node synthesizes the internal service host on the wire, or downgrade `wss://`
+  // same-origin checks on the sibling pool).
+  const protectedFromNomination = new Set<string>([
+    "host",
+    "origin",
+    "cookie",
+    "authorization",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-forwarded-for",
+    "forwarded",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+    "sec-websocket-extensions",
+    ...(deps.proofHeaderNames ?? []).map((name) => name.toLowerCase()),
+  ]);
   for (const [name, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
     const lower = name.toLowerCase();
@@ -691,8 +752,11 @@ function forwardedUpgradeHeaders(
       lower === "x-adapter-middle-cache" ||
       lower === "x-adapter-asset" ||
       (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
+      (UNTRUSTED_NEXT_REQUEST_HEADERS as readonly string[]).includes(lower) ||
+      (PRERENDER_REVALIDATE_REQUEST_HEADERS as readonly string[]).includes(lower) ||
+      lower.startsWith("x-middleware-") ||
       HOP_BY_HOP_REQUEST_HEADERS.has(lower) ||
-      nominated.has(lower)
+      (nominated.has(lower) && !protectedFromNomination.has(lower))
     ) {
       continue;
     }
@@ -907,7 +971,9 @@ function handlerContext(
     },
     requestMeta: {
       relativeProjectDir: ".",
-      hostname: req.headers.host?.split(":", 1)[0] ?? "127.0.0.1",
+      // Use the parsed URL hostname so IPv6 literals like `[::1]:3000` keep `[::1]`
+      // rather than splitting at the first colon into `"["`.
+      hostname: publicUrl.hostname || "127.0.0.1",
       minimalMode: true,
       outputId: resolution.matchedPathname,
       matchedPathname: resolution.matchedPathname,

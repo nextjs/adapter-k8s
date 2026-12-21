@@ -24,15 +24,18 @@ import { collectPublicPathnames } from "../pool-server/public-files.js";
 //     below silently drops one) or made /a/b.svg serve the backslash file;
 //   - tab, CR and LF are STRIPPED before parsing, so `public/a<TAB>b.svg` was keyed
 //     "/ab.svg" — a pathname no request can ever produce, and one that can collide
-//     with a real `public/ab.svg`.
-// Both are legal POSIX filenames. Percent-encode `\` and every C0 control + DEL by
-// hand alongside %, ? and #. (Percent-escapes are emitted uppercase, matching the
+//     with a real `public/ab.svg`;
+//   - leading and trailing ASCII spaces (U+0020) are also STRIPPED by WHATWG URL input
+//     trimming before path parsing, so `public/ ` or `public/foo ` collapsed to `"/"` or
+//     `"/foo"`, breaking single-decode round-tripping and colliding with `public/foo`.
+// All are legal POSIX filenames. Percent-encode `\`, space (U+0020), and every C0 control +
+// DEL by hand alongside %, ? and #. (Percent-escapes are emitted uppercase, matching the
 // WHATWG/RFC-3986 canonical form the parser itself produces for the characters it
 // encodes.)
 function canonicalPublicPathname(decodedPathname: string): string {
   const preEscaped = decodedPathname.replace(
     // eslint-disable-next-line no-control-regex
-    /[%?#\\\x00-\x1f\x7f]/g,
+    /[%?#\\\x00-\x20\x7f]/g,
     (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
   );
   return new URL("http://localhost" + preEscaped).pathname;

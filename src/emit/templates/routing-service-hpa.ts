@@ -5,11 +5,13 @@ import {
   routingServiceResourceNames,
 } from "./utils.js";
 
+export const DEFAULT_ROUTING_SERVICE_SCALING = { min: 2, max: 10, targetCPU: 70 } as const;
+
 export function renderRoutingServiceHPA({
   releaseName,
-  minReplicas = 2,
-  maxReplicas = 10,
-  targetCPU = 70,
+  minReplicas = DEFAULT_ROUTING_SERVICE_SCALING.min,
+  maxReplicas = DEFAULT_ROUTING_SERVICE_SCALING.max,
+  targetCPU = DEFAULT_ROUTING_SERVICE_SCALING.targetCPU,
 }: {
   releaseName: string;
   minReplicas?: number;
@@ -24,6 +26,11 @@ export function renderRoutingServiceHPA({
   assertSafeReplicaCount(minReplicas, "routingService.scaling.min");
   assertSafeReplicaCount(maxReplicas, "routingService.scaling.max");
   assertSafeTargetCPU(targetCPU, "routingService.scaling.targetCPU");
+  if (maxReplicas < 1) {
+    throw new Error(
+      `routingService.scaling.max (${maxReplicas}) must be at least 1: the API server rejects an HPA with maxReplicas < 1.`,
+    );
+  }
   if (minReplicas > maxReplicas) {
     throw new Error(
       `routingService.scaling.min (${minReplicas}) is greater than ` +

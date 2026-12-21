@@ -690,6 +690,196 @@ describe("staged-render safe reads", () => {
     expect(await h.getExpiration(["never"])).toBe(0);
     expect(await preparedExpiration(h, ["never"])).toBe(Number.POSITIVE_INFINITY);
   });
+
+  it("preserves non-blocking cold-front miss when isStagedRender returns true", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const stored = {
+      m: Buffer.from(validMeta({ timestamp: 1000, revalidate: 60, expire: 300 })),
+      v: Buffer.from("cross-replica"),
+    };
+    client.hashes.set("k8s:staged-explicit:entry:k", stored);
+    let releaseRead!: () => void;
+    const blockedRead = new Promise<Record<string, Buffer>>((resolve) => {
+      releaseRead = () => resolve(stored);
+    });
+    vi.spyOn(client, "hgetallBuffer").mockImplementationOnce(() => blockedRead);
+    const h = new ValkeyCacheHandler({
+      client,
+      buildId: "staged-explicit",
+      now: () => 1000,
+      isStagedRender: () => true,
+    });
+
+    const run = await h.prepareForInvocation();
+    // Must resolve immediately as a miss without awaiting Valkey.
+    expect(await run(() => h.get("k", []))).toBeUndefined();
+    releaseRead();
+    await vi.waitFor(async () => {
+      const warmed = await preparedGet(h, "k", []);
+      expect(warmed).toBeDefined();
+      expect(await readStream(warmed!.value)).toBe("cross-replica");
+    });
+  });
+
+  it("reads from Valkey and warms the local front on cold miss during non-staged renders", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const writer = new ValkeyCacheHandler({
+      client,
+      buildId: "non-staged-read",
+      now: () => 1000,
+    });
+    await writer.set(
+      "k",
+      Promise.resolve(
+        makeEntry("from-pod-a", { tags: ["shared"], timestamp: 1000, revalidate: 60, expire: 300 }),
+      ),
+    );
+
+    let staged = false;
+    const reader = new ValkeyCacheHandler({
+      client,
+      buildId: "non-staged-read",
+      now: () => 1000,
+      isStagedRender: () => staged,
+    });
+
+    const hgetall = vi.spyOn(client, "hgetallBuffer");
+    const run1 = await reader.prepareForInvocation();
+    const first = await run1(() => reader.get("k", ["_N_T_/route"]));
+    expect(first).toBeDefined();
+    expect(await readStream(first!.value)).toBe("from-pod-a");
+    expect(hgetall).toHaveBeenCalledTimes(1);
+
+    // Subsequent reads (even in a staged render) hit the warmed local front with zero Valkey I/O.
+    hgetall.mockClear();
+    staged = true;
+    const run2 = await reader.prepareForInvocation();
+    const second = await run2(() => reader.get("k", ["_N_T_/route"]));
+    expect(second).toBeDefined();
+    expect(await readStream(second!.value)).toBe("from-pod-a");
+    expect(hgetall).not.toHaveBeenCalled();
+  });
+
+  it("awaits an in-flight same-key set on cold miss during non-staged renders", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const h = new ValkeyCacheHandler({
+      client,
+      buildId: "non-staged-pending-set",
+      now: () => 1000,
+      pendingSetWaitMs: 500,
+      isStagedRender: () => false,
+    });
+
+    let resolveEntry!: (entry: CacheEntry) => void;
+    const pendingEntry = new Promise<CacheEntry>((resolve) => {
+      resolveEntry = resolve;
+    });
+    const run = await h.prepareForInvocation();
+    const setP = h.set("k", pendingEntry);
+    const getP = run(() => h.get("k", []));
+
+    await sleep(20);
+    resolveEntry(makeEntry("in-flight-value", { timestamp: 1000 }));
+    await setP;
+    const got = await getP;
+    expect(got).toBeDefined();
+    expect(await readStream(got!.value)).toBe("in-flight-value");
+  });
+
+  it("admits root-param specific keys with coarse-key softTags and hits on revisit even when clock advances during set()", async () => {
+    const client = new FakeValkeyClient();
+    let now = 1000;
+    client.serverNow = 1000;
+    const origEval = client.eval.bind(client);
+    vi.spyOn(client, "eval").mockImplementation(async (script, numKeys, ...args) => {
+      // Simulate RTT advancing local & Valkey clocks between `set()` start, EVAL, and clock sample.
+      now += 2;
+      client.serverNow = now;
+      return origEval(script, numKeys, ...args);
+    });
+
+    const h = new ValkeyCacheHandler({
+      client,
+      buildId: "root-param-specific-key",
+      now: () => now,
+      isStagedRender: () => false,
+    });
+
+    const coarseKey = '["fn-id",[]]';
+    const specificKey = `${coarseKey}[["lang","en"],["countryCode","us"]]`;
+    const implicitTags = ["_N_T_/layout", "_N_T_/en/us/conditional-on-root-param"];
+
+    const run1 = await h.prepareForInvocation();
+    await run1(async () => {
+      // Cold miss on the coarse key, then Next writes the root-param-specific key + coarse redirect.
+      expect(await h.get(coarseKey, implicitTags)).toBeUndefined();
+      await h.set(
+        specificKey,
+        Promise.resolve(
+          makeEntry("en-us-val", { timestamp: now - 5, revalidate: 60, expire: 300 }),
+        ),
+      );
+      await h.set(
+        coarseKey,
+        Promise.resolve(
+          makeEntry("\0", {
+            tags: ["_N_RP_lang", "_N_RP_countryCode"],
+            timestamp: now - 5,
+            revalidate: 60,
+            expire: 300,
+          }),
+        ),
+      );
+    });
+
+    // Revisit with the specific key hits the local front immediately without Valkey I/O.
+    const hgetall = vi.spyOn(client, "hgetallBuffer");
+    const run2 = await h.prepareForInvocation();
+    const hit = await run2(() => h.get(specificKey, implicitTags));
+    expect(hit).toBeDefined();
+    expect(await readStream(hit!.value)).toBe("en-us-val");
+    expect(hgetall).not.toHaveBeenCalled();
+
+    // Shared coarse key read from a different route expands verifiedSoftTags even with clock jitter.
+    const frTags = ["_N_T_/layout", "_N_T_/fr/ca/conditional-on-root-param"];
+    client.serverNow = now - 2; // simulate slight RTT jitter making Valkey read look older
+    const run3 = await h.prepareForInvocation();
+    const coarseFr = await run3(() => h.get(coarseKey, frTags));
+    expect(coarseFr).toBeDefined();
+    // Both en/us and fr/ca softTags now hit locally without thrashing.
+    hgetall.mockClear();
+    const run4 = await h.prepareForInvocation();
+    expect(await run4(() => h.get(coarseKey, implicitTags))).toBeDefined();
+    expect(await run4(() => h.get(coarseKey, frTags))).toBeDefined();
+    expect(hgetall).not.toHaveBeenCalled();
+  });
+
+  it("never calls node:crypto.randomUUID during set() (Cache Components SyncIO invariant)", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const h = new ValkeyCacheHandler({
+      client,
+      buildId: "no-sync-io-uuid",
+      now: () => 1000,
+    });
+    const { createRequire } = await import("node:module");
+    const cjsCrypto = createRequire(import.meta.url)("node:crypto") as typeof import("node:crypto");
+    const uuidSpy = vi.spyOn(cjsCrypto, "randomUUID").mockImplementation(() => {
+      throw new Error("SyncIO violation: randomUUID() called during prerender");
+    });
+    try {
+      await h.set("k", Promise.resolve(makeEntry("safe", { timestamp: 1000 })));
+      const got = await h.get("k", []);
+      expect(got).toBeDefined();
+      expect(await readStream(got!.value)).toBe("safe");
+      expect(uuidSpy).not.toHaveBeenCalled();
+    } finally {
+      uuidSpy.mockRestore();
+    }
+  });
 });
 
 describe("H4: non-finite lifetimes are refused, EXEC failures are detected", () => {

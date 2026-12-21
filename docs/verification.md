@@ -168,6 +168,8 @@ Then run the multi-node lifecycle or fault-injection harnesses (requires `kubect
 npm run build
 npm run test:e2e:k3s:lifecycle -- k3s-lab
 npm run test:e2e:k3s:lifecycle -- k3s-lab portable
+npm run test:e2e:k3s:lifecycle -- k3s-lab cache
+npm run test:e2e:k3s:lifecycle -- k3s-lab cache-standby
 npm run test:e2e:k3s:lifecycle -- k3s-lab stall-pool
 npm run test:e2e:k3s:lifecycle -- k3s-lab stall-routing
 npm run test:e2e:k3s:lifecycle -- k3s-lab stall-partial
@@ -216,6 +218,7 @@ K3s used `kubectl port-forward` to a two-replica Helm setup with Valkey; GKE ran
 
 ## See also
 
+- [Reviewed failures](./reviewed-failures.md) — testing seven inverted upstream assertions separately
 - [Targets](./targets.md) — topologies under test
 - [Lifecycle](./lifecycle.md) — cutover and rollback mechanics
 - [CI/CD](./ci-cd.md) — running deployments outside the CLI

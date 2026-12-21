@@ -293,6 +293,8 @@ flowchart LR
 npx adapter-k8s init --project-id my-project --host app.example.com
 ```
 
+Certificate Manager resource names include a hash of the hostname, keeping names distinct for hosts such as `a.b.example.com` and `a-b.example.com`.
+
 The GKE target composes `gkeCluster()`, `gatewayApiExposure` (with controller-managed TLS via Certificate Manager, `gkeIngressSources()`, and `gkeHealthCheckPolicy()`), and `gkeNativeRouting()`. `gkeHealthCheckPolicy()` emits one `HealthCheckPolicy` for the stable origin Service.
 
 When composing a GKE target manually, configure `gatewayApiExposure` with exactly one `{ type: "NamedAddress", value: addressName }` matching `gkeNativeRouting({ addressName })`. The routing project must match the `gkeCluster` project; cross-project traffic-extension registration is unsupported.

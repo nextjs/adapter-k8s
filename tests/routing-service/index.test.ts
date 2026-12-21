@@ -14,9 +14,24 @@ import {
 // every ext_proc callout (h2+TLS only) silently fails. The only override is the
 // explicit ADAPTER_K8S_ROUTING_INSECURE_PLAINTEXT=1 opt-in (local emulation).
 describe("ensureTlsIdentity — ROUTING_TRANSPORT (S26)", () => {
-  const saved = { ...process.env };
+  const ENV_KEYS = [
+    "TLS_CERT_FILE",
+    "TLS_KEY_FILE",
+    "ROUTING_TRANSPORT",
+    "ADAPTER_K8S_ROUTING_INSECURE_PLAINTEXT",
+  ];
+  let saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  });
   afterEach(() => {
-    process.env = { ...saved };
+    // Mutate keys in-place rather than reassigning `process.env = { ... }`: reassigning
+    // replaces the C-environ proxy with a plain JS object, so subsequent `process.env.PATH`
+    // edits no longer update POSIX `environ` (breaking `posix_spawnp` PATH lookup on Node 24.24+).
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
   });
 
   it("serves h2c when the transport is explicitly h2c, even with TLS paths present", () => {
@@ -294,9 +309,23 @@ describe("assertManifestMatchesImage (S1)", () => {
 });
 
 describe("PR 1b startup env & TLS identity validation", () => {
-  const saved = { ...process.env };
+  const ENV_KEYS = [
+    "ROUTING_TRANSPORT",
+    "TLS_CERT_FILE",
+    "TLS_KEY_FILE",
+    "ADAPTER_K8S_ROUTING_INSECURE_PLAINTEXT",
+    "RELEASE_NAME",
+    "NAMESPACE",
+  ];
+  let saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+  });
   afterEach(() => {
-    process.env = { ...saved };
+    for (const k of ENV_KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
   });
 
   it("validates integer bounds strictly in parseBoundedEnvInt", () => {

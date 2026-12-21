@@ -13,6 +13,7 @@ import {
   queryFromUrl,
   requestTargetPathname,
 } from "../routing-common.js";
+import { withSuppressedTracing } from "../telemetry.js";
 import type { HandlerLoader } from "./handler-loader.js";
 import {
   ClientAbortError,
@@ -901,107 +902,117 @@ export async function invokeLocalHandlerOverHttp({
     }, handlerTimeoutMs);
     invocationDeadline.unref?.();
 
-    const clientReq = httpRequest(
-      {
-        hostname: "127.0.0.1",
-        port: loopback.port,
-        method: req.method,
-        path: loopbackPath,
-        headers: reqHeaders,
-        agent: invocationAgent,
-      },
-      (clientRes) => {
-        activeClientRes = clientRes;
-        clearTimeout(invocationDeadline);
-        const closeThenSettle = (onError: (error: unknown) => void): void => {
-          // App Router wires after() through res.on("close"). Wait for each loopback response
-          // to close so that callback can register its waitUntil promise, then drain the
-          // complete batch. Draining before the close event races the callback and silently
-          // loses after(). The process-level listener itself deliberately remains open.
-          void waitForInnerResponses()
-            .then(settleWaitUntil)
-            .then(finishResolve)
-            .catch(onError)
-            .finally(() => {
-              if (executionDeadline) clearTimeout(executionDeadline);
-            });
-        };
-        if (discardResponse) {
-          void (async () => {
-            for await (const _chunk of clientRes) {
-              // Drain the response so the loopback connection can close cleanly.
-            }
-          })()
-            .then(() => closeThenSettle(finishReject))
-            .catch(finishReject);
-          return;
-        }
-        // Option D: the render postponed and the state was captured — start the canonical
-        // resume NOW, in parallel with streaming the shell (the App Hosting model). POST,
-        // same loopback URL, `next-resume: 1`, raw state as the body (app-page.ts:384-406).
-        // Failure resolves null: the client gets the shell alone, never an error tail.
-        let resumeSuffix: Promise<IncomingMessage | null> | undefined;
-        if (captureActive && clientRes.headers["x-nextjs-postponed"] === "1" && capturedPostponed) {
-          const stateBody = Buffer.from(capturedPostponed, "utf8");
-          const resumeHeaders = { ...reqHeaders, "next-resume": "1" };
-          restateFramingHeaders(resumeHeaders, stateBody, "POST", true);
-          resumeSuffix = new Promise<IncomingMessage | null>((resolveResume) => {
-            const resumeDeadline = setTimeout(() => {
-              console.error(
-                `[pool-server] PPR resume for ${matchedPathname} did not respond within ` +
-                  `${handlerTimeoutMs}ms — serving the shell alone`,
-              );
-              resumeReq.destroy();
-              resolveResume(null);
-            }, handlerTimeoutMs);
-            resumeDeadline.unref?.();
-            const resumeReq = httpRequest(
-              {
-                hostname: "127.0.0.1",
-                port: loopback.port,
-                method: "POST",
-                path: loopbackPath,
-                headers: resumeHeaders,
-                agent: invocationAgent,
-              },
-              (resumeRes) => {
-                clearTimeout(resumeDeadline);
-                activeResumeRes = resumeRes;
-                resolveResume(resumeRes);
-              },
-            );
-            activeResumeReq = resumeReq;
-            resumeReq.once("error", () => {
-              clearTimeout(resumeDeadline);
-              resolveResume(null);
-            });
-            resumeReq.end(stateBody);
-          });
-        }
-        void writeInnerResponse(
-          res,
-          clientRes,
-          forceStatus,
-          responsePrefix
-            ? {
-                body: responsePrefix.content ?? readFileSync(responsePrefix.filePath!),
-                ...(responsePrefix.headers ? { headers: responsePrefix.headers } : {}),
-                ...(responsePrefix.status ? { status: responsePrefix.status } : {}),
+    // Suppress OTel HTTP client auto-instrumentation on the internal adapter-to-handler loopback
+    // hop so user traces do not gain a spurious `http GET http://127.0.0.1:<port>/...` client span.
+    const clientReq = withSuppressedTracing(() =>
+      httpRequest(
+        {
+          hostname: "127.0.0.1",
+          port: loopback.port,
+          method: req.method,
+          path: loopbackPath,
+          headers: reqHeaders,
+          agent: invocationAgent,
+        },
+        (clientRes) => {
+          activeClientRes = clientRes;
+          clearTimeout(invocationDeadline);
+          const closeThenSettle = (onError: (error: unknown) => void): void => {
+            // App Router wires after() through res.on("close"). Wait for each loopback response
+            // to close so that callback can register its waitUntil promise, then drain the
+            // complete batch. Draining before the close event races the callback and silently
+            // loses after(). The process-level listener itself deliberately remains open.
+            void waitForInnerResponses()
+              .then(settleWaitUntil)
+              .then(finishResolve)
+              .catch(onError)
+              .finally(() => {
+                if (executionDeadline) clearTimeout(executionDeadline);
+              });
+          };
+          if (discardResponse) {
+            void (async () => {
+              for await (const _chunk of clientRes) {
+                // Drain the response so the loopback connection can close cleanly.
               }
-            : undefined,
-          normalizePrerenderCacheControl,
-          resumeSuffix,
-          buildFallbackBacked,
-          platformCacheSeen,
-        )
-          .then(() => closeThenSettle(finishReject))
-          .catch((error) => {
-            if (executionDeadline) clearTimeout(executionDeadline);
-            destroyActiveResume(error instanceof Error ? error : new Error(String(error)));
-            if (executionTimedOut || error instanceof ClientAbortError) finishResolve();
-            else finishReject(error);
-          });
-      },
+            })()
+              .then(() => closeThenSettle(finishReject))
+              .catch(finishReject);
+            return;
+          }
+          // Option D: the render postponed and the state was captured — start the canonical
+          // resume NOW, in parallel with streaming the shell (the App Hosting model). POST,
+          // same loopback URL, `next-resume: 1`, raw state as the body (app-page.ts:384-406).
+          // Failure resolves null: the client gets the shell alone, never an error tail.
+          let resumeSuffix: Promise<IncomingMessage | null> | undefined;
+          if (
+            captureActive &&
+            clientRes.headers["x-nextjs-postponed"] === "1" &&
+            capturedPostponed
+          ) {
+            const stateBody = Buffer.from(capturedPostponed, "utf8");
+            const resumeHeaders = { ...reqHeaders, "next-resume": "1" };
+            restateFramingHeaders(resumeHeaders, stateBody, "POST", true);
+            resumeSuffix = new Promise<IncomingMessage | null>((resolveResume) => {
+              const resumeDeadline = setTimeout(() => {
+                console.error(
+                  `[pool-server] PPR resume for ${matchedPathname} did not respond within ` +
+                    `${handlerTimeoutMs}ms — serving the shell alone`,
+                );
+                resumeReq.destroy();
+                resolveResume(null);
+              }, handlerTimeoutMs);
+              resumeDeadline.unref?.();
+              const resumeReq = withSuppressedTracing(() =>
+                httpRequest(
+                  {
+                    hostname: "127.0.0.1",
+                    port: loopback.port,
+                    method: "POST",
+                    path: loopbackPath,
+                    headers: resumeHeaders,
+                    agent: invocationAgent,
+                  },
+                  (resumeRes) => {
+                    clearTimeout(resumeDeadline);
+                    activeResumeRes = resumeRes;
+                    resolveResume(resumeRes);
+                  },
+                ),
+              );
+              activeResumeReq = resumeReq;
+              resumeReq.once("error", () => {
+                clearTimeout(resumeDeadline);
+                resolveResume(null);
+              });
+              resumeReq.end(stateBody);
+            });
+          }
+          void writeInnerResponse(
+            res,
+            clientRes,
+            forceStatus,
+            responsePrefix
+              ? {
+                  body: responsePrefix.content ?? readFileSync(responsePrefix.filePath!),
+                  ...(responsePrefix.headers ? { headers: responsePrefix.headers } : {}),
+                  ...(responsePrefix.status ? { status: responsePrefix.status } : {}),
+                }
+              : undefined,
+            normalizePrerenderCacheControl,
+            resumeSuffix,
+            buildFallbackBacked,
+            platformCacheSeen,
+          )
+            .then(() => closeThenSettle(finishReject))
+            .catch((error) => {
+              if (executionDeadline) clearTimeout(executionDeadline);
+              destroyActiveResume(error instanceof Error ? error : new Error(String(error)));
+              if (executionTimedOut || error instanceof ClientAbortError) finishResolve();
+              else finishReject(error);
+            });
+        },
+      ),
     );
 
     const executionDeadline =
@@ -1090,12 +1101,13 @@ export function extractRouteParams(
   for (const match of matchedPathname.matchAll(/\[\[?\.\.\.([^\]]+)\]\]?|\[([^\]]+)\]/g)) {
     const name = match[1] ?? match[2];
     if (!name) continue;
-    const value = routeMatches?.[name] ?? routeMatches?.[`nxtP${name}`];
+    const value =
+      routeMatches?.[name] ?? routeMatches?.[`nxtP${name}`] ?? routeMatches?.[`nxtI${name}`];
     // `x-route-matches` is JSON from the trusted routing tier, not a runtime-enforced TypeScript
     // value. A buggy or skewed tier can therefore send an array/object here. Never coerce it
     // into a handler param, and never let a catch-all call `.split()` on it: an invalid routing
     // hint is a bounded missing param, not a reason for the pool to answer 500.
-    if (typeof value !== "string" || value.startsWith("$nxtP")) continue;
+    if (typeof value !== "string" || /^\$nxt[PI]/.test(value)) continue;
     if (match[1]) {
       const segments = value.split("/");
       // With `trailingSlash: true`, @next/routing can preserve the terminal slash in a

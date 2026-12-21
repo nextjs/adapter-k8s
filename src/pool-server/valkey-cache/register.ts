@@ -1,4 +1,5 @@
 import { createValkeyClient, type ValkeyConfig } from "./client.js";
+import { poolCacheScope } from "./keyspace.js";
 import { ValkeyCacheHandler } from "./use-cache-handler.js";
 
 /**
@@ -11,6 +12,7 @@ const CACHE_HANDLERS_SYMBOL = Symbol.for("@next/cache-handlers");
 
 export interface RegisterOptions extends ValkeyConfig {
   buildId: string;
+  isStagedRender?: () => boolean;
 }
 
 /**
@@ -49,7 +51,12 @@ export function seedSandboxCacheHandlerRegistry(sandboxGlobal: Record<symbol, un
 
 export function registerValkeyCacheHandler(options: RegisterOptions): ValkeyCacheHandler {
   const client = createValkeyClient(options);
-  const handler = new ValkeyCacheHandler({ client, buildId: options.buildId });
+  const handler = new ValkeyCacheHandler({
+    client,
+    buildId: options.buildId,
+    scope: poolCacheScope(),
+    ...(options.isStagedRender ? { isStagedRender: options.isStagedRender } : {}),
+  });
   const reference = globalThis as Record<symbol, unknown>;
   const existing =
     (reference[CACHE_HANDLERS_SYMBOL] as

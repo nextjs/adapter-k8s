@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-[[ $# -ge 1 && $# -le 2 && "$1" == k3s-lab && "${2:-}" =~ ^(portable|stall-pool|stall-routing|stall-partial|stall-secondary)?$ ]] || { echo "Expected k3s-lab [portable|stall-pool|stall-routing|stall-partial|stall-secondary]" >&2; exit 2; }
-export LAB_ROUTING=native LAB_SECONDARY=0
+[[ $# -ge 1 && $# -le 2 && "$1" == k3s-lab && "${2:-}" =~ ^(cache|cache-standby|portable|stall-pool|stall-routing|stall-partial|stall-secondary)?$ ]] || { echo "Expected k3s-lab [cache|cache-standby|portable|stall-pool|stall-routing|stall-partial|stall-secondary]" >&2; exit 2; }
+export LAB_ROUTING=native LAB_SECONDARY=0 LAB_CACHE=0 LAB_STANDBY=0
+if [[ ${2:-} == cache* ]]; then export LAB_CACHE=1; fi
+if [[ ${2:-} == cache-standby ]]; then export LAB_STANDBY=1; fi
 roles=(pool routing)
 pools=(default)
 if [[ ${2:-} == stall-secondary ]]; then
@@ -70,6 +72,12 @@ openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=next.lab.test -addex
 k create secret tls lab-cert --cert="$temp/ca" --key="$temp/key"
 k create -f "$assets/counter.yaml"
 k wait pod/counter --for=condition=Ready --timeout=100s
+if [[ $LAB_CACHE == 1 ]]; then
+  k create -f "$assets/cache.yaml"
+  k wait pod/lab-cache --for=condition=Ready --timeout=100s
+  mkdir -p app/product
+  cp "$assets/product.js" app/product/route.js
+fi
 k create -f "$assets/registry.yaml"
 k wait pod/registry --for=condition=Ready --timeout=100s
 forward(){
@@ -97,7 +105,8 @@ build() (
     cp app/lab/route.js app/secondary/route.js
   fi
   node "$root/node_modules/next/dist/bin/next" build
-  cp .next/BUILD_ID "$v.id"
+  # Retention sets deploymentId, for which Next writes a constant to .next/BUILD_ID.
+  node -p 'require("./.k8s-adapter/output/build-metadata.json").buildId' > "$v.id"
   source "$assets/build.sh" "$v"
 )
 cli(){ node "$root/dist/cli.cjs" "$@"; }
@@ -115,7 +124,7 @@ verify(){
     k rollout status "deployment/probe-$pool-$(cat "$1.id")" --timeout=240s
     # Old pods may still be draining. Check the intended replica count instead.
     if [[ -n "$2" ]]; then
-      k wait "deployment/probe-$pool-$(cat "$2.id")" --for=jsonpath='{.spec.replicas}'=0 --timeout=30s
+      k wait "deployment/probe-$pool-$(cat "$2.id")" --for=jsonpath='{.spec.replicas}'="$LAB_STANDBY" --timeout=30s
     fi
   done
   k get cm/probe-adapter-state "${services[@]}" -o json >"$temp/state"
@@ -233,14 +242,68 @@ JS
   awk '$1!="blue" {exit 1}' "$temp/samples"
   echo "Confirmed $mode, blue state and routing restored. Retrying green."
 }
+product_request(){
+  curl --fail-with-body --silent --show-error --noproxy '*' --max-time 20 --cacert "$temp/ca" \
+    --connect-to "next.lab.test::127.0.0.1:$bound" -X "$1" "https://next.lab.test/product${2:-}"
+}
+standby_request(){
+  k exec "deployment/probe-default-$(cat blue.id)" -c pool-server -- node -e '
+    fetch("http://127.0.0.1:3000/product",{method:process.argv[1],signal:AbortSignal.timeout(10000)})
+      .then(async r=>{if(!r.ok)throw Error(String(r.status));console.log(await r.text())})' "$1"
+}
+check_product(){
+  # The very first response after a switch must be current. Never retry a stale one.
+  local nonce
+  nonce=$(product_request GET "${3:-}" | node "$assets/cache-check.mjs" GET "$1" "$2")
+  product_request GET "${3:-}" | node "$assets/cache-check.mjs" GET "$1" "$2" "$nonce" >/dev/null
+  echo "Verified $1 product${3:-} revision $2 on first read and cache hit"
+}
 sample blue
+if [[ $LAB_CACHE == 1 ]]; then check_product blue 1; fi
 if [[ ${2:-} == stall-* ]]; then stall_rollout "$2"; fi
 cli deploy --skip-build --skip-push
 verify green blue
 sample green
+if [[ $LAB_CACHE == 1 ]]; then
+  check_product green 1
+  if [[ $LAB_STANDBY == 1 ]]; then
+    # Target the retained process directly. This tests invalidation separately from
+    # the browser's Server Action routing protocol and does not change public selectors.
+    standby_request POST | node "$assets/cache-check.mjs" POST blue 2
+    check_product green 2
+    # Rewarm blue before the active mutation so the reverse check cannot pass on a cold cache.
+    nonce=$(standby_request GET | node "$assets/cache-check.mjs" GET blue 2)
+    standby_request GET | node "$assets/cache-check.mjs" GET blue 2 "$nonce" >/dev/null
+  fi
+  revision=$((2 + LAB_STANDBY))
+  # A second cache key holds an older value across a real Next.js invalidation.
+  # The request already in flight may finish with that value, but may not cache it.
+  product_request GET '?held' > "$temp/held" &
+  held=$!
+  pids+=("$held")
+  k exec pod/counter -- node -e '
+    (async()=>{
+      for(let i=0;i<40;i++){
+        const response=await fetch("http://127.0.0.1:8090/pending",{signal:AbortSignal.timeout(1000)})
+        if(await response.text()==="true")return
+        await new Promise(r=>setTimeout(r,100))
+      }
+      throw Error("no pending product read")
+    })()'
+  product_request POST | node "$assets/cache-check.mjs" POST green "$revision"
+  check_product green "$revision"
+  k exec pod/counter -- node -e '
+    fetch("http://127.0.0.1:8090/release",{method:"POST",signal:AbortSignal.timeout(1000)})
+      .then(r=>{if(r.status!==204)throw Error(String(r.status))})'
+  wait "$held"
+  unset 'pids[-1]'
+  node "$assets/cache-check.mjs" GET green "$((revision - 1))" < "$temp/held" >/dev/null
+  check_product green "$revision" '?held'
+fi
 cli rollback
 verify blue green
 sample blue
+if [[ $LAB_CACHE == 1 ]]; then check_product blue "$revision"; fi
 touch "$temp/stop"
 wait "$monitor"
 unset 'pids[-1]'

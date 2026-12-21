@@ -131,6 +131,17 @@ export function renderValuesYaml({
         assertSafeReplicaCount(scaling.min, `pool "${name}" scaling.min`);
         assertSafeReplicaCount(scaling.max, `pool "${name}" scaling.max`);
         assertSafeTargetCPU(scaling.targetCPU, `pool "${name}" scaling.targetCPU`);
+        if (scaling.max < 1) {
+          throw new Error(
+            `pool "${name}".scaling.max (${scaling.max}) must be at least 1: the HorizontalPodAutoscaler requires maxReplicas >= 1.`,
+          );
+        }
+        if (scaling.min > scaling.max) {
+          throw new Error(
+            `pool "${name}".scaling.min (${scaling.min}) is greater than pool "${name}".scaling.max ` +
+              `(${scaling.max}): the HorizontalPodAutoscaler would be rejected by the API server.`,
+          );
+        }
 
         return [
           name,

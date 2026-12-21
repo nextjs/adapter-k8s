@@ -16,7 +16,9 @@ import type { ResolveResult } from "./resolve.js";
 import type { StaticAssetEntry } from "../types.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
+  INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
+  PRERENDER_REVALIDATE_REQUEST_HEADERS,
   timingSafeStringEqual,
   localeAlignedRouteParamPathname,
   parseRequestUrl,
@@ -28,6 +30,7 @@ import {
   type RscConfig,
 } from "../routing-common.js";
 import { nextCacheTags } from "../next-cache-tags.js";
+import { taggedSeedAgeExpired } from "./valkey-cache/seed-age.js";
 import { parseCacheControlDirectives } from "../cache-control.js";
 import { cdnCacheTag } from "../cdn-tags.js";
 import {
@@ -128,16 +131,17 @@ export interface PprInvocationDecisionInput {
   platformFullyKeyed: boolean;
   shellInjected: boolean;
   staleStoredEntry: boolean;
+  requiresBlockingMetadata?: boolean;
 }
 
 /**
  * Decide which side of the adapter boundary owns a PPR request.
  *
  * A minimal document either already has an injected build shell or must opt into the runtime
- * capture-and-resume path. Requests that cannot be resumed here, root-param shells, and the
- * partial-prefetch contract stay with Next's non-minimal path. Keep this pure: every input is
- * covered by the table test, while concrete prerenders and non-PPR static generation remain
- * separate dispatch rungs.
+ * capture-and-resume path. Requests that cannot be resumed here, root-param shells, blocking
+ * metadata renders for HTML-limited bots, and fully-keyed shared-cache entries stay with Next's
+ * non-minimal path. Keep this pure: every input is covered by the table test, while concrete
+ * prerenders and non-PPR static generation remain separate dispatch rungs.
  */
 export function decidePprInvocation({
   routeKind,
@@ -148,6 +152,7 @@ export function decidePprInvocation({
   platformFullyKeyed,
   shellInjected,
   staleStoredEntry,
+  requiresBlockingMetadata = false,
 }: PprInvocationDecisionInput): {
   forceNonMinimal: boolean;
   capturePostponedState: boolean;
@@ -156,9 +161,15 @@ export function decidePprInvocation({
     requestKind === "capturable-document" || requestKind === "noncapturable-document";
   const capturableDocument = requestKind === "capturable-document";
   const needsNextShellOwner = routeKind === "build-shell" || routeKind === "root-params";
+  const blockingMetadataOnPpr = requiresBlockingMetadata && routeKind !== "none";
   const forceNonMinimal =
+    blockingMetadataOnPpr ||
     (routeKind === "runtime-capture" && !capturableDocument) ||
-    (partialPrefetching && sharedCache && routeKind === "runtime-capture" && platformFullyKeyed) ||
+    // With `sharedCache` enabled (even when `partialPrefetching` is false), running a fully-keyed
+    // `runtime-capture` route (e.g. `ensureStatic = "navigation"`) in minimal mode skips
+    // `incrementalCache.get`/`set`, causing concrete paths to re-render on every HTML request
+    // instead of persisting and hitting Valkey.
+    (sharedCache && routeKind === "runtime-capture" && platformFullyKeyed) ||
     (needsNextShellOwner &&
       (entrypointOwnsPprShell ||
         partialPrefetching ||
@@ -293,16 +304,30 @@ export function guardStreamErrors(stream: IncomingMessage | ServerResponse): voi
 
 /**
  * Headers persisted on a platform-cache entry include Next's internal cache-transport
- * headers (`x-next-cache-tags` — route/tag structure `next start` strips before the public
+ * header (`x-next-cache-tags` — route/tag structure `next start` strips before the public
  * response). The stored-entry DIRECT serves bypass the loopback pipe that normally strips
- * them, so every direct `writeHead` from a cache entry must go through this.
+ * it, so every direct `writeHead` and shell prefix from a cache/build entry must go through
+ * this. Preserve `x-next-prelude-metadata` on non-bot document responses to match `next start`
+ * (`metadata-streaming-cache-components-default-bots`).
  */
-function sanitizeStoredEntryHeaders(
-  headers: Record<string, string> | undefined,
-): Record<string, string> {
-  const out: Record<string, string> = { ...headers };
+function sanitizeStoredEntryHeaders<T extends Record<string, string | string[]>>(
+  headers: T | undefined,
+): T {
+  const out = { ...headers } as T;
   deleteHeaderCaseInsensitive(out, "x-next-cache-tags");
   return out;
+}
+
+function hasDeferredPreludeMetadata(
+  headers: Record<string, string | string[] | undefined> | undefined,
+): boolean {
+  if (!headers) return false;
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "x-next-prelude-metadata") continue;
+    if (Array.isArray(value)) return value.some((v) => v.trim() === "0");
+    return typeof value === "string" && value.trim() === "0";
+  }
+  return false;
 }
 
 // Valkey owns regeneration. An origin s-maxage on a completed document would
@@ -359,27 +384,70 @@ function sendDirectBody(
 const FALLBACK_BLOCKING_BOT_UA_RE =
   /Googlebot(?!-)|Googlebot$|[\w-]+-Google|Google-[\w-]+|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight/i;
 
+// Mirrors upstream next/src/shared/lib/router/utils/html-bots.ts (`HTML_LIMITED_BOT_UA_RE`).
+// Deliberately excludes headless-browser Googlebot (`Googlebot(?!-)|Googlebot$`), which executes
+// JS and receives streaming metadata, while matching HTML-limited Google crawlers
+// (`Mediapartners-Google`, `AdsBot-Google`, `Google-InspectionTool`) and social/preview bots.
+const HTML_LIMITED_BOT_UA_RE =
+  /[\w-]-Google|Google-[\w-]|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight/i;
+
+// Matches upstream MAX_USER_AGENT_LENGTH (packages/next/src/shared/lib/router/utils/is-bot.ts):
+// no real UA string exceeds this bound, so skip bot regex evaluation on oversized inputs.
+const MAX_USER_AGENT_LENGTH = 1024;
+
+function compileHtmlLimitedBotsRegex(htmlLimitedBots?: string): RegExp {
+  if (!htmlLimitedBots) return HTML_LIMITED_BOT_UA_RE;
+  try {
+    return new RegExp(htmlLimitedBots, "i");
+  } catch {
+    return FALLBACK_BLOCKING_BOT_UA_RE;
+  }
+}
+
+/**
+ * Mirrors upstream `shouldServeStreamingMetadata` (`packages/next/src/server/lib/streaming-metadata.ts`).
+ * Returns `false` for HTML-limited bots that require blocking metadata in the initial `<head>`,
+ * and `true` for normal browsers, headless-browser crawlers (Googlebot), absent UAs, or oversized UAs.
+ */
+export function shouldServeStreamingMetadata(
+  userAgent: string | undefined,
+  htmlLimitedBots?: string | RegExp,
+): boolean {
+  if (!userAgent || userAgent.length > MAX_USER_AGENT_LENGTH) {
+    return true;
+  }
+  const re =
+    htmlLimitedBots instanceof RegExp
+      ? htmlLimitedBots
+      : compileHtmlLimitedBotsRegex(htmlLimitedBots);
+  return !re.test(userAgent);
+}
+
 // Merge the resolved routing verdict (next.config headers() + middleware response
 // headers) into the headers argument a serve site passed to writeHead. Node accepts
 // THREE shapes there: an object map, an array of [name, value] tuples, and a FLAT
 // array [name1, value1, name2, value2] (the request.rawHeaders layout). The array
 // forms never enter an Object.keys loop usefully (it yields indices), which silently
 // dropped middleware headers — normalize arrays to tuples and merge pairwise.
-// Set-Cookie is APPENDED (both the serve site's and middleware's cookies must
-// survive); any other resolved header REPLACES the serve site's value, because
-// next.config headers() and explicit middleware response headers are the final
-// public response policy in Next's router-server — adapter defaults (including
-// static/public cache-control) must not silently win over that app-owned value.
-// Name comparison is case-insensitive (Node and Web Headers normalize differently).
+// Set-Cookie and Link are COMBINED (both the serve site's and middleware's cookies and
+// Link headers — e.g. proxy hreflang links + next/font/local preload links — must survive);
+// any other resolved header REPLACES the serve site's value, because next.config headers()
+// and explicit middleware response headers are the final public response policy in Next's
+// router-server — adapter defaults (including static/public cache-control) must not silently
+// win over that app-owned value. Name comparison is case-insensitive (Node and Web Headers
+// normalize differently).
 export function mergeResolvedHeadersIntoHeadersArg(
   resolvedHeaders: Headers,
   headersArg: unknown,
+  stagedSetCookies?: readonly string[],
+  stagedLinks?: readonly string[],
 ): unknown {
   if (headersArg === undefined || headersArg === null) return headersArg;
 
   const resolvedSetCookies = resolvedHeaders
     .getSetCookie()
     .flatMap((maybeCompoundCookie) => splitCookiesString(maybeCompoundCookie));
+  const resolvedLink = resolvedHeaders.get("link");
 
   if (Array.isArray(headersArg)) {
     const pairs: [string, unknown][] = [];
@@ -394,11 +462,37 @@ export function mergeResolvedHeadersIntoHeadersArg(
       }
     }
     for (const [key, value] of resolvedHeaders.entries()) {
-      if (key.toLowerCase() === "set-cookie") continue;
+      const lower = key.toLowerCase();
+      if (lower === "set-cookie" || lower === "link") continue;
       for (let i = pairs.length - 1; i >= 0; i--) {
-        if (pairs[i]![0].toLowerCase() === key.toLowerCase()) pairs.splice(i, 1);
+        if (pairs[i]![0].toLowerCase() === lower) pairs.splice(i, 1);
       }
       pairs.push([key, value]);
+    }
+    if (resolvedLink !== null) {
+      const existingLinks: unknown[] = [];
+      for (let i = pairs.length - 1; i >= 0; i--) {
+        if (pairs[i]![0].toLowerCase() !== "link") continue;
+        const val = pairs[i]![1];
+        pairs.splice(i, 1);
+        if (Array.isArray(val)) existingLinks.unshift(...val);
+        else if (val !== undefined && val !== null && val !== "") existingLinks.unshift(val);
+      }
+      if (existingLinks.length === 0 && stagedLinks && stagedLinks.length > 0) {
+        existingLinks.push(...stagedLinks);
+      }
+      // Proxy/config Link comes first, then handler Link (matches next start's
+      // router-server setHeader + app-page-runtime appendHeader order).
+      pairs.push(["link", resolvedLink]);
+      for (const link of existingLinks) pairs.push(["link", link]);
+    }
+    if (
+      resolvedSetCookies.length > 0 &&
+      stagedSetCookies &&
+      stagedSetCookies.length > 0 &&
+      !pairs.some(([name]) => name.toLowerCase() === "set-cookie")
+    ) {
+      for (const cookie of stagedSetCookies) pairs.push(["set-cookie", cookie]);
     }
     for (const cookie of resolvedSetCookies) pairs.push(["set-cookie", cookie]);
     // Tuple form back to Node — it accepts tuples regardless of the input shape.
@@ -408,26 +502,43 @@ export function mergeResolvedHeadersIntoHeadersArg(
   if (typeof headersArg === "object") {
     const handlerHeaders = headersArg as Record<string, string | string[]>;
     for (const [key, value] of resolvedHeaders.entries()) {
-      if (key.toLowerCase() === "set-cookie") continue;
+      const lower = key.toLowerCase();
+      if (lower === "set-cookie" || lower === "link") continue;
       for (const existingKey of Object.keys(handlerHeaders)) {
-        if (existingKey.toLowerCase() === key.toLowerCase()) {
+        if (existingKey.toLowerCase() === lower) {
           delete handlerHeaders[existingKey];
         }
       }
       handlerHeaders[key] = value;
     }
+    if (resolvedLink !== null) {
+      const existingLinks: string[] = [];
+      for (const existingKey of Object.keys(handlerHeaders)) {
+        if (existingKey.toLowerCase() !== "link") continue;
+        const val = handlerHeaders[existingKey];
+        if (Array.isArray(val)) existingLinks.push(...val.filter(Boolean));
+        else if (val) existingLinks.push(val);
+        delete handlerHeaders[existingKey];
+      }
+      if (existingLinks.length === 0 && stagedLinks && stagedLinks.length > 0) {
+        existingLinks.push(...stagedLinks);
+      }
+      handlerHeaders["link"] =
+        existingLinks.length > 0 ? [resolvedLink, ...existingLinks] : resolvedLink;
+    }
     if (resolvedSetCookies.length > 0) {
-      const existingKey = Object.keys(handlerHeaders).find(
-        (name) => name.toLowerCase() === "set-cookie",
-      );
-      const existing = existingKey ? handlerHeaders[existingKey] : undefined;
-      const cookies = Array.isArray(existing)
-        ? [...existing, ...resolvedSetCookies]
-        : existing
-          ? [existing, ...resolvedSetCookies]
-          : resolvedSetCookies;
-      if (existingKey && existingKey !== "set-cookie") delete handlerHeaders[existingKey];
-      handlerHeaders["set-cookie"] = cookies;
+      const existingCookies: string[] = [];
+      for (const existingKey of Object.keys(handlerHeaders)) {
+        if (existingKey.toLowerCase() !== "set-cookie") continue;
+        const val = handlerHeaders[existingKey];
+        if (Array.isArray(val)) existingCookies.push(...val);
+        else if (val) existingCookies.push(val);
+        delete handlerHeaders[existingKey];
+      }
+      if (existingCookies.length === 0 && stagedSetCookies && stagedSetCookies.length > 0) {
+        existingCookies.push(...stagedSetCookies);
+      }
+      handlerHeaders["set-cookie"] = [...existingCookies, ...resolvedSetCookies];
     }
     return handlerHeaders;
   }
@@ -504,7 +615,9 @@ function mergeResolvedHeadersIntoWebSocketFallback(
       lower.startsWith("x-middleware-") ||
       lower.startsWith("x-nextjs-") ||
       lower === INTERNAL_SECRET_HEADER ||
-      (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower)
+      lower === INTERNAL_DISPATCH_PROOF_HEADER ||
+      (INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(lower) ||
+      (PRERENDER_REVALIDATE_REQUEST_HEADERS as readonly string[]).includes(lower)
     );
   };
 
@@ -528,7 +641,9 @@ export function applyMiddlewareRequestHeaders(
 ): void {
   if (!middlewareRequestHeaders) return;
   const originalHost = req.headers.host;
-  const nextHeaders: IncomingMessage["headers"] = {};
+  // Null-prototype map matches Node's own IncomingMessage.headers and preserves valid
+  // HTTP token header names like "__proto__" instead of invoking Object.prototype setters.
+  const nextHeaders: IncomingMessage["headers"] = Object.create(null);
   for (const [key, value] of middlewareRequestHeaders.entries()) {
     if (key === "x-middleware-set-cookie") {
       // WebSocket routing is split across Node's `upgrade` event and Next's generated
@@ -557,6 +672,37 @@ export function applyMiddlewareRequestHeaders(
   req.headers = nextHeaders;
 }
 
+// Cacheability, validator, and representation-type headers from a route's next.config headers()
+// or middleware verdict describe the normal response and must never be stamped onto 5xx error
+// responses (such as adapter-synthesized 502/504 gateway errors), or CDNs/browsers would cache
+// transient failures and misinterpret plain-text error bodies.
+const ERROR_RESPONSE_STRIPPED_RESOLVED_HEADERS = new Set([
+  "cache-control",
+  "cache-tag",
+  "content-type",
+  "edge-control",
+  "etag",
+  "expires",
+  "last-modified",
+  "surrogate-control",
+]);
+
+function filterResolvedHeadersForErrorResponse(resolvedHeaders: Headers): Headers {
+  const filtered = new Headers();
+  for (const [name, value] of resolvedHeaders.entries()) {
+    const lower = name.toLowerCase();
+    if (lower === "set-cookie") continue;
+    if (ERROR_RESPONSE_STRIPPED_RESOLVED_HEADERS.has(lower) || lower.endsWith("-cache-control")) {
+      continue;
+    }
+    filtered.append(name, value);
+  }
+  for (const cookie of resolvedHeaders.getSetCookie()) {
+    filtered.append("set-cookie", cookie);
+  }
+  return filtered;
+}
+
 /** Merge routing and middleware response headers into the next Node writeHead call. */
 export function installResolvedResponseHeaders(
   res: ServerResponse,
@@ -568,15 +714,36 @@ export function installResolvedResponseHeaders(
   const originalWriteHead = res.writeHead.bind(res);
   res.writeHead = ((status: number, ...args: unknown[]) => {
     const headersIndex = typeof args[0] === "string" ? 1 : 0;
+    const effectiveResolved =
+      status >= 500 ? filterResolvedHeadersForErrorResponse(resolvedHeaders) : resolvedHeaders;
     // Next's image helper uses setHeader/end, which commits an implicit writeHead.
     // Apply the routing verdict there too, including middleware cookies and CSP.
+    // When a caller stages Set-Cookie via res.setHeader() and then calls writeHead(status, obj)
+    // without a set-cookie key in obj, merging resolved Set-Cookie onto obj would otherwise cause
+    // Node's writeHead to overwrite (drop) the staged cookies. Capture them first.
+    let stagedSetCookies: string[] | undefined;
+    let stagedLinks: string[] | undefined;
     if (args[headersIndex] === undefined || args[headersIndex] === null) {
       args[headersIndex] = res.getHeaders();
+    } else if (typeof res.getHeader === "function") {
+      const staged = res.getHeader("set-cookie");
+      if (Array.isArray(staged)) stagedSetCookies = staged.map(String);
+      else if (typeof staged === "string" && staged.length > 0) stagedSetCookies = [staged];
+      else if (typeof staged === "number") stagedSetCookies = [String(staged)];
+      const stagedLink = res.getHeader("link");
+      if (Array.isArray(stagedLink)) stagedLinks = stagedLink.map(String).filter(Boolean);
+      else if (typeof stagedLink === "string" && stagedLink.length > 0) stagedLinks = [stagedLink];
+      else if (typeof stagedLink === "number") stagedLinks = [String(stagedLink)];
     }
     if (args[headersIndex] !== undefined && args[headersIndex] !== null) {
       args[headersIndex] = isGeneratedWebSocketFallback(status, args[headersIndex])
-        ? mergeResolvedHeadersIntoWebSocketFallback(resolvedHeaders, args[headersIndex])
-        : mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, args[headersIndex]);
+        ? mergeResolvedHeadersIntoWebSocketFallback(effectiveResolved, args[headersIndex])
+        : mergeResolvedHeadersIntoHeadersArg(
+            effectiveResolved,
+            args[headersIndex],
+            stagedSetCookies,
+            stagedLinks,
+          );
     }
     // Keep handler failures and redirects; a successful render must preserve the
     // middleware rewrite verdict instead of turning an authentication error into 200.
@@ -686,6 +853,125 @@ function isNonHtmlSecFetchDest(req: IncomingMessage): boolean {
   return typeof dest === "string" && NON_HTML_SEC_FETCH_DESTS.has(dest);
 }
 
+async function invokeEdgeNotFound(params: {
+  edgeRouteRunner: EdgeRouteRunner;
+  notFoundPath: string;
+  filePath: string;
+  req: IncomingMessage;
+  res: ServerResponse;
+  bufferedBody: Buffer | undefined;
+  requestHeadTimeoutMs: number;
+  executionDeadlineAt?: number | undefined;
+  runPreparedUseCache: RunPreparedUseCache;
+}): Promise<void> {
+  const {
+    edgeRouteRunner,
+    notFoundPath,
+    filePath,
+    req,
+    res,
+    bufferedBody,
+    requestHeadTimeoutMs,
+    executionDeadlineAt,
+    runPreparedUseCache,
+  } = params;
+  const headerObj: Record<string, string> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (typeof value === "string") headerObj[key] = value;
+    else if (Array.isArray(value)) headerObj[key] = value.join(", ");
+  }
+  const fullUrl = parseRequestUrl(req.url ?? "/", req.headers.host);
+  const edgeProto = requestProtocol(req);
+  if (edgeProto !== "http") fullUrl.protocol = `${edgeProto}:`;
+  const waitUntil = (waitable: Promise<unknown>): void => {
+    void Promise.resolve(waitable).catch((error) => {
+      console.error(`Edge background work failed for ${notFoundPath}:`, error);
+    });
+  };
+  const remainingExecutionMs =
+    executionDeadlineAt !== undefined ? Math.max(1, executionDeadlineAt - Date.now()) : undefined;
+  let executionTimer: ReturnType<typeof setTimeout> | undefined;
+  const executionExceeded =
+    remainingExecutionMs !== undefined
+      ? new Promise<never>((_resolve, reject) => {
+          executionTimer = setTimeout(
+            () =>
+              reject(new DeadlineExceededError(`edge route ${notFoundPath} exceeded maxDuration`)),
+            remainingExecutionMs,
+          );
+          executionTimer.unref?.();
+        })
+      : undefined;
+  const withinExecution = <T>(promise: Promise<T>): Promise<T> =>
+    executionExceeded ? Promise.race([promise, executionExceeded]) : promise;
+
+  try {
+    let headTimer: ReturnType<typeof setTimeout> | undefined;
+    const responseHeadExceeded = new Promise<never>((_resolve, reject) => {
+      headTimer = setTimeout(
+        () =>
+          reject(
+            new DeadlineExceededError(
+              `edge route ${notFoundPath} exceeded its response-head deadline`,
+            ),
+          ),
+        requestHeadTimeoutMs,
+      );
+      headTimer.unref?.();
+    });
+    const result = await runPreparedUseCache(() =>
+      withinExecution(
+        Promise.race([
+          edgeRouteRunner({
+            name: notFoundPath,
+            paths: [path.resolve(process.cwd(), filePath)],
+            request: {
+              url: fullUrl.toString(),
+              method: req.method,
+              headers: headerObj,
+              body: req.method !== "GET" && req.method !== "HEAD" ? bufferedBody : undefined,
+              page: { name: notFoundPath },
+              waitUntil,
+            },
+          }),
+          responseHeadExceeded,
+        ]),
+      ),
+    ).finally(() => {
+      if (headTimer) clearTimeout(headTimer);
+    });
+    const edgeRes = result.response;
+    // Force 404 on not-found responses even if the edge wrapper returned 200.
+    res.writeHead(404, webHeadersToNodeHeaders(edgeRes.headers));
+    if (edgeRes.body) {
+      const reader = edgeRes.body.getReader();
+      let completed = false;
+      try {
+        while (true) {
+          const { done, value } = await withinExecution(reader.read());
+          if (done) {
+            completed = true;
+            break;
+          }
+          if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
+        }
+      } finally {
+        if (!completed) void reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
+    }
+    if (!res.writableEnded) res.end();
+    if (result.waitUntil) {
+      await withinExecution(result.waitUntil).catch((error) => {
+        if (error instanceof DeadlineExceededError) throw error;
+        console.error(`Edge background work failed for ${notFoundPath}:`, error);
+      });
+    }
+  } finally {
+    if (executionTimer) clearTimeout(executionTimer);
+  }
+}
+
 async function serveNotFound(
   handlerLoader: HandlerLoader,
   localHandlerInvoker: LocalHandlerInvoker,
@@ -697,6 +983,11 @@ async function serveNotFound(
   notFoundIsPrerendered = false,
   distDir = path.join(process.cwd(), ".next"),
   runPreparedUseCache: RunPreparedUseCache = async (callback) => callback(),
+  edgeOptions?: {
+    edgeRouteRunner?: EdgeRouteRunner | null;
+    requestHeadTimeoutMs: number;
+    executionDeadlineAt?: number | undefined;
+  },
 ): Promise<void> {
   // Deploy contract (upstream not-found-non-document, canary.97): for non-HTML subresource
   // requests (sec-fetch-dest: image/font/manifest/…) the deployed routing layer serves the
@@ -753,6 +1044,21 @@ async function serveNotFound(
   for (const notFoundPath of notFoundPaths) {
     if (!handlerLoader.has(notFoundPath)) continue;
     try {
+      const notFoundOutputInfo = handlerLoader.get(notFoundPath);
+      if (edgeOptions?.edgeRouteRunner && notFoundOutputInfo?.runtime === "edge") {
+        await invokeEdgeNotFound({
+          edgeRouteRunner: edgeOptions.edgeRouteRunner,
+          notFoundPath,
+          filePath: notFoundOutputInfo.filePath,
+          req,
+          res,
+          bufferedBody,
+          requestHeadTimeoutMs: edgeOptions.requestHeadTimeoutMs,
+          executionDeadlineAt: edgeOptions.executionDeadlineAt,
+          runPreparedUseCache,
+        });
+        return;
+      }
       await runPreparedUseCache(async () => {
         const handler = await handlerLoader.load(notFoundPath);
         await localHandlerInvoker({
@@ -775,6 +1081,13 @@ async function serveNotFound(
       // A broken custom 404 must not take down the request, but swallowing this made adapter
       // contract mismatches indistinguishable from a genuinely absent not-found output.
       console.error(`[pool-server] failed to invoke not-found handler ${notFoundPath}:`, error);
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          if (typeof res.destroy === "function") res.destroy();
+          else res.end();
+        }
+        return;
+      }
       // Fall through to the next candidate or the prerendered 404.
     }
   }
@@ -981,6 +1294,11 @@ export interface DispatcherOptions {
   distDir?: string;
   /** Configured Pages Router locales, used to keep locale protocol prefixes out of route params. */
   i18nLocales?: string[];
+  /**
+   * Regex source string from `next.config.htmlLimitedBots` (compiled case-insensitively once per
+   * dispatcher). Absent uses Next's built-in `HTML_LIMITED_BOT_UA_RE`.
+   */
+  htmlLimitedBots?: string | undefined;
 }
 
 export function createDispatcher(options: DispatcherOptions) {
@@ -1015,18 +1333,21 @@ export function createDispatcher(options: DispatcherOptions) {
     basePath = "",
     distDir = path.join(process.cwd(), ".next"),
     i18nLocales = [],
+    htmlLimitedBots,
     builtAt,
     proxyTimeoutMs = PROXY_TIMEOUT_MS,
     handlerTimeoutMs = HANDLER_TIMEOUT_MS,
     routeExecutionTimeouts = {},
     poolResponseHeadTimeouts = {},
   } = options;
+  const htmlLimitedBotsRe = compileHtmlLimitedBotsRegex(htmlLimitedBots);
   const staticAssetIndex = options.staticAssetIndex ?? createStaticAssetIndex(staticAssets);
 
   // Anchor the ISR seed-freshness window to BUILD time, not pod start: a pod
   // (re)started long after the build must not re-serve a stale seed as "fresh" for
-  // another full revalidate window. Older manifests carry no builtAt — fall back to
-  // pod start (the previous behavior). A garbage timestamp parses to NaN → same fallback.
+  // another full revalidate window. Older manifests carry no builtAt — untagged ISR
+  // windows fall back to pod start via `deployedAt`, while tagged build seeds fail
+  // closed in `taggedSeedAgeExpired` because `builtAtMs` stays NaN.
   const builtAtMs = builtAt ? Date.parse(builtAt) : Number.NaN;
   const deployedAt = Number.isFinite(builtAtMs) ? builtAtMs : Date.now();
   // In-flight canonical regenerations, one per platform-cache key (bounded backstop — a
@@ -1411,12 +1732,19 @@ export function createDispatcher(options: DispatcherOptions) {
       // rsc request headers.
       let handlerPathname = resolution.kind === "route" ? resolution.matchedPathname : "";
       if (resolution.kind === "route" && !handlerLoader.has(handlerPathname)) {
+        const rscParents = rscParentCandidates(handlerPathname, rscConfig);
         const candidates = [
           ...(basePath && handlerPathname === basePath ? [`${basePath}/index`] : []),
           // Pages Router's root function output is keyed as `/index`, while
           // public requests and prerenders use `/`.
           ...(handlerPathname === "/" ? ["/index"] : []),
-          ...rscParentCandidates(handlerPathname, rscConfig),
+          ...rscParents,
+          // Concrete prerendered RSC/segment paths (e.g.
+          // "/static-to-partial-rsc/runtime-prefetch.segments/_tree.segment.rsc")
+          // map back via their parent page to the dynamic-route template handler
+          // ("/static-to-partial-rsc/[kind]") so partialPrefetching / revalidation
+          // recognizes the owning handler instead of serving stale disk segments.
+          ...rscParents.flatMap((parent) => templateOutputCandidates(parent, outputIds)),
           // Concrete prerender paths (e.g. "/blog/hello") map back to their
           // dynamic-route template handler ("/blog/[slug]") — ISR regeneration
           // and server actions on prerendered dynamic routes need the function.
@@ -1504,6 +1832,9 @@ export function createDispatcher(options: DispatcherOptions) {
         const mp = resolution.matchedPathname;
         routedPathnameCandidates = manifestPathnameCandidates(mp);
         const isRSC = req.headers[rscConfig?.header ?? "rsc"] === "1";
+        const rawUserAgent = req.headers["user-agent"];
+        const userAgent = Array.isArray(rawUserAgent) ? rawUserAgent[0] : rawUserAgent;
+        const isHtmlLimitedBot = !shouldServeStreamingMetadata(userAgent, htmlLimitedBotsRe);
         const staticAsset = staticAssetIndex.findRoute(routedPathnameCandidates, basePath, isRSC);
         dispatchStaticAsset = staticAsset;
         const isReadMethod = req.method === "GET" || req.method === "HEAD";
@@ -1526,8 +1857,11 @@ export function createDispatcher(options: DispatcherOptions) {
         // can recover (PPR shells especially must not be served incomplete by a
         // non-owning pool). Build assets and public/ files stay GET/HEAD-only too:
         // upstream 404s writes to them.
+        const seedTags = nextCacheTags(staticAsset?.headers);
+        const seedAgeExpired =
+          !!checkShellStale && taggedSeedAgeExpired(seedTags, builtAtMs, Date.now());
         const serveHandlerlessPrerender =
-          staticAsset?.prerender && !hasHandler && resolution.pool === poolName;
+          staticAsset?.prerender && !hasHandler && resolution.pool === poolName && !seedAgeExpired;
         // A concrete non-PPR prerender under a dynamic template is the initial response-cache
         // seed. Serve it while its build-time revalidate window is fresh; after expiry (or shared
         // tag invalidation), the handler regenerates and onCacheEntryV2 owns later completed
@@ -1538,9 +1872,13 @@ export function createDispatcher(options: DispatcherOptions) {
           (typeof seedRevalidate === "number" &&
             seedRevalidate > 0 &&
             Date.now() - deployedAt < seedRevalidate * 1000);
-        const seedTags = nextCacheTags(staticAsset?.headers);
-        let seedTagsStale = false;
-        if (seedWithinRevalidateWindow && checkShellStale && seedTags.length > 0) {
+        let seedTagsStale = seedAgeExpired;
+        if (
+          !seedTagsStale &&
+          seedWithinRevalidateWindow &&
+          checkShellStale &&
+          seedTags.length > 0
+        ) {
           await prepareUseCacheOnce();
           seedTagsStale = await checkShellStale(seedTags);
         }
@@ -1552,6 +1890,12 @@ export function createDispatcher(options: DispatcherOptions) {
           seedWithinRevalidateWindow &&
           !seedTagsStale &&
           !staticAsset.ppr &&
+          !(
+            isHtmlLimitedBot &&
+            !isRSC &&
+            hasHandler &&
+            hasDeferredPreludeMetadata(staticAsset.headers)
+          ) &&
           // In NEXT_ENABLE_ADAPTER's no-Valkey harness, let the generated entrypoint load this
           // build seed into Next's filesystem incremental cache. That supported cache owns later
           // revalidatePath/updateTag transitions and reports the real x-nextjs-cache status. The
@@ -1586,6 +1930,7 @@ export function createDispatcher(options: DispatcherOptions) {
           !FALLBACK_BLOCKING_BOT_UA_RE.test(req.headers["user-agent"] ?? "") &&
           !!staticAsset?.prerender &&
           !staticAsset.ppr &&
+          !seedAgeExpired &&
           /\[[^/]+\]/.test(staticAsset.pathname) &&
           handlerPathname === mp &&
           resolution.pool === poolName;
@@ -1594,19 +1939,20 @@ export function createDispatcher(options: DispatcherOptions) {
         // RSC requests can run, but a segment-prefetch request must still read its exact seeded
         // entry. Sending it to the parent with a document postponed token makes the app-page
         // entrypoint reject the request (404) and loses the Resume Data Cache payload.
-        const serveRscPrerenderVariant =
+        const isRscPrerenderVariant =
           isReadMethod &&
           isRSC &&
           !isPreviewRequest &&
           !!staticAsset?.prerender &&
           handlerPathname !== mp &&
           resolution.pool === poolName;
+        const serveRscPrerenderVariant = isRscPrerenderVariant && !seedAgeExpired;
         // Next specializes partial prefetches and unresolved root params on
         // demand. A generic /[lang]/... segment cannot stand in for /fr/...
         // Honor a current materialized segment below, but never replay the
         // original fallback indefinitely or race Next with a second fill.
         const nextOwnsVariant =
-          serveRscPrerenderVariant &&
+          isRscPrerenderVariant &&
           hasHandler &&
           (entrypointOwnsPprShell || incrementalCacheShared) &&
           (partialPrefetching ||
@@ -1693,10 +2039,19 @@ export function createDispatcher(options: DispatcherOptions) {
         // supersedes the build seed for document serves — the seed is the cold-start answer
         // only. Measured: revalidate-reason's res.revalidate() rendered 'on-demand' and
         // persisted the fresh page, but the seed rung kept serving the build artifact.
+        // Keep serving fresh runtime-stored documents even after `seedAgeExpired` withholds
+        // the baked build seed, while preserving Draft Mode bypass and pool-ownership guards.
+        const canServeStoredDocument =
+          serveConcretePrerenderSeed ||
+          serveHandlerlessPrerender ||
+          (seedAgeExpired &&
+            !isPreviewRequest &&
+            !(emulatePlatformCache && hasHandler) &&
+            resolution.pool === poolName);
         if (
           staticAsset?.prerender &&
           !staticAsset.ppr &&
-          (serveConcretePrerenderSeed || serveHandlerlessPrerender) &&
+          canServeStoredDocument &&
           platformCache?.readStored &&
           isReadMethod &&
           !isPagesDataRequest &&
@@ -1713,10 +2068,14 @@ export function createDispatcher(options: DispatcherOptions) {
           const sv = stored?.value as
             | { kind?: string; html?: unknown; headers?: Record<string, string>; status?: number }
             | undefined;
-          if (stored?.isStale === true && !serveHandlerlessPrerender) {
-            // Stale stored entry with a live handler: bypass direct-serve + seed so Next's
-            // handler runs SWR regeneration. Handlerless prerenders have no handler and keep
-            // serving the stored entry.
+          if (
+            (stored?.isStale === true && hasHandler) ||
+            (isHtmlLimitedBot && hasHandler && hasDeferredPreludeMetadata(sv?.headers))
+          ) {
+            // Stale stored entry (or one with deferred streaming metadata requested by an
+            // HTML-limited bot) with a live handler: bypass direct-serve + seed so Next's
+            // handler runs SWR regeneration / blocking metadata render. Handlerless prerenders
+            // have no handler and keep serving the stored entry.
             bypassSeedForStaleRegen = true;
           } else if (
             (sv?.kind === "PAGES" || sv?.kind === "APP_PAGE") &&
@@ -1747,7 +2106,8 @@ export function createDispatcher(options: DispatcherOptions) {
         // with regenerated documents. Missing/absent stored entry (or a stored entry
         // without this segment) falls through to the seeded file unchanged.
         if (
-          serveRscPrerenderVariant &&
+          !nextOwnsVariant &&
+          isRscPrerenderVariant &&
           staticAsset &&
           incrementalCacheShared &&
           platformCache?.readStored &&
@@ -1785,6 +2145,10 @@ export function createDispatcher(options: DispatcherOptions) {
                   // Omitting it makes a valid `/_tree` payload look like legacy Flight data, so
                   // the client rejects the tree and never requests its child segments.
                   "x-nextjs-postponed": "2",
+                  "x-nextjs-prerender": "1",
+                  ...(process.env.NEXT_DEPLOYMENT_ID
+                    ? { "x-nextjs-deployment-id": process.env.NEXT_DEPLOYMENT_ID }
+                    : {}),
                 },
                 body,
               );
@@ -1858,22 +2222,26 @@ export function createDispatcher(options: DispatcherOptions) {
           if (!fallbackStaleBypass && existsSync(fullPath)) {
             const staticStat = statSync(fullPath);
             const assetHeaders = staticAsset.headers;
-            const headers: Record<string, string | string[]> = Object.assign(
-              {
-                "cache-control": staticAsset.cacheControl,
-                // Derive the type from the file being served, not the public
-                // route: a prerendered page's pathname is extensionless (e.g.
-                // "/" or "/index"), which getContentType maps to octet-stream —
-                // so the browser downloads the HTML instead of rendering it.
-                // The filePath (".next/server/pages/index.html") carries the
-                // real extension. assetHeaders still overrides when present.
-                "content-type": getStaticAssetContentType(
-                  staticAsset.filePath,
-                  staticAsset.pathname,
-                ),
-              },
-              assetHeaders || {},
-            );
+            const headers: Record<string, string | string[]> = {
+              "cache-control": staticAsset.cacheControl,
+              // Derive the type from the file being served, not the public
+              // route: a prerendered page's pathname is extensionless (e.g.
+              // "/" or "/index"), which getContentType maps to octet-stream —
+              // so the browser downloads the HTML instead of rendering it.
+              // The filePath (".next/server/pages/index.html") carries the
+              // real extension. assetHeaders still overrides when present.
+              "content-type": getStaticAssetContentType(staticAsset.filePath, staticAsset.pathname),
+            };
+            if (assetHeaders) {
+              // Build-time manifest headers preserve original casing (e.g. `Cache-Control`,
+              // `Content-Type`, `Content-Length`). Merging case-sensitively leaves both default
+              // lowercase and manifest mixed-case keys in `headers`, emitting duplicate wire
+              // headers (and `Parse Error: Duplicate Content-Length` on HTTP/1.1 clients).
+              for (const [name, value] of Object.entries(assetHeaders)) {
+                deleteHeaderCaseInsensitive(headers, name);
+                headers[name.toLowerCase()] = value;
+              }
+            }
             // Use the CONFIGURED RSC negotiation header (usually "rsc") — the isRSC
             // check at the top of this section already does; hardcoding "rsc" here
             // would skip Vary augmentation for apps with a custom RSC header name.
@@ -1948,6 +2316,11 @@ export function createDispatcher(options: DispatcherOptions) {
             // `Cache-Tag`) — a literal lowercase delete leaks the internal header to
             // clients whenever the build cased it differently.
             deleteHeaderCaseInsensitive(headers, "x-next-cache-tags");
+            const segmentPrefetchHeaderName =
+              rscConfig?.prefetchSegmentHeader ?? "next-router-segment-prefetch";
+            if (serveRscPrerenderVariant || Boolean(req.headers[segmentPrefetchHeaderName])) {
+              deleteHeaderCaseInsensitive(headers, "x-next-prelude-metadata");
+            }
             // Stamp the CDN cache tag from the EFFECTIVE cache-control (reconciled with
             // resolvedHeaders for static files, or PRERENDER_DEPLOY_CACHE_CONTROL for prerenders),
             // and apply it last so it can't itself be overridden.
@@ -1973,6 +2346,7 @@ export function createDispatcher(options: DispatcherOptions) {
             // Content-Length NOR Transfer-Encoding, so HEAD reported no size where `next start`
             // sends the real one (measured). Third instance of the bug sendImageResponse already
             // documents. Stamped after the manifest headers so it always describes these bytes.
+            deleteHeaderCaseInsensitive(headers, "content-length");
             headers["content-length"] = String(staticStat.size);
             // A stored (build) entry answered this key — that is HIT by the platform contract
             // above (and what `next start` reports for a prerendered page: its filesystem
@@ -2018,7 +2392,12 @@ export function createDispatcher(options: DispatcherOptions) {
           // isNextDataRequest, read by shared/lib/router/router.ts); emitting it for App Router
           // stranded the flight client, which then fell back to a document load.
           headers["location"] = location;
-          if (resolution.status === 308) headers["Refresh"] = `0;url=${location}`;
+          if (resolution.status === 308) {
+            // webHeadersToNodeHeaders emits lowercase `refresh`; delete case-insensitively before
+            // stamping `Refresh` so Node never writes two refresh headers on the wire.
+            deleteHeaderCaseInsensitive(headers, "refresh");
+            headers["Refresh"] = `0;url=${location}`;
+          }
           res.writeHead(resolution.status, headers);
           res.end(req.method === "HEAD" ? undefined : location);
           return;
@@ -2071,6 +2450,7 @@ export function createDispatcher(options: DispatcherOptions) {
             notFoundIsPrerendered,
             distDir,
             runPreparedUseCache,
+            { edgeRouteRunner, requestHeadTimeoutMs, executionDeadlineAt },
           );
           return;
         }
@@ -2155,6 +2535,7 @@ export function createDispatcher(options: DispatcherOptions) {
                 notFoundIsPrerendered,
                 distDir,
                 runPreparedUseCache,
+                { edgeRouteRunner, requestHeadTimeoutMs, executionDeadlineAt },
               );
               return;
             }
@@ -2210,6 +2591,7 @@ export function createDispatcher(options: DispatcherOptions) {
               notFoundIsPrerendered,
               distDir,
               runPreparedUseCache,
+              { edgeRouteRunner, requestHeadTimeoutMs, executionDeadlineAt },
             );
             return;
           }
@@ -2479,6 +2861,16 @@ export function createDispatcher(options: DispatcherOptions) {
           });
           const isPprDocumentRequest =
             pprRequestKind === "capturable-document" || pprRequestKind === "noncapturable-document";
+          const rawPprUserAgent = req.headers["user-agent"];
+          const pprUserAgent = Array.isArray(rawPprUserAgent)
+            ? rawPprUserAgent[0]
+            : rawPprUserAgent;
+          // Document requests from HTML-limited bots cannot stream metadata after the static
+          // prelude's `<head>` closes (app-page-runtime.ts:598-613). Never gate RSC or segment
+          // prefetch requests here — even with `htmlLimitedBots: /.*/`, segment prefetches still
+          // serve from cache.
+          const requiresBlockingMetadata =
+            isPprDocumentRequest && !shouldServeStreamingMetadata(pprUserAgent, htmlLimitedBotsRe);
           // Platform cache key for the seen-key registry. First
           // candidate with a build-declared allowQuery wins; params resolve from the
           // routing verdict. Recorded on FIRST sight (a failed render then reports HIT on
@@ -2518,6 +2910,7 @@ export function createDispatcher(options: DispatcherOptions) {
             emulatePlatformCache &&
             isPprDocumentRequest &&
             !bypassPlatformCache &&
+            !requiresBlockingMetadata &&
             !nextOwnsClosedShell;
           for (const candidate of pprCapableCandidates) {
             const capableAq = (
@@ -2605,6 +2998,7 @@ export function createDispatcher(options: DispatcherOptions) {
             pprInfo?.postponedState &&
             !entrypointOwnsPprShell &&
             !handlerPprRootParams &&
+            !requiresBlockingMetadata &&
             // partialFallback builds keep Next's own serving path — see the option doc.
             !partialPrefetching
           ) {
@@ -2615,39 +3009,6 @@ export function createDispatcher(options: DispatcherOptions) {
             // the action. Server actions carry the `next-action` header (or that length header).
             const isServerAction =
               !!req.headers["next-action"] || !!req.headers["x-next-resume-state-length"];
-            // Without a classic handler owning the shell, still honor cross-replica revalidation:
-            // if a tag baked into the shell has been revalidated since deploy (checked live against
-            // the shared Valkey manifest), withhold the stale build-time token so the handler does a
-            // fresh blocking render. Absent a shared cache, checkShellStale is undefined → inject.
-            const pprTags = pprInfo.tags;
-            let shellStale = false;
-            if (checkShellStale && pprTags && pprTags.length > 0) {
-              await prepareUseCacheOnce();
-              shellStale = await checkShellStale(pprTags);
-            }
-            // Time-based revalidate window, same anchor as the concrete-seed path: a shell
-            // with `revalidate: <seconds>` stops being injected once the window since BUILD
-            // elapses (Next then regenerates per request until a fresher entry exists).
-            // `revalidate: false`/absent means tag-lifetime only.
-            const shellRevalidate = (pprInfo as { revalidate?: number | false }).revalidate;
-            const shellWithinWindow =
-              typeof shellRevalidate !== "number" ||
-              (shellRevalidate > 0 && Date.now() - deployedAt < shellRevalidate * 1000);
-            const shellPath = path.resolve(process.cwd(), pprInfo.fallbackFilePath);
-            const shellAvailable = existsSync(shellPath);
-            const shellUsable = !isServerAction && !shellStale && shellWithinWindow;
-
-            // MATERIALIZATION READ: the platform cache (Valkey classic handler; get() owns
-            // tag staleness and falls back to the build seed) is the authority when wired.
-            // A materialized entry — written by the canonical regeneration below after a
-            // revalidation — supersedes the on-disk build shell: its html/postponed/
-            // segmentData reflect the CURRENT content, which is how `next start` keeps
-            // segment prefetches consistent with regenerated documents.
-            // Read ladder: the CONCRETE request path first (a materialized per-URL entry
-            // wins), then the ROUTE TEMPLATE — route-keyed fallback shells live under the
-            // template in the fs-mirror seed, and reading only the concrete path missed
-            // every one of them (cache-components-prerender-matrix 3/60 -> 13/60, wrong
-            // layout-region values from the generic disk shell).
             // Concrete key = what Next WRITES under: the resolved invocation pathname (the
             // rewrite destination when a rewrite fired — requestMeta.resolvedPathname uses
             // the same derivation), never the public URL. `/alias -> /posts/1` writes
@@ -2660,6 +3021,61 @@ export function createDispatcher(options: DispatcherOptions) {
               routedPathnameCandidates.at(-1) === "/"
                 ? "/index"
                 : (routedPathnameCandidates.at(-1) ?? resolution.matchedPathname);
+            // A shared terminal shell (e.g. `/prefix/b/[two]` matched for `/prefix/b/foo` where
+            // `!platformFullyKeyed`) keeps `[two]` deferred in Next's `shellCacheKey`. Require
+            // either a specialized shell (`handlerPprPathname !== handlerPathname`) or an explicit
+            // build `allowQuery` declaration so legacy/unannotated dynamic templates keep their
+            // sibling-sharing guard and never read stored entries under the template key.
+            // Including the concrete path's implicit tag lets `revalidatePath('/prefix/b/foo')`
+            // mark the build shell stale and regenerate the shared entry at `handlerPprPathname`.
+            const isSharedTerminalShell =
+              !platformFullyKeyed &&
+              !!handlerPprPathname &&
+              handlerPprPathname !== concreteReadPath &&
+              (handlerPprPathname !== handlerPathname || pprInfo.allowQuery !== undefined);
+            // Without a classic handler owning the shell, still honor cross-replica revalidation:
+            // if a tag baked into the shell has been revalidated since deploy (checked live against
+            // the shared Valkey manifest), withhold the stale build-time token so the handler does a
+            // fresh blocking render. Absent a shared cache, checkShellStale is undefined → inject.
+            const pprTags = pprInfo.tags;
+            const concreteImplicitTag = `_N_T_${stripBasePath(concreteReadPath, basePath)}`;
+            const shellCheckTags = isSharedTerminalShell
+              ? pprTags && pprTags.length > 0
+                ? pprTags.includes(concreteImplicitTag)
+                  ? pprTags
+                  : [...pprTags, concreteImplicitTag]
+                : [concreteImplicitTag]
+              : pprTags;
+            let shellStale = false;
+            if (checkShellStale && shellCheckTags && shellCheckTags.length > 0) {
+              await prepareUseCacheOnce();
+              shellStale = await checkShellStale(shellCheckTags);
+            }
+            // Time-based revalidate window, same anchor as the concrete-seed path: a shell
+            // with `revalidate: <seconds>` stops being injected once the window since BUILD
+            // elapses (Next then regenerates per request until a fresher entry exists).
+            // `revalidate: false`/absent means tag-lifetime only.
+            const shellRevalidate = (pprInfo as { revalidate?: number | false }).revalidate;
+            const shellWithinWindow =
+              typeof shellRevalidate !== "number" ||
+              (shellRevalidate > 0 && Date.now() - deployedAt < shellRevalidate * 1000);
+            const shellPath = path.resolve(process.cwd(), pprInfo.fallbackFilePath);
+            const shellAvailable = existsSync(shellPath);
+            const shellAgeExpired =
+              !!checkShellStale &&
+              taggedSeedAgeExpired(shellCheckTags ?? [], builtAtMs, Date.now());
+            const shellUsable =
+              !isServerAction && !shellStale && !shellAgeExpired && shellWithinWindow;
+
+            // MATERIALIZATION READ: the platform cache (Valkey classic handler; get() owns
+            // tag staleness and falls back to the build seed) is the authority when wired.
+            // A materialized entry — written by the canonical regeneration below after a
+            // revalidation — supersedes the on-disk build shell: its html/postponed/
+            // segmentData reflect the CURRENT content, which is how `next start` keeps
+            // segment prefetches consistent with regenerated documents.
+            // Read ladder: the CONCRETE request path first (a materialized per-URL entry
+            // wins), then — for a shared terminal shell only — the exact matched
+            // `handlerPprPathname` stored entry, then the ROUTE TEMPLATE seed.
             let platformEntry: {
               lastModified?: number | undefined;
               value: unknown;
@@ -2667,15 +3083,22 @@ export function createDispatcher(options: DispatcherOptions) {
             } | null = null;
             const isPprReadMethod = req.method === "GET" || req.method === "HEAD";
             if (platformCache && !isServerAction && isPprReadMethod) {
-              // STORED entries first, CONCRETE key only, regardless of SEED staleness: a
-              // revalidation's output supersedes the build seed. Stored entries are written
-              // under concrete request paths — a stored entry under the TEMPLATE key must
-              // never serve (cross-sibling poisoning: /es/2 receiving /es/1's layout).
+              // STORED entries first, CONCRETE key first, regardless of SEED staleness: a
+              // revalidation's output supersedes the build seed. Never read a wider template
+              // key from stored entries — only the exact matched shared terminal shell
+              // `handlerPprPathname` when `!platformFullyKeyed` (e.g. `/prefix/b/[two]`,
+              // where Next's `shellCacheKey` deliberately keeps `[two]` deferred).
               if (platformCache.readStored) {
                 platformEntry = await readStoredForRoute(concreteReadPath, {
                   kind: "APP_PAGE",
                   ...(pprTags?.length ? { softTags: pprTags } : {}),
                 }).catch(() => null);
+                if (!platformEntry && incrementalCacheShared && isSharedTerminalShell) {
+                  platformEntry = await readStoredForRoute(handlerPprPathname, {
+                    kind: "APP_PAGE",
+                    ...(shellCheckTags?.length ? { softTags: shellCheckTags } : {}),
+                  }).catch(() => null);
+                }
               }
               if (!platformEntry && shellUsable) {
                 // Both seeds are pathname-keyed. A stored-first fallback here could
@@ -2771,6 +3194,10 @@ export function createDispatcher(options: DispatcherOptions) {
                   "cache-control": "no-store",
                   vary: RSC_VARY_HEADER,
                   "x-nextjs-postponed": "2",
+                  "x-nextjs-prerender": "1",
+                  ...(process.env.NEXT_DEPLOYMENT_ID
+                    ? { "x-nextjs-deployment-id": process.env.NEXT_DEPLOYMENT_ID }
+                    : {}),
                 },
                 Buffer.isBuffer(seg) ? seg : Buffer.from(String(seg)),
               );
@@ -2787,7 +3214,9 @@ export function createDispatcher(options: DispatcherOptions) {
                   ? entryValue.html
                   : Buffer.from(String(entryValue.html))
                 : undefined;
-            stalePlatformEntry = platformEntry?.isStale === true;
+            stalePlatformEntry =
+              platformEntry?.isStale === true ||
+              (incrementalCacheShared && isSharedTerminalShell && shellStale && !platformEntry);
             // A document-only client must still drive Next's response-cache regeneration.
             // Replaying a soft-stale materialized page here bypasses the only valid cache read
             // that can consume the stale signal, so a fetch-tag invalidation never completes.
@@ -2862,7 +3291,9 @@ export function createDispatcher(options: DispatcherOptions) {
                         ...(entryValue?.status ? { status: entryValue.status } : {}),
                       }
                     : {
-                        ...(pprInfo.initialHeaders ? { headers: pprInfo.initialHeaders } : {}),
+                        ...(pprInfo.initialHeaders
+                          ? { headers: sanitizeStoredEntryHeaders(pprInfo.initialHeaders) }
+                          : {}),
                         ...(pprInfo.initialStatus ? { status: pprInfo.initialStatus } : {}),
                       }),
                 };
@@ -2912,6 +3343,7 @@ export function createDispatcher(options: DispatcherOptions) {
             platformFullyKeyed,
             shellInjected: pprShellInjected,
             staleStoredEntry: stalePlatformEntry,
+            requiresBlockingMetadata,
           });
 
           // First serve of a fully-keyed platform entry — record it so later
@@ -3041,6 +3473,8 @@ export function createDispatcher(options: DispatcherOptions) {
               // rungs because they are not PPR ownership decisions.
               minimalMode: !(
                 pprDecision.forceNonMinimal ||
+                (requiresBlockingMetadata &&
+                  hasDeferredPreludeMetadata(dispatchStaticAsset?.headers)) ||
                 (nextOwnsClosedShell && !pprShellInjected) ||
                 // Without partial prefetching, Next persists the generated prefix
                 // and resumes the open tail separately for each request.
@@ -3056,7 +3490,15 @@ export function createDispatcher(options: DispatcherOptions) {
                 bypassPlatformCache ||
                 ((emulatePlatformCache || incrementalCacheShared) &&
                   !!dispatchStaticAsset?.prerender &&
-                  !dispatchStaticAsset.ppr) ||
+                  !dispatchStaticAsset.ppr &&
+                  // Prerendered APP_ROUTE entries cache GET/HEAD under a method-agnostic key;
+                  // non-read methods (e.g. auto-implemented OPTIONS -> 204) must run in minimal
+                  // mode so Next's ResponseCache does not replay the cached GET 200 entry.
+                  !(
+                    handlerOutputInfo?.type === "APP_ROUTE" &&
+                    req.method !== "GET" &&
+                    req.method !== "HEAD"
+                  )) ||
                 // N13: a concrete path served through an SSG/ISR app template has no build
                 // artifact of its own (`/rewrite/not-broken` behind `/rewrite/[slug]`).
                 // Minimal mode makes the entrypoint re-render it every time and emit NO

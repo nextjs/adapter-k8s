@@ -1,6 +1,8 @@
 // src/config.ts
 import type { K8sAdapterConfig, PoolConfig } from "./types.js";
 import { DEFAULT_CDN_CACHE_KEY_HEADERS } from "./emit/templates/gcp-http-filter.js";
+import { DEFAULT_ROUTING_SERVICE_SCALING } from "./emit/templates/routing-service-hpa.js";
+import { DEFAULT_POOL_SCALING } from "./emit/templates/values-yaml.js";
 import { resolveConfiguredTarget } from "./target/legacy.js";
 import {
   assertSafeCidr,
@@ -39,6 +41,7 @@ function validateResources(
 function validateScaling(
   scaling: { min?: number; max?: number; targetCPU?: number } | undefined,
   where: string,
+  defaults: { min: number; max: number },
 ): void {
   if (!scaling) return;
   if (scaling.min !== undefined) assertSafeReplicaCount(scaling.min, `${where}.scaling.min`);
@@ -46,10 +49,17 @@ function validateScaling(
   if (scaling.targetCPU !== undefined) {
     assertSafeTargetCPU(scaling.targetCPU, `${where}.scaling.targetCPU`);
   }
-  if (scaling.min !== undefined && scaling.max !== undefined && scaling.min > scaling.max) {
+  const effectiveMin = scaling.min ?? defaults.min;
+  const effectiveMax = scaling.max ?? defaults.max;
+  if (effectiveMax < 1) {
     throw new Error(
-      `${where}.scaling.min (${scaling.min}) is greater than ${where}.scaling.max ` +
-        `(${scaling.max}): the HorizontalPodAutoscaler would be rejected by the API server.`,
+      `${where}.scaling.max (${effectiveMax}) must be at least 1: the HorizontalPodAutoscaler requires maxReplicas >= 1.`,
+    );
+  }
+  if (effectiveMin > effectiveMax) {
+    throw new Error(
+      `${where}.scaling.min (${effectiveMin}) is greater than ${where}.scaling.max ` +
+        `(${effectiveMax}): the HorizontalPodAutoscaler would be rejected by the API server.`,
     );
   }
 }
@@ -366,7 +376,7 @@ export function validateConfig(input: unknown, releaseName?: string): void {
     }
     // N60: pod-spec / HPA-spec injection sinks.
     validateResources(pool.resources, `pool "${name}"`);
-    validateScaling(pool.scaling, `pool "${name}"`);
+    validateScaling(pool.scaling, `pool "${name}"`, DEFAULT_POOL_SCALING);
     if (
       pool.timeout !== undefined &&
       (!Number.isInteger(pool.timeout) || pool.timeout < 1 || pool.timeout > 86_400)
@@ -377,7 +387,7 @@ export function validateConfig(input: unknown, releaseName?: string): void {
 
   if (config.defaultPool !== undefined) {
     assertSafePoolName(config.defaultPool);
-    if (!(config.defaultPool in config.pools)) {
+    if (!Object.hasOwn(config.pools, config.defaultPool)) {
       throw new Error(
         `defaultPool ${JSON.stringify(config.defaultPool)} does not name a configured pool`,
       );
@@ -418,7 +428,11 @@ export function validateConfig(input: unknown, releaseName?: string): void {
       );
     }
     validateResources(config.routingService.resources, "routingService");
-    validateScaling(config.routingService.scaling, "routingService");
+    validateScaling(
+      config.routingService.scaling,
+      "routingService",
+      DEFAULT_ROUTING_SERVICE_SCALING,
+    );
   }
 
   const target = resolveConfiguredTarget(config).definition;

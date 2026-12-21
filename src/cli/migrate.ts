@@ -31,7 +31,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { EXEC_TIMEOUTS, execCapture, execOrThrow } from "./exec.js";
 import { assertSafeInfrastructure, infrastructurePath } from "./infrastructure-validation.js";
 import { sanitizeForTerminal } from "./terminal.js";
-import { resolveK8sNamespace, assertSafeReleaseName } from "../emit/templates/utils.js";
+import {
+  defaultGkeClusterName,
+  resolveK8sNamespace,
+  assertSafeReleaseName,
+} from "../emit/templates/utils.js";
 import { keepAtBirthAnnotationEntries } from "../emit/templates/utils.js";
 import { INTERNAL_SECRET_COMPONENT } from "../emit/templates/internal-secret.js";
 import { ROUTING_MANIFEST_SNAPSHOT_COMPONENT } from "../emit/templates/routing-manifest-configmap.js";
@@ -211,7 +215,7 @@ export async function runMigrate(options: MigrateOptions): Promise<void> {
     }
     await establishCompositionPlanCluster(composition.plan, explicitlyConfirmed);
   } else if (!dryRun && canPinLegacyContext) {
-    const clusterName = `${releaseName}-cluster`;
+    const clusterName = defaultGkeClusterName(releaseName);
     console.log(`\n  → Connecting to GKE cluster "${clusterName}"...`);
     await execOrThrow(
       "gcloud",

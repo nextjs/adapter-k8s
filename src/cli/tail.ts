@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { EXEC_TIMEOUTS, execCapture, spawnStreaming } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { assertSafeInfrastructure, infrastructurePath } from "./infrastructure-validation.js";
-import { resolveK8sNamespace } from "../emit/templates/utils.js";
+import { defaultGkeClusterName, resolveK8sNamespace } from "../emit/templates/utils.js";
 import { establishCompositionPlanCluster, loadProjectCompositionPlan } from "./composition-plan.js";
 
 const COLORS = [
@@ -69,7 +69,7 @@ export async function runTail(options: {
           "container",
           "clusters",
           "get-credentials",
-          `${releaseName}-cluster`,
+          defaultGkeClusterName(releaseName),
           "--region",
           infra.region,
           "--project",

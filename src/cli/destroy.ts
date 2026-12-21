@@ -10,6 +10,8 @@ import { ROUTING_MANIFEST_SNAPSHOT_COMPONENT } from "../emit/templates/routing-m
 import { COMPOSITION_PLAN_COMPONENT } from "../emit/templates/composition-plan-configmap.js";
 import {
   ADAPTER_RELEASE_LABEL,
+  assertSafeBucketName,
+  assertSafeCustomIamRoleId,
   assertSafeGcpResourceName,
   assertSafeGkeClusterName,
   assertSafePoolName,
@@ -17,6 +19,7 @@ import {
   assertSafeRegion,
   assertSafeReleaseName,
   poolResourceNames,
+  defaultGkeClusterName,
   resolveK8sNamespace,
   sanitizeK8sName,
   stablePoolResourceNames,
@@ -295,6 +298,9 @@ export function buildReleaseScopedGcpResources(
   releaseName: string,
   projectId: string,
 ): { desc: string; args: string[] }[] {
+  // Validate at the point of consumption before values land on gcloud argv.
+  assertSafeReleaseName(releaseName);
+  assertSafeProjectId(projectId);
   return [
     {
       desc: `traffic extension "${releaseName}-traffic-ext"`,
@@ -372,13 +378,20 @@ export function buildReleaseScopedGcpResources(
   ];
 }
 
+const SERVICE_ACCOUNT_EMAIL_RE =
+  /^[a-z][a-z0-9-]{0,62}@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/;
+
 export function buildExternalCleanupCommand(operation: ExternalCleanupOperation): {
   desc: string;
   command: "gcloud";
   args: string[];
 } {
+  // Validate every operation field at the point of consumption before splicing into gcloud argv
+  // (mirrors retainedResourceGuidance below).
+  assertSafeProjectId(operation.projectId);
   switch (operation.kind) {
     case "gcp-storage-bucket":
+      assertSafeBucketName(operation.bucket);
       return {
         desc: `GCS bucket "${operation.bucket}"`,
         command: "gcloud",
@@ -392,6 +405,9 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-service-account":
+      if (typeof operation.email !== "string" || !SERVICE_ACCOUNT_EMAIL_RE.test(operation.email)) {
+        throw new Error(`Invalid Google service-account email ${JSON.stringify(operation.email)}`);
+      }
       return {
         desc: `service account "${operation.email}"`,
         command: "gcloud",
@@ -405,6 +421,8 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-memorystore":
+      assertSafeRegion(operation.region);
+      assertSafeGcpResourceName(operation.name, "Memorystore instance name");
       return {
         desc: `Memorystore instance "${operation.name}"`,
         command: "gcloud",
@@ -419,6 +437,12 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-traffic-extension":
+      assertSafeGcpResourceName(operation.name, "traffic extension name");
+      if (operation.location !== "global") {
+        throw new Error(
+          `Invalid traffic extension location ${JSON.stringify(operation.location)}: expected "global"`,
+        );
+      }
       return {
         desc: `traffic extension "${operation.name}"`,
         command: "gcloud",
@@ -433,6 +457,12 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-backend-service":
+      assertSafeGcpResourceName(operation.name, "backend service name");
+      if (operation.scope !== "global") {
+        throw new Error(
+          `Invalid backend service scope ${JSON.stringify(operation.scope)}: expected "global"`,
+        );
+      }
       return {
         desc: `backend service "${operation.name}"`,
         command: "gcloud",
@@ -447,6 +477,12 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-health-check":
+      assertSafeGcpResourceName(operation.name, "health check name");
+      if (operation.scope !== "global") {
+        throw new Error(
+          `Invalid health check scope ${JSON.stringify(operation.scope)}: expected "global"`,
+        );
+      }
       return {
         desc: `health check "${operation.name}"`,
         command: "gcloud",
@@ -461,6 +497,7 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-global-address":
+      assertSafeGcpResourceName(operation.name, "global address name");
       return {
         desc: `global address "${operation.name}"`,
         command: "gcloud",
@@ -475,6 +512,7 @@ export function buildExternalCleanupCommand(operation: ExternalCleanupOperation)
         ],
       };
     case "gcp-custom-iam-role":
+      assertSafeCustomIamRoleId(operation.roleId);
       return {
         desc: `custom IAM role "${operation.roleId}"`,
         command: "gcloud",
@@ -759,7 +797,7 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
         `${preflight.serverVersion}`,
     );
   } else if (!dryRun && projectId && region) {
-    const clusterName = `${releaseName}-cluster`;
+    const clusterName = defaultGkeClusterName(releaseName);
     console.log(`  → Connecting to GKE cluster "${clusterName}"...`);
     const cred = await execCapture(
       "gcloud",
@@ -1569,7 +1607,7 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
   if (!usesCompositionPlan && projectId) {
     console.log("  Left in place (shared / expensive — remove manually if truly unused):");
     console.log(
-      `    • GKE cluster:        gcloud container clusters delete ${releaseName}-cluster --region ${region ?? "REGION"} --project ${projectId}`,
+      `    • GKE cluster:        gcloud container clusters delete ${defaultGkeClusterName(releaseName)} --region ${region ?? "REGION"} --project ${projectId}`,
     );
     console.log(
       `    • Artifact Registry:  gcloud artifacts repositories delete nextjs --location ${region ?? "REGION"} --project ${projectId}`,

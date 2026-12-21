@@ -56,7 +56,7 @@ import { legacyInternalSecretName } from "../emit/templates/internal-secret.js";
 // service.ts). The blue/green cutover patches the active Service selector to this exact
 // value, so it MUST match the pod label byte-for-byte — a divergent local copy that
 // omitted the `b-` prefix drained the Service to zero endpoints and 503'd the site.
-import { sanitizeK8sName } from "../emit/templates/utils.js";
+import { defaultGkeClusterName, sanitizeK8sName } from "../emit/templates/utils.js";
 import {
   ADAPTER_RELEASE_LABEL,
   assertSafeBuildId,
@@ -557,9 +557,9 @@ export function buildHelmUpgradeArgs(options: {
     retentionScaleTargets,
   } = options;
   const namespace = resolveK8sNamespace(configuredNamespace);
-  // H2: these values land in `helm --set` assignments — reject helm metacharacters
-  // (","  "\"  quotes) before they can split one assignment into several. The buildId
-  // comes from generateBuildId()/git refs and the registry from infrastructure.json.
+  // H2: these values land in `helm --set` assignments and positional argv — reject helm/flag
+  // metacharacters before they can split one assignment or inject an option.
+  assertSafeReleaseName(releaseName);
   assertSafeBuildId(buildId);
   assertSafeImageRegistry(registry);
   if (previousBuildId) assertSafeBuildId(previousBuildId);
@@ -1026,6 +1026,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     yes,
   } = options;
 
+  // Validate at entry before releaseName reaches any subprocess argv or dry-run output.
+  assertSafeReleaseName(releaseName);
+
   const infraPath = infrastructurePath(projectDir);
   if (!existsSync(infraPath)) {
     throw new Error(
@@ -1049,6 +1052,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   if (infra.projectId) assertSafeProjectId(infra.projectId);
   if (infra.cacheProjectId) assertSafeProjectId(infra.cacheProjectId);
   if (infra.region) assertSafeRegion(infra.region);
+  if (infra.cacheRegion) assertSafeRegion(infra.cacheRegion);
   const namespace = resolveK8sNamespace(infra.namespace);
   if (infra.containerRegistry) assertSafeImageRegistry(infra.containerRegistry);
   // Without a registry, docker tags and the helm --set image registry can't be formed —
@@ -1218,7 +1222,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const targetsGke = buildProvider === "gke";
     const canPinContext = Boolean(targetsGke && infra.projectId && infra.region && releaseName);
     if (!dryRun && canPinContext) {
-      const clusterName = `${releaseName}-cluster`;
+      const clusterName = defaultGkeClusterName(releaseName);
       console.log(`\n  → Connecting to GKE cluster "${clusterName}"...`);
       await execOrThrow(
         "gcloud",
@@ -1374,13 +1378,13 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   } else if (!dryRun && infra.projectId && infra.region && releaseName) {
     // Legacy artifacts predate typed network sources and use the historical GKE convention.
     podCidr = await discoverClusterPodCidr({
-      clusterName: `${releaseName}-cluster`,
+      clusterName: defaultGkeClusterName(releaseName),
       region: infra.region,
       projectId: infra.projectId,
       allowNoNetworkPolicy: allowNoNetworkPolicy ?? false,
     });
     nodeCidr = await discoverClusterNodeCidrs({
-      clusterName: `${releaseName}-cluster`,
+      clusterName: defaultGkeClusterName(releaseName),
       region: infra.region,
       projectId: infra.projectId,
       allowNoNetworkPolicy: allowNoNetworkPolicy ?? false,

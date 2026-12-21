@@ -41,7 +41,23 @@ export function decodePublicPathname(pathname: string): string | null {
 export function collectPublicPathnames(projectDir: string): string[] {
   const root = path.join(projectDir, "public");
   if (!existsSync(root)) return [];
+  const realProjectDir = realpathSync(projectDir);
   const realRoot = realpathSync(root);
+  // Guard `public/` itself as well as entries inside it: if `projectDir/public` is a symlink
+  // pointing outside `projectDir` (or into `.k8s-adapter/`), adopting `realRoot` as the
+  // containment root would publish arbitrary host or operator-secret filenames into
+  // `static-assets.json` and `routing-manifest.json` (CWE-59).
+  if (
+    (realRoot !== realProjectDir && !realRoot.startsWith(realProjectDir + path.sep)) ||
+    realRoot.split(path.sep).some((seg) => seg.toLowerCase() === ".k8s-adapter")
+  ) {
+    console.warn(
+      `[adapter-k8s] Skipping public/ directory: its canonical target (${realRoot}) is ` +
+        `outside the project directory or inside .k8s-adapter/.`,
+    );
+    return [];
+  }
+  if (!statSync(realRoot).isDirectory()) return [];
   const pathnames: string[] = [];
   const visit = (dir: string, relativeDir: string, ancestorChain: readonly string[]) => {
     const realDir = ancestorChain[ancestorChain.length - 1]!;

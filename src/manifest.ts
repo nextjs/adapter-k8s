@@ -444,6 +444,7 @@ export function buildRoutingManifest({
   caseSensitive = false,
   requestLogging,
   externalRewrites,
+  htmlLimitedBots,
   nextVersion,
   projectDir,
   distDir,
@@ -458,6 +459,7 @@ export function buildRoutingManifest({
   caseSensitive?: boolean;
   requestLogging?: boolean;
   externalRewrites?: RoutingManifest["externalRewrites"];
+  htmlLimitedBots?: string | RegExp | undefined;
   nextVersion: string;
   projectDir: string;
   /**
@@ -631,6 +633,12 @@ export function buildRoutingManifest({
   warnUnsafeRouteGraphConditions(routing);
 
   const previewIdentity = readPreviewIdentity(resolvedDistDir);
+  const htmlLimitedBotsSource =
+    htmlLimitedBots instanceof RegExp
+      ? htmlLimitedBots.source
+      : typeof htmlLimitedBots === "string" && htmlLimitedBots.length > 0
+        ? htmlLimitedBots
+        : undefined;
   const manifest: RoutingManifest = {
     // rsc is inside routeGraph per design doc §5.3
     routeGraph: {
@@ -686,6 +694,7 @@ export function buildRoutingManifest({
       Object.entries(pprCapableRoutes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     ),
     ...(externalRewrites ? { externalRewrites } : {}),
+    ...(htmlLimitedBotsSource !== undefined ? { htmlLimitedBots: htmlLimitedBotsSource } : {}),
     nextVersion,
   };
   // Next also writes the id into the ROUTE GRAPH: `fallback: false` dynamic routes carry

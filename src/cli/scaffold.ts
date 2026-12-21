@@ -1,5 +1,5 @@
 // src/cli/scaffold.ts
-import { K8S_NAMESPACE } from "../emit/templates/utils.js";
+import { defaultGkeClusterName, K8S_NAMESPACE } from "../emit/templates/utils.js";
 
 export interface ScaffoldOptions {
   projectId: string;
@@ -75,7 +75,7 @@ export function generateInfrastructureJson(config: InfrastructureConfig): string
       routeExtensionName: config.routeExtensionName,
       releaseName: config.releaseName,
       // GKE init creates this cluster. Cache ownership requires the same identity at deploy and destroy.
-      clusterName: `${config.releaseName}-cluster`,
+      clusterName: defaultGkeClusterName(config.releaseName),
       namespace: config.namespace ?? K8S_NAMESPACE,
     },
     null,

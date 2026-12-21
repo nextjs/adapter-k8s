@@ -46,6 +46,18 @@ function verifyTraffic(before, after, fixture) {
   const messages = after.messages - before.messages;
   const failures = after.failures - before.failures;
   const gzip = after.gzip - before.gzip;
+  // Distinguish "0 new messages, 0 errors" (setup-only suites that have not
+  // sent a post-readiness request yet) from hard ext_proc/TLS failures so the
+  // cleanup hook only nudges /healthz in the zero-traffic case.
+  if (
+    messages === 0 &&
+    failures === 0 &&
+    !(fixture === "helm" && (!(after.handshakes > 0) || after.tlsErrors > 0))
+  ) {
+    const error = new Error("Expected successful ext_proc traffic after readiness");
+    error.code = "NO_TRAFFIC";
+    throw error;
+  }
   if (!(messages > 0) || failures !== 0)
     throw new Error("Expected successful ext_proc traffic after readiness");
   if (fixture === "compression" && !(gzip > 0))
@@ -63,5 +75,5 @@ module.exports = { verifyTraffic };
 if (require.main === module)
   check().catch((error) => {
     console.error(error.message);
-    process.exitCode = 1;
+    process.exitCode = error.code === "NO_TRAFFIC" ? 3 : 1;
   });

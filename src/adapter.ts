@@ -1,5 +1,5 @@
 // src/adapter.ts
-import { writeFile, mkdir, copyFile, rm, readdir, rename } from "node:fs/promises";
+import { writeFile, mkdir, copyFile, rm, readdir, realpath, rename } from "node:fs/promises";
 import { constants, existsSync } from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -53,7 +53,13 @@ import {
   stagePoolContexts,
   stageRoutingServiceContext,
 } from "./build/contexts.js";
-import { BuildStager, prerenderSiblingFiles, type StageFileOptions } from "./build/staging.js";
+import {
+  BuildStager,
+  isBlockedOperatorStatePath,
+  prerenderSiblingFiles,
+  resolveTurbopackAdditionalRoots,
+  type StageFileOptions,
+} from "./build/staging.js";
 
 export {
   BuildStager,
@@ -505,16 +511,41 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // silently ships without the build output, and — worse — the external-resolution path
       // does a recursive `rm(dest)` before copying, so the recursive delete lands outside the
       // tree too. Reject at the source, where the message can name the config that caused it.
-      if (distDirRel === "" || distDirRel.startsWith("..") || path.isAbsolute(distDirRel)) {
+      const distDirFirstSegment = distDirRel.split(path.sep)[0]?.toLowerCase();
+      if (
+        distDirRel === "" ||
+        distDirRel === ".." ||
+        distDirRel.startsWith(".." + path.sep) ||
+        path.isAbsolute(distDirRel) ||
+        distDirFirstSegment === ".k8s-adapter"
+      ) {
         throw new Error(
           `[adapter-k8s] next.config \`distDir\` must resolve to a child directory INSIDE the ` +
-            `project directory. A project-root distDir would recursively copy the project into ` +
-            `its own .k8s-adapter output. ` +
+            `project directory (and not inside .k8s-adapter/). A project-root distDir would ` +
+            `recursively copy the project into its own .k8s-adapter output. ` +
             `Got ${JSON.stringify(distDir)}, which is ${JSON.stringify(distDirRel)} relative to ` +
             `${projectDir}. Staging paths are built from that relative form, so an external ` +
             `distDir would place (and recursively delete) files outside the Docker build ` +
             `context and ship an image with no build output.`,
         );
+      }
+      // Also enforce canonical containment when distDir exists so a symlinked distDir
+      // pointing outside projectDir (or into .k8s-adapter/) cannot smuggle host files or
+      // operator secrets into shared-image or traced-assets build contexts (CWE-59).
+      if (existsSync(distDir)) {
+        const realProjectDir = await realpath(projectDir).catch(() => projectDir);
+        const realDistDir = await realpath(distDir).catch(() => distDir);
+        if (
+          realDistDir === realProjectDir ||
+          !realDistDir.startsWith(realProjectDir + path.sep) ||
+          isBlockedOperatorStatePath(realProjectDir, realDistDir)
+        ) {
+          throw new Error(
+            `[adapter-k8s] next.config \`distDir\` (${distDir}) resolves via symlink to ` +
+              `${realDistDir}, which is outside the project directory or inside .k8s-adapter/. ` +
+              `distDir must be a real child directory inside ${projectDir}.`,
+          );
+        }
       }
 
       // The finalized build id (Next's default or a custom `generateBuildId()` — commonly
@@ -528,7 +559,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Isolated per-build staging state (stagedPaths, stagingFailures, rebasedAssetWarnings)
       // so sequential or concurrent builds in the same process never leak state or failures.
-      const stager = new BuildStager({ repoRoot, allowedSourceRoots: [projectDir, repoRoot] });
+      const additionalRoots = resolveTurbopackAdditionalRoots(nextConfig, projectDir);
+      const allowedSourceRoots = [projectDir, repoRoot, ...additionalRoots];
+      const stager = new BuildStager({ repoRoot, allowedSourceRoots, distDir });
 
       // Config and release name are needed by the collision guard below (and the
       // rest of the build); resolve them before any artifact is touched.
@@ -610,7 +643,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       await rm(path.join(absOutputDir, "build-metadata.json"), { force: true });
 
       const chartDir = path.join(absOutputDir, "chart");
-      if (existsSync(chartDir)) await rm(chartDir, { recursive: true, force: true });
+      // Unconditional rm (force: true ignores ENOENT) so a dangling symlink at chartDir is
+      // also removed — existsSync() follows symlinks and returns false for dangling ones.
+      await rm(chartDir, { recursive: true, force: true });
       for (const staleFile of [
         "composition-plan.json",
         "extension-chains.json",
@@ -712,6 +747,12 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           (nextConfig.experimental as { caseSensitiveRoutes?: boolean } | undefined)
             ?.caseSensitiveRoutes ?? false,
         requestLogging: nextConfig.logging !== false,
+        ...((nextConfig as { htmlLimitedBots?: string | RegExp }).htmlLimitedBots !== undefined
+          ? {
+              htmlLimitedBots: (nextConfig as { htmlLimitedBots?: string | RegExp })
+                .htmlLimitedBots,
+            }
+          : {}),
         ...(cfg.externalRewrites ? { externalRewrites: cfg.externalRewrites } : {}),
         nextVersion,
         projectDir,
@@ -1016,6 +1057,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       const { poolImageLayout } = await stagePoolContexts({
         projectDir,
         repoRoot,
+        allowedSourceRoots,
         distDir,
         distDirRel,
         absOutputDir,
@@ -1068,6 +1110,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         await stageRoutingServiceContext({
           projectDir,
           repoRoot,
+          allowedSourceRoots,
           distDir,
           distDirRel,
           buildId,

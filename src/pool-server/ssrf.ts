@@ -153,8 +153,11 @@ function classifyIPv6(ip: string): AddressCategory {
   if (g[0] === 0x0064 && g[1] === 0xff9b && isZeroRange(g, 2, 6)) {
     return classifyIPv4(ipv4FromGroups(g));
   }
-  // Local-use NAT64 prefix 64:ff9b:1::/48 is non-global.
-  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return "private";
+  // Local-use NAT64 prefix 64:ff9b:1::/48 (RFC 8215) translates embedded IPv4 addresses at
+  // multiple RFC 6052 prefix lengths, including cloud IMDS and loopback. Classify as "reserved"
+  // (not "private") so default external-rewrite policies (blockPrivateAddresses: false) never
+  // permit reaching IMDS or loopback through local-use NAT64.
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return "reserved";
   // 6to4 2002::/16 embeds an IPv4 address in the next 32 bits.
   if (g[0] === 0x2002) {
     return classifyIPv4(`${g[1]! >> 8}.${g[1]! & 0xff}.${g[2]! >> 8}.${g[2]! & 0xff}`);
@@ -289,8 +292,27 @@ export type PinnedLookupFn = (
 export function createPinnedLookup(policy: SsrfPolicy): PinnedLookupFn {
   return (hostname, options, callback) => {
     const bare = stripIpv6Brackets(hostname);
+    const requestedFamily =
+      options.family === 4 || options.family === "IPv4"
+        ? 4
+        : options.family === 6 || options.family === "IPv6"
+          ? 6
+          : undefined;
     const ipKind = isIP(bare);
     if (ipKind !== 0) {
+      if (requestedFamily !== undefined && ipKind !== requestedFamily) {
+        callback(
+          Object.assign(
+            new Error(
+              `host IPv${ipKind} literal does not match requested IPv${requestedFamily} family`,
+            ),
+            { code: "EAI_FAIL" },
+          ),
+          "",
+          undefined,
+        );
+        return;
+      }
       if (!isAddressAllowed(bare, policy)) {
         callback(
           Object.assign(new Error(`host resolves to blocked ${classifyIpAddress(bare)} address`), {
@@ -308,12 +330,6 @@ export function createPinnedLookup(policy: SsrfPolicy): PinnedLookupFn {
       }
       return;
     }
-    const requestedFamily =
-      options.family === 4 || options.family === "IPv4"
-        ? 4
-        : options.family === 6 || options.family === "IPv6"
-          ? 6
-          : undefined;
     dns
       .lookup(bare, { all: true })
       .then((records) => {

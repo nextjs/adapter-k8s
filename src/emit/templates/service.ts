@@ -5,6 +5,7 @@ import {
   assertSafeBuildId,
   assertSafePoolName,
   assertSafeReleaseName,
+  formatYaml11Key,
   renderKeepAtBirthAnnotations,
   stablePoolResourceNames,
 } from "./utils.js";
@@ -62,7 +63,7 @@ export function renderService({
   return `apiVersion: v1
 kind: Service
 metadata:
-  name: ${name}
+  name: ${formatYaml11Key(name)}
   # GitOps PR2 keep-at-birth (§4.2): a PER-BUILD resource must protect itself from the
   # sync that applies the NEXT bundle — see renderKeepAtBirthAnnotations.
 ${renderKeepAtBirthAnnotations("  ")}  labels:
@@ -180,7 +181,7 @@ spec:
   targetRef:
     group: ""
     kind: Service
-    name: ${names.service}
+    name: ${formatYaml11Key(names.service)}
 `;
 }
 
@@ -217,7 +218,7 @@ export function renderActiveService({
   return `apiVersion: v1
 kind: Service
 metadata:
-  name: ${stableName}
+  name: ${formatYaml11Key(stableName)}
   # Explicit empty policy lets Helm clear a previous rollback-retention keep annotation when a
   # removed pool re-enters the current topology. Omission is not enough under three-way/SSA merge.
   # GitOps PR2 (§4.2): under cutover.mode: job the version selector renders at the
@@ -275,7 +276,7 @@ spec:
   targetRef:
     group: ""
     kind: Service
-    name: ${stableName}
+    name: ${formatYaml11Key(stableName)}
 ${renderBackendPolicy(releaseName, poolName)}`
     : ""
 }

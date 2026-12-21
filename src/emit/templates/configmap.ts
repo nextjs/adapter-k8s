@@ -1,5 +1,10 @@
 // src/emit/templates/configmap.ts
-import { assertSafeReleaseName, escapeHelmActions, sanitizeK8sName } from "./utils.js";
+import {
+  assertSafeReleaseName,
+  escapeHelmActions,
+  formatYaml11Key,
+  sanitizeK8sName,
+} from "./utils.js";
 
 // ConfigMap data keys must match [-._a-zA-Z0-9]+ (the API server enforces it) — and the
 // key is emitted as a BARE YAML scalar before the `|` block indicator, so anything outside
@@ -19,7 +24,7 @@ function renderMetadataMap(
           if (!METADATA_KEY_RE.test(key)) {
             throw new Error(`Invalid ConfigMap metadata key "${key}" in ${field}`);
           }
-          return `    ${key}: ${escapeHelmActions(JSON.stringify(value))}`;
+          return `    ${formatYaml11Key(key)}: ${escapeHelmActions(JSON.stringify(value))}`;
         })
       : [];
   if (entries.length === 0 && !extraBlock) return "";
@@ -59,7 +64,7 @@ export function renderConfigMap({
       // indented past the key — the split/map below guarantees that. It does NOT make the
       // value inert to HELM, though: this file lands under `templates/`, so Go template
       // actions inside it are executed before the YAML is ever parsed (S5).
-      return `  ${key}: |\n${escapeHelmActions(value)
+      return `  ${formatYaml11Key(key)}: |\n${escapeHelmActions(value)
         .split("\n")
         .map((l) => `    ${l}`)
         .join("\n")}`;
@@ -68,7 +73,7 @@ export function renderConfigMap({
   return `apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: ${safeName}
+  name: ${formatYaml11Key(safeName)}
 ${renderMetadataMap("labels", labels)}${renderMetadataMap("annotations", annotations, annotationHelmBlock)}data:
 ${dataEntries}
 `;

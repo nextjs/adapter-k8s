@@ -101,9 +101,13 @@ export async function readTrustedRoutingRevision(options: {
       return refuse("an owned routing revision has no routing image");
     }
     const env = Array.isArray(routing.env) ? routing.env : [];
+    // A `:` before the last `/` belongs to a registry port (e.g. `localhost:5000/routing-service`),
+    // not an image tag; only treat `:` after the last `/` as a tag separator.
+    const lastColon = routing.image.lastIndexOf(":");
+    const lastSlash = routing.image.lastIndexOf("/");
     const taggedBuildId =
-      routing.image.includes(":") && !routing.image.includes("@")
-        ? routing.image.slice(routing.image.lastIndexOf(":") + 1)
+      lastColon > lastSlash && !routing.image.includes("@")
+        ? routing.image.slice(lastColon + 1)
         : undefined;
     // Tagged legacy revisions may predate NEXT_BUILD_ID updates. The recorded image tag
     // identifies the executable build in those revisions, just as the live reader does.

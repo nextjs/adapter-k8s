@@ -6,8 +6,12 @@ import path from "node:path";
 import { targetPlatform, type TargetPlatform } from "../target-platform.js";
 import { ADAPTER_MODULE_DIR } from "./config-loader.js";
 import {
+  ADAPTER_PACKAGE_ROOT,
   assertCanonicalSourceAllowed,
   assertStagedWithin,
+  isBlockedOperatorStatePath,
+  parseEnvAllowedAssetRoots,
+  resolveCanonicalRoots,
   stagedRepoPath,
   assertSafeDirectoryTree,
   type StageFileOptions,
@@ -132,8 +136,9 @@ export async function resolveAndCopyExternals(
   }
   const canonicalRoots = [...approvedRoots];
 
-  // Always rebuild — previous builds may have left stale symlinks
-  if (existsSync(dest)) await rm(dest, { recursive: true, force: true });
+  // Always rebuild — previous builds may have left stale symlinks (or a dangling symlink at
+  // dest, which `existsSync` would misreport as absent and cause `mkdir` to fail).
+  await rm(dest, { recursive: true, force: true });
   await mkdir(dest, { recursive: true });
 
   const roots = [
@@ -612,12 +617,20 @@ export async function stageMonorepoNodeModules(
   repoRoot: string,
   absSharedStageDir: string,
   sharedNodeModulesDest: string,
+  allowedSourceRoots?: readonly string[],
 ): Promise<void> {
-  const realProjectDir = await realpath(projectDir).catch(() => projectDir);
+  const realProjectDir = await realpath(projectDir).catch(() => path.resolve(projectDir));
   const realStageDir = path.join(realProjectDir, absSharedStageDir);
+  const approvedRoots = await resolveCanonicalRoots([
+    realProjectDir,
+    repoRoot,
+    ...(allowedSourceRoots ?? []),
+    ADAPTER_PACKAGE_ROOT,
+    ...parseEnvAllowedAssetRoots(),
+  ]);
   const sharedNodeModulesFilter = (src: string): boolean => {
     const base = path.basename(src);
-    if (base === ".k8s-adapter" || base === ".git" || /^\.env(?:\.|$)/.test(base)) {
+    if (base.toLowerCase() === ".k8s-adapter" || base === ".git" || /^\.env(?:\.|$)/.test(base)) {
       return false;
     }
     let entryStat: ReturnType<typeof lstatSync>;
@@ -639,6 +652,20 @@ export async function stageMonorepoNodeModules(
         realStageDir === realTarget ||
         realStageDir.startsWith(realTarget + path.sep)
       ) {
+        return false;
+      }
+      // Enforce the same CWE-59 canonical source containment and `.k8s-adapter/` block as
+      // traced-assets staging so a symlink inside `node_modules/` cannot exfiltrate host
+      // files or operator secrets into `shared-context/`.
+      assertCanonicalSourceAllowed(src, realTarget, realProjectDir, approvedRoots);
+    } else {
+      let realEntry: string;
+      try {
+        realEntry = realpathSync(src);
+      } catch {
+        return false;
+      }
+      if (isBlockedOperatorStatePath(realProjectDir, realEntry)) {
         return false;
       }
     }

@@ -5,6 +5,7 @@ import {
   assertSafeNamespace,
   assertSafePoolName,
   assertSafeReleaseName,
+  formatYaml11Key,
   routingServiceResourceNames,
   sanitizeK8sName,
 } from "./utils.js";
@@ -283,7 +284,7 @@ export function renderNetworkPolicies({
   const podSelectorFrom = sources.podSelectors
     .map((sel) => {
       const labels = Object.entries(sel.labels)
-        .map(([k, v]) => `                ${k}: "${v}"`)
+        .map(([k, v]) => `                ${formatYaml11Key(k)}: "${v}"`)
         .join("\n");
       const ns =
         sel.namespace !== undefined
@@ -371,7 +372,7 @@ metadata:
   # N61: through sanitizeK8sName like every OTHER name in the chart — this was the one
   # resource name built by bare concatenation, so a composed name past the 63-char cap (or
   # one needing a trailing-hyphen strip) produced a name the API server rejects.
-  name: ${sanitizeK8sName(`${releaseName}-${poolName}`)}
+  name: ${formatYaml11Key(sanitizeK8sName(`${releaseName}-${poolName}`))}
   labels:
     app.kubernetes.io/name: "${releaseName}"
     # N61: QUOTED — see the label comment in deployment.ts.

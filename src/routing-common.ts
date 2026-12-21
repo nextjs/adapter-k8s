@@ -887,7 +887,7 @@ export function computeDispatchProof(secret: string, inputs: DispatchProofInputs
   updateProofField(hmac, String(names.length));
   for (const name of names) {
     updateProofField(hmac, name);
-    updateProofField(hmac, inputs.headers[name]);
+    updateProofField(hmac, Object.hasOwn(inputs.headers, name) ? inputs.headers[name] : undefined);
   }
   return `${DISPATCH_PROOF_PREFIX}.${issuedAt}.${digest}.${hmac.digest("hex")}`;
 }
@@ -925,14 +925,16 @@ export function dispatchProofInputsFromRequest(
     body?: Buffer | undefined;
   },
 ): DispatchProofInputs {
-  const headers: Record<string, ProofFieldValue> = {};
+  const headers: Record<string, ProofFieldValue> = Object.create(null);
   for (const name of proofCoveredHeaderNames(request.proofHeaderNames)) {
-    headers[name] = wireHeaderBytes(name, request.headers[name]);
+    const raw = Object.hasOwn(request.headers, name) ? request.headers[name] : undefined;
+    headers[name] = wireHeaderBytes(name, raw);
   }
+  const rawHost = Object.hasOwn(request.headers, "host") ? request.headers["host"] : undefined;
   return {
     method: request.method ?? "GET",
     target: Buffer.from(request.target ?? "/", "latin1"),
-    authority: wireHeaderBytes("host", request.headers["host"]),
+    authority: wireHeaderBytes("host", rawHost),
     headers,
     proofHeaderNames: request.proofHeaderNames,
     issuedAtMs: options?.issuedAtMs ?? Date.now(),
@@ -1062,9 +1064,14 @@ function conditionPresent(cond: RouteHasCondition, headers: Headers, url: URL): 
       const cookie = headers.get("cookie");
       if (cookie && cond.key) {
         for (const part of cookie.split(";")) {
-          const [k, ...v] = part.trim().split("=");
+          // Match Next's cookie parser (next/dist/compiled/cookie): skip valueless segments
+          // with no `=` so `Cookie: session; session=real` cannot shadow the real cookie, and
+          // trim whitespace around `=` on both the name and value.
+          const eq = part.indexOf("=");
+          if (eq === -1) continue;
+          const k = part.slice(0, eq).trim();
           if (k === cond.key) {
-            let value = v.join("=").trim();
+            let value = part.slice(eq + 1).trim();
             if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
             try {
               actual = decodeURIComponent(value);
@@ -1228,10 +1235,12 @@ export function unsafeConditionPattern(value: string): string | null {
   }
   try {
     // redos-detector 6.x parses lookbehind and numeric backreferences, but not JavaScript named
-    // capture syntax. Names do not change the automaton, so remove only the `?<name>` marker for
-    // analysis. Named backreferences were refused above because replacing those would require a
-    // capture-numbering rewrite rather than this semantics-preserving marker removal.
-    const analyzableValue = value.replace(/\(\?<[$A-Z_a-z][$\w]*>/g, "(");
+    // capture syntax. Use the character-class- and escape-aware stripper rather than a naive
+    // `.replace(...)`: stripping `(?<x>` literally inside a character class (e.g. `[(?<x>]+x+z`)
+    // removes `x` from the analyzed class and hides real superlinear backtracking while
+    // `conditionRegex` still compiles the unmodified pattern. Named backreferences were refused
+    // above because replacing those would require a capture-numbering rewrite.
+    const analyzableValue = stripNamedCaptureGroupsForAnalysis(value);
     const analysis = isSafePattern(`^${analyzableValue}$`, {
       // The library scores alternate paths through the expression. A finite, deterministic step
       // budget is mandatory: an analyzer that can itself run without a bound merely moves the
@@ -1610,16 +1619,47 @@ export function middlewareMayCoverPath(
 // @next/routing compares URL.pathname verbatim, including afterFiles destinations.
 // Keep the URL representation through invocation, but select pools and outputs
 // with the exact manifest identity. Literal %20 and a space must stay distinct.
-export function routingPathnames(pathnames: string[]) {
+export function routingPathnames(pathnames: string[], trailingSlash = false) {
   const outputs = new Map<string, string>();
-  const paths = pathnames.map((pathname) => {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const encoded: Array<{ pathname: string; wire: string }> = [];
+  for (const pathname of pathnames) {
     const wire = encodeURI(pathname)
       .replace(/%5B/gi, "[")
       .replace(/%5D/gi, "]")
       .replace(/%25(2f|23|3f|5c)/gi, "%$1");
     if (wire !== pathname) outputs.set(wire, pathname);
-    return wire;
-  });
+    if (!seen.has(wire)) {
+      seen.add(wire);
+      paths.push(wire);
+    }
+    encoded.push({ pathname, wire });
+  }
+  if (trailingSlash) {
+    for (const { pathname, wire } of encoded) {
+      // With trailingSlash: true, @next/routing's exact-match `matchesPathname`
+      // sees slash-terminated request pathnames (e.g. "/parallel-scroll/nav/").
+      // Register a trailing-slash alias mapped back to the canonical manifest
+      // pathname so static routes still hit `routes.onMatch` (e.g. emitting
+      // `x-nextjs-deployment-id`). Skip internal `/_next/` paths and file
+      // extensions (.rsc, .json, .ico, ...) while keeping interception markers
+      // such as `/(.)modal`.
+      if (
+        wire !== "/" &&
+        !wire.endsWith("/") &&
+        !wire.startsWith("/_next/") &&
+        !/\.[a-z][a-z0-9]*$/i.test(wire)
+      ) {
+        const withSlash = `${wire}/`;
+        if (!seen.has(withSlash)) {
+          seen.add(withSlash);
+          paths.push(withSlash);
+          if (!outputs.has(withSlash)) outputs.set(withSlash, pathname);
+        }
+      }
+    }
+  }
   return {
     paths,
     output(pathname: string | undefined) {
@@ -1729,9 +1769,12 @@ export function lookupPool(
   }
 
   for (const p of candidates) {
-    if (poolAssignments[p]) return poolAssignments[p];
+    if (Object.hasOwn(poolAssignments, p) && poolAssignments[p]) return poolAssignments[p];
   }
-  return poolAssignments["default"] ?? Object.values(poolAssignments)[0];
+  return (
+    (Object.hasOwn(poolAssignments, "default") ? poolAssignments["default"] : undefined) ??
+    Object.values(poolAssignments)[0]
+  );
 }
 
 // @next/routing locale-prefixes unprefixed request paths internally before
@@ -2317,7 +2360,7 @@ export function preferConcreteOutput(
   resolvedPathname: string,
   poolAssignments: Record<string, string>,
 ): string | undefined {
-  if (poolAssignments[resolvedPathname]) {
+  if (Object.hasOwn(poolAssignments, resolvedPathname) && poolAssignments[resolvedPathname]) {
     // The resolver's result is itself a known output; only override when it is
     // a dynamic template and a concrete output exists for the request path.
     if (!resolvedPathname.includes("[")) return undefined;
@@ -2330,7 +2373,7 @@ export function preferConcreteOutput(
     // malformed escape — leave as-is
   }
   for (const c of new Set(candidates)) {
-    if (c !== resolvedPathname && poolAssignments[c]) return c;
+    if (c !== resolvedPathname && Object.hasOwn(poolAssignments, c) && poolAssignments[c]) return c;
   }
   return undefined;
 }
@@ -2344,11 +2387,13 @@ export function normalizeMatchedPathname(
   pathname: string,
   poolAssignments: Record<string, string>,
 ): string {
-  if (poolAssignments[pathname]) return pathname;
+  if (Object.hasOwn(poolAssignments, pathname) && poolAssignments[pathname]) return pathname;
   for (const v of trailingSlashVariants(pathname)) {
-    if (poolAssignments[v]) return v;
+    if (Object.hasOwn(poolAssignments, v) && poolAssignments[v]) return v;
   }
-  if (pathname === "/" && poolAssignments["/index"]) return "/index";
+  if (pathname === "/" && Object.hasOwn(poolAssignments, "/index") && poolAssignments["/index"]) {
+    return "/index";
+  }
   return pathname;
 }
 
@@ -2465,12 +2510,14 @@ export function resolveRscOutput(
     if (segmentPrefetch && segmentPrefetch.length > 0) {
       const normalized = segmentPrefetch.replace(/^\/+/, "");
       const candidate = `${basePath}${rscConfig.prefetchSegmentDirSuffix ?? ""}/${normalized}${rscConfig.prefetchSegmentSuffix ?? ""}`;
-      if (poolAssignments[candidate]) return candidate;
+      if (Object.hasOwn(poolAssignments, candidate) && poolAssignments[candidate]) return candidate;
     }
   }
 
   const rscCandidate = `${basePath}${rscConfig.suffix}`;
-  if (poolAssignments[rscCandidate]) return rscCandidate;
+  if (Object.hasOwn(poolAssignments, rscCandidate) && poolAssignments[rscCandidate]) {
+    return rscCandidate;
+  }
 
   return matchedPathname;
 }
@@ -2489,19 +2536,19 @@ export function resolveRscOutput(
 // (URLSearchParams.set collapse restoration, nxtP/_rsc filtering, sentinel
 // handling) are documented on each function.
 
-/** Drop @next/routing internal capture params (dynamic-route captures nxtP*, the
- * RSC union query _rsc) so they don't leak into handler URLs or client-facing
- * rewrite headers. */
+/** Drop @next/routing internal capture params (dynamic-route captures nxtP*,
+ * interception captures nxtI*, and the RSC union query _rsc) so they don't leak
+ * into handler URLs or client-facing rewrite headers. */
 export function filterInternalQuery(
   query: Record<string, string | string[]> | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
   const out: Record<string, string | string[]> = Object.create(null);
   for (const [k, v] of Object.entries(query)) {
-    if (k.startsWith("nxtP") || k === "_rsc") continue;
+    if (k.startsWith("nxtP") || k.startsWith("nxtI") || k === "_rsc") continue;
     const values = Array.isArray(v) ? v : [v];
     // oxlint-disable-next-line unicorn/prefer-string-starts-ends-with
-    if (values.some((value) => /^\$nxtP/.test(value))) continue;
+    if (values.some((value) => /^\$nxt[PI]/.test(value))) continue;
     out[k] = v;
   }
   return out;
@@ -2536,7 +2583,7 @@ export function sanitizeRouteMatches(
   const unresolvedValues = new Set(
     // RegExp.test retains the previous coercion behaviour at this trust boundary.
     // oxlint-disable-next-line unicorn/prefer-string-starts-ends-with
-    Object.values(matches).filter((value) => /^\$nxtP/.test(value)),
+    Object.values(matches).filter((value) => /^\$nxt[PI]/.test(value)),
   );
   const sanitized: Record<string, string> = Object.create(null);
   let count = 0;
@@ -2659,7 +2706,9 @@ export function restoreRepeatedRewriteQuery(
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
 
-  const out = { ...query };
+  // Preserve null-prototype shape from filterInternalQuery/mergeInvocationQuery so downstream
+  // readers cannot collide with Object.prototype properties.
+  const out: Record<string, string | string[]> = Object.assign(Object.create(null), query);
   const candidates = [
     ...routes.beforeMiddleware,
     ...routes.beforeFiles,
@@ -2782,10 +2831,10 @@ export function computeRewriteInvocation(args: {
   // /one/two leaves BOTH paths matching /[locale]/[...pages] with different params.
   const targetPathRaw =
     args.invocationTarget?.pathname ?? (args.isRscRequest ? undefined : args.resolvedPathname);
-  // An unmatched optional catch-all is represented internally as `/$nxtP<param>`.
+  // An unmatched optional catch-all is represented internally as `/$nxtP<param>` (or `$nxtI<param>`).
   // It is a routing sentinel, never a handler URL.
   const hasUnresolvedDynamicSentinel =
-    targetPathRaw?.includes("$nxtP") || /%24nxtP/i.test(targetPathRaw ?? "");
+    /\$nxt[PI]/.test(targetPathRaw ?? "") || /%24nxt[PI]/i.test(targetPathRaw ?? "");
   if (targetPathRaw && !hasUnresolvedDynamicSentinel && !args.isDataRequest) {
     const targetPath = stripAddedLocale(targetPathRaw, args.addedLocale);
     if (args.isRscRequest) {
@@ -2864,7 +2913,7 @@ export function computeRewriteSignalHeaders(args: {
   // router a pathname whose segment count does not match the route tree, which is exactly the
   // failure `client/route-params.ts` documents ("could happen if the x-nextjs-rewritten-path
   // header is incorrectly set").
-  if (targetPathname.includes("$nxtP") || /%24nxtP/i.test(targetPathname)) return {};
+  if (/\$nxt[PI]/.test(targetPathname) || /%24nxt[PI]/i.test(targetPathname)) return {};
 
   const rewrittenPath = stripAddedLocale(targetPathname, args.addedLocale);
   const rewrittenSearch = buildQueryString(args.invocationQuery);
@@ -2910,7 +2959,9 @@ export function applyRewriteSignalHeaders(
  * of bug routing-common.ts exists to prevent.
  */
 export function serializeHeaderMap(headers: Headers): string | null {
-  const obj: Record<string, string | string[]> = {};
+  // Null-prototype object so a header literally named `__proto__` is stored as data rather than
+  // invoking Object.prototype's setter and vanishing from the serialized dispatch header map.
+  const obj: Record<string, string | string[]> = Object.create(null);
   for (const [key, value] of headers.entries()) {
     if (key.toLowerCase() === "set-cookie") continue;
     obj[key] = value;
@@ -2983,9 +3034,15 @@ export function localeAlignedRouteParamPathname(
 // Throws (→ 400 at the call site) when the Host header is not a bare authority.
 export function parseRequestUrl(target: string, hostHeader: string | undefined): URL {
   const rawHost = hostHeader ?? "localhost";
-  // A Host header with `/` or `\` (e.g. "example.com/" or "example.com\\") parses with
-  // `base.pathname === "/"` under WHATWG URL normalization, so reject slashes explicitly.
-  if (/[/\\]/.test(rawHost)) {
+  // A Host header with `/`, `\`, `?`, `#`, `@`, `,`, `%`, whitespace, C0/DEL control bytes, or
+  // a trailing empty port `:` can be silently stripped/normalized by WHATWG `new URL()` (which
+  // deletes `\t`/`\r`/`\n` anywhere and trims trailing C0 controls/spaces) or represent
+  // comma-folded duplicate Host headers; RFC 9110 §7.2 Host = uri-host [ ":" port ] forbids all
+  // of them. Keeping this aligned with websocket-upgrade.ts webSocketRequestAuthority prevents
+  // parser differentials between raw wire authority bytes (signed into dispatch proofs) and
+  // parsed URL hostnames.
+  // eslint-disable-next-line no-control-regex
+  if (!rawHost || rawHost.endsWith(":") || /[\x00-\x1f\x7f\s/\\?#@,%]/.test(rawHost)) {
     throw new Error("malformed Host header");
   }
   const base = new URL(`http://${rawHost}`);

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { context, metrics, propagation, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { W3CTraceContextPropagator } from "@opentelemetry/core";
+import { isTracingSuppressed, W3CTraceContextPropagator } from "@opentelemetry/core";
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -19,7 +19,13 @@ import {
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
 import { createPoolServer } from "../src/pool-server/server.js";
-import { recordDispatchProofRejected } from "../src/telemetry.js";
+import {
+  recordDispatchProofRejected,
+  withAdapterSpan,
+  withSuppressedTracing,
+  withWireTraceContext,
+} from "../src/telemetry.js";
+import { invokeNodeMiddleware } from "../src/next-runtime/middleware-entrypoint.js";
 import type { DispatchProofRejectionReason } from "../src/routing-common.js";
 import { createProcessHandler } from "../src/routing-service/server.js";
 import {
@@ -318,5 +324,75 @@ describe("adapter-owned OpenTelemetry bindings", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it("suppresses OTel auto-instrumentation via @opentelemetry/core's canonical key", () => {
+    expect(isTracingSuppressed(context.active())).toBe(false);
+    const inside = withSuppressedTracing(() => isTracingSuppressed(context.active()));
+    expect(inside).toBe(true);
+    expect(isTracingSuppressed(context.active())).toBe(false);
+  });
+
+  it("isolates Node proxy/middleware from outer adapter spans on headerless requests while preserving incoming traceparent", async () => {
+    const clientTraceId = "abcdef0123456789abcdef0123456789";
+    const clientSpanId = "abcdef0123456789";
+
+    await withAdapterSpan(
+      "adapter-k8s.pool.request",
+      context.active(),
+      { "adapter_k8s.component": "pool-server" },
+      async () => {
+        expect(trace.getActiveSpan()).toBeDefined();
+
+        // Headerless request: invokeNodeMiddleware sees no active span so Next.js creates Next.request
+        let observedHeaderlessTraceId: string | undefined = "sentinel";
+        await invokeNodeMiddleware(
+          {
+            handler: async () => {
+              observedHeaderlessTraceId = trace.getSpanContext(context.active())?.traceId;
+              return new Response(null, { status: 200, headers: { "x-middleware-next": "1" } });
+            },
+          },
+          {
+            url: new URL("http://localhost/page"),
+            headers: new Headers(),
+            method: "GET",
+            requestBody: new ReadableStream(),
+            nextConfig: {},
+            distDir: "/tmp/dist",
+            logBackgroundError: () => undefined,
+          },
+        );
+        expect(observedHeaderlessTraceId).toBeUndefined();
+
+        // Request with incoming traceparent: invokeNodeMiddleware inherits the wire parent context
+        let observedWireTraceId: string | undefined;
+        let observedWireSpanId: string | undefined;
+        await invokeNodeMiddleware(
+          {
+            handler: async () => {
+              const sc = trace.getSpanContext(context.active());
+              observedWireTraceId = sc?.traceId;
+              observedWireSpanId = sc?.spanId;
+              return new Response(null, { status: 200, headers: { "x-middleware-next": "1" } });
+            },
+          },
+          {
+            url: new URL("http://localhost/page"),
+            headers: new Headers({ traceparent: `00-${clientTraceId}-${clientSpanId}-01` }),
+            method: "GET",
+            requestBody: new ReadableStream(),
+            nextConfig: {},
+            distDir: "/tmp/dist",
+            logBackgroundError: () => undefined,
+          },
+        );
+        expect(observedWireTraceId).toBe(clientTraceId);
+        expect(observedWireSpanId).toBe(clientSpanId);
+
+        // Direct withWireTraceContext check with plain carrier
+        expect(withWireTraceContext({}, () => trace.getActiveSpan())).toBeUndefined();
+      },
+    );
   });
 });

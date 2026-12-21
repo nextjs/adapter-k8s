@@ -57,8 +57,19 @@ export async function switchTrafficToNewBuild(opts: {
   // A topology-changing rollback may have redirected a stable Service to a fallback pool.
   // Read every selector before changing any of them so cutover restores both component and
   // version, and a partial failure can put the exact live selectors back.
+  // Order pools canonically (defaultPool first so the primary pool acts as the shared CAS
+  // lock, remaining pools sorted by active Service name, and portable origin last so it is
+  // never switched if a pool fails). Without canonical ordering, competing deploys whose
+  // `pools` arrays are permuted can patch disjoint Services first and split traffic.
+  const orderedPools = [...pools].sort((a, b) => {
+    if (a === defaultPool && b !== defaultPool) return -1;
+    if (b === defaultPool && a !== defaultPool) return 1;
+    return sanitizeK8sName(`${releaseName}-${a}`).localeCompare(
+      sanitizeK8sName(`${releaseName}-${b}`),
+    );
+  });
   const serviceDestinations = [
-    ...pools.map((pool) => ({ servicePool: pool, targetPool: pool })),
+    ...orderedPools.map((pool) => ({ servicePool: pool, targetPool: pool })),
     ...(hasPortableOrigin ? [{ servicePool: "origin", targetPool: defaultPool }] : []),
   ];
   for (const { servicePool } of serviceDestinations) {
@@ -138,6 +149,9 @@ export async function switchTrafficToNewBuild(opts: {
         projectId: opts.projectId,
       });
       if (patchResult.uncertain) {
+        // N67: restore temporary warm-up HPA bounds on this abort path too — leaving a
+        // raised replica floor and warm-floor marker on an abandoned build violates N67.
+        await opts.restoreWarmedHpas();
         deps.onTrafficSwitched?.();
         throw new Error(
           `Cannot determine the active selector for ${activeServiceName}. Both builds remain running. Inspect traffic before retrying.`,
@@ -262,14 +276,28 @@ export async function snapshotRevertSelectors(opts: {
   }
   hasPortableOrigin =
     originLookup.stdout.trim() === `service/${sanitizeK8sName(`${releaseName}-origin`)}`;
+  const targetDefaultPool = state.defaultPools?.[previousBuildId] ?? fallbackTargetPool;
+  const orderedPoolNames = [...poolNames].sort((a, b) => {
+    if (a === targetDefaultPool && b !== targetDefaultPool) return -1;
+    if (b === targetDefaultPool && a !== targetDefaultPool) return 1;
+    return sanitizeK8sName(`${releaseName}-${a}`).localeCompare(
+      sanitizeK8sName(`${releaseName}-${b}`),
+    );
+  });
+  const orderedCurrentOnlyPools = [...currentOnlyPools].sort((a, b) =>
+    sanitizeK8sName(`${releaseName}-${a}`).localeCompare(sanitizeK8sName(`${releaseName}-${b}`)),
+  );
   const serviceDestinations = [
-    ...poolNames.map((pool) => ({ servicePool: pool, targetPool: pool })),
-    ...currentOnlyPools.map((pool) => ({ servicePool: pool, targetPool: fallbackTargetPool })),
+    ...orderedPoolNames.map((pool) => ({ servicePool: pool, targetPool: pool })),
+    ...orderedCurrentOnlyPools.map((pool) => ({
+      servicePool: pool,
+      targetPool: fallbackTargetPool,
+    })),
     ...(hasPortableOrigin
       ? [
           {
             servicePool: "origin",
-            targetPool: state.defaultPools?.[previousBuildId] ?? fallbackTargetPool,
+            targetPool: targetDefaultPool,
           },
         ]
       : []),
@@ -287,6 +315,8 @@ export async function snapshotRevertSelectors(opts: {
   }
   const originalSelectors = new Map<string, Record<string, string>>();
   const annotations = new Map<string, Record<string, string>>();
+  const expectedCurrentVersion = sanitizeK8sName(state.buildId);
+  const expectedPreviousVersion = sanitizeK8sName(previousBuildId);
   for (const { servicePool } of serviceDestinations) {
     const serviceName = sanitizeK8sName(`${releaseName}-${servicePool}`);
     if (originalSelectors.has(serviceName)) continue;
@@ -352,6 +382,21 @@ export async function snapshotRevertSelectors(opts: {
       annotations.get(serviceName),
     );
     if (blocked) throw new Error(blocked);
+    // Guard against a concurrent deploy that already switched selectors to a third build
+    // before committing state: without this check, snapshotRevertSelectors would capture
+    // the competitor's version as `original` and flipSelectorsToPreviousBuild's JSON-Patch
+    // CAS would overwrite that competitor's live traffic. Accept `expectedPreviousVersion`
+    // as well so retries after an interrupted rollback commit (and retained Services for
+    // pools removed in `state.buildId`) still succeed cleanly.
+    const liveVersion = (selector as Record<string, string>)["app.kubernetes.io/version"];
+    if (liveVersion !== expectedCurrentVersion && liveVersion !== expectedPreviousVersion) {
+      throw new Error(
+        `Rollback Service ${serviceName} selector changed concurrently: expected version ` +
+          `${expectedCurrentVersion} (or ${expectedPreviousVersion} on retry), ` +
+          `found ${JSON.stringify(liveVersion)}. Traffic was NOT switched; refusing to overwrite ` +
+          `a selector that no longer matches the committed build pair.`,
+      );
+    }
     originalSelectors.set(serviceName, selector as Record<string, string>);
   }
   return { serviceDestinations, originalSelectors, annotations };

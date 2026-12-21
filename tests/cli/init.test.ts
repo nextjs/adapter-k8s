@@ -9,6 +9,7 @@ import {
   DEPLOY_EXT_ROLE_PERMISSIONS,
 } from "../../src/cli/init.js";
 import { renderDeployServiceAccount } from "../../src/emit/templates/deploy-service-account.js";
+import { gcpDnsAuthorizationName } from "../../src/emit/templates/utils.js";
 import * as exec from "../../src/cli/exec.js";
 import * as scaffold from "../../src/cli/scaffold.js";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
@@ -682,13 +683,15 @@ describe("runInit", () => {
       (c) => c.args[0] === "certificate-manager" && c.args[1] === "dns-authorizations",
     );
     expect(dnsAuthCreates).toHaveLength(1);
-    expect(dnsAuthCreates[0]!.args).toContain("my-app-dns-auth-example-com");
+    expect(dnsAuthCreates[0]!.args).toContain(gcpDnsAuthorizationName("my-app", "example.com"));
 
     const certCreate = commands.find(
       (c) => c.args[0] === "certificate-manager" && c.args[1] === "certificates",
     );
     const authFlagIdx = certCreate!.args.indexOf("--dns-authorizations");
-    expect(certCreate!.args[authFlagIdx + 1]).toBe("my-app-dns-auth-example-com");
+    expect(certCreate!.args[authFlagIdx + 1]).toBe(
+      gcpDnsAuthorizationName("my-app", "example.com"),
+    );
 
     const entryNames = commands
       .filter((c) => c.args[0] === "certificate-manager" && c.args[2] === "entries")

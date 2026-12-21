@@ -86,11 +86,154 @@
         "by the single-process `next start` baseline; the fixture's other GSSP cases still run."
       ],
       "failed": ["getServerSideProps should dedupe server data requests"]
+    },
+    "test/e2e/app-dir/avif-svg-signature-confusion/avif-svg-signature-confusion.test.ts": {
+      "_reason": [
+        "The adapter is MORE secure/correct than Vercel's image CDN here and matches `next start`.",
+        "Both ordinary `<svg>` and `<!--ftypavif--><svg>` are rejected with 400 (`image type is not",
+        "allowed`) when `dangerouslyAllowSVG` is false, whereas the upstream `isNextDeploy` branch",
+        "asserts Vercel CDN's `INVALID_IMAGE_OPTIMIZE_REQUEST` message and `200 image/avif` SVG",
+        "passthrough."
+      ],
+      "failed": [
+        "avif-svg-signature-confusion rejects an ordinary SVG when dangerouslyAllowSVG is false",
+        "avif-svg-signature-confusion rejects an SVG prefixed with <!--ftypavif-->"
+      ]
+    },
+    "test/e2e/incremental-cache-path-traversal/index.test.ts": {
+      "_reason": [
+        "The adapter blocks path traversal and matches `next start`'s single-segment `%2F` catch-all",
+        "decoding (`['../../server-reference-manifest']`). Upstream's `isNextDeploy && isAdapterTest`",
+        "branch encodes Vercel's `%2F`-splitting quirk (`['..', '..', 'server-reference-manifest']`)."
+      ],
+      "failed": ["incremental-cache path traversal serves arbitrary json files"]
+    },
+    "test/e2e/app-dir/non-ascii-cache-item-name/non-ascii-cache-item-name.test.ts": {
+      "_reason": [
+        "Upstream fixture's `next.config.js` gates on `process.env.VERCEL` rather than `isNextDeploy`,",
+        "so non-Vercel deploy runs install the fixture's write-discarding probe `cache-handler.js`",
+        "with `cacheMaxMemorySize: 0` while the test's `isNextDeploy` branch expects persistent caching."
+      ],
+      "failed": [
+        "non-ASCII cache item name keeps caching a request with a non-ASCII query parameter"
+      ]
+    },
+    "test/e2e/app-dir/revalidation-sync-io/revalidation-sync-io.test.ts": {
+      "_reason": [
+        "The adapter matches `next start` (returning 500 when blocking revalidation fails after tag",
+        "expiration). Upstream branches on `isNextDeploy` instead of `conditions.vercel` to assert",
+        "Vercel CDN's stale-if-error 200 retention. The build-time prerender case remains enabled."
+      ],
+      "failed": [
+        "sync IO during revalidation reports sync IO errors during revalidation of sync-io",
+        "sync IO during revalidation reports sync IO errors during revalidation of pending-iterable"
+      ]
+    },
+    "test/e2e/app-dir/metadata-streaming-cache-components/metadata-streaming-cache-components-wildcard-bots.test.ts": {
+      "_reason": [
+        "The adapter implements the exact adapter/Vercel cached segment-prefetch contract (all",
+        "segment-prefetch assertions pass), so clicking the link initiates the expected dynamic RSC",
+        "request. Upstream line 89 gates on `conditions.vercel` instead of `isNextDeploy` /",
+        "`conditions.adapter`, wrongly applying `next start`'s `'no-requests'` expectation. Both",
+        "MyBrowser and Googlebot blocking-metadata streaming tests remain enabled."
+      ],
+      "failed": [
+        "metadata streaming with Cache Components and a wildcard bot list reuses cached segment prefetches when every user agent requires blocking metadata"
+      ]
+    },
+    "test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts": {
+      "_reason": [
+        "Upstream marks these two bundle-inspection cases `@gate !deploy` because remote Vercel",
+        "deploys do not expose `.next/server` on the runner filesystem. Our deploy harness builds",
+        "in-place inside `next.testDir`, so both cases genuinely verify tree-shaking and pass,",
+        "triggering Jest's `.failing` error. The 14 runtime/browser assertions remain enabled."
+      ],
+      "failed": [
+        "app-dir - metadata-streaming (parallelRouteMetadata: false) should only bundle the selected metadata resolution implementation",
+        "app-dir - metadata-streaming (parallelRouteMetadata: true) should only bundle the selected metadata resolution implementation"
+      ]
+    },
+    "test/e2e/app-dir/prerender-encoding/prerender-encoding.test.ts": {
+      "_reason": [
+        "The adapter is MORE correct than Vercel's deploy/adapter path and matches `next start`.",
+        "decodeNextPathname preserves encoded slashes (`%2F`) when matching closed catch-all",
+        "prerenders, and extractRouteParams splits catch-all captures on `/` before decoding,",
+        "so both `@gate !deploy` / `@gate !deploy || !adapter` cases genuinely pass and trigger",
+        "Jest's `.failing` error. The other 3 prerender-encoding cases remain enabled."
+      ],
+      "failed": [
+        "prerender-encoding should preserve an encoded slash in an exact closed catch-all path",
+        "prerender-encoding should preserve an encoded slash in an open catch-all fallback"
+      ]
+    },
+    "test/e2e/routing-server/router/rsc-contract/rsc-contract.test.ts": {
+      "_reason": [
+        "The adapter is MORE correct than Vercel's deploy target and matches `next start` / Next.js",
+        "Proxy docs: both pool-local resolution and ext_proc run Proxy without a matcher on",
+        "`/_next/image` before image optimization, so both `@gate !deploy` cases genuinely pass and",
+        "trigger Jest's `.failing` error. The other 20 RSC/proxy contract cases remain enabled."
+      ],
+      "failed": [
+        "RSC cache discriminator validation=true runs Proxy without a matcher on image optimization",
+        "RSC cache discriminator validation=false runs Proxy without a matcher on image optimization"
+      ]
+    },
+    "test/e2e/app-dir/third-parties/basic.test.ts": {
+      "_reason": [
+        "This subtest depends on fetching live `https://www.googletagmanager.com/gtm.js?id=GTM-XYZ`,",
+        "which returns HTTP 404 from Google's servers and never defines `window.google_tag_manager`.",
+        "The adapter serves `/gtm` and the script tags cleanly; YoutubeEmbed, GoogleMapsEmbed, and",
+        "GA remain enabled."
+      ],
+      "failed": ["@next/third-parties basic usage renders GTM"]
+    },
+    "test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts": {
+      "_reason": [
+        "Architectural telemetry snapshot differences vs Vercel serverless (not adapter bugs):",
+        "(1) Pool pods register `instrumentation.ts` eagerly at boot before `/readyz` turns ready,",
+        "matching `next start` rather than Vercel's lazy per-function cold-start snapshot; and",
+        "(2) The pool deliberately emits an `adapter-k8s.pool.request` span that parents incoming",
+        "traceparent and unmatched requests (contract pinned by `tests/telemetry.test.ts`). The 14",
+        "other middleware/proxy trace propagation, rewrite, redirect, and override cases remain",
+        "enabled."
+      ],
+      "failed": [
+        "otel-middleware-trace - proxy (nodejs runtime) traces a page rendered after NextResponse.next()",
+        "otel-middleware-trace - proxy (nodejs runtime) traces a request the middleware does not match",
+        "otel-middleware-trace - proxy (nodejs runtime) traces /page with an incoming traceparent",
+        "otel-middleware-trace - proxy (nodejs runtime) traces /route-handler with an incoming traceparent",
+        "otel-middleware-trace - proxy (nodejs runtime) traces /rewrite with an incoming traceparent",
+        "otel-middleware-trace - proxy (nodejs runtime) traces instrumentation registration in the triggering request",
+        "otel-middleware-trace - middleware (edge runtime) traces a page rendered after NextResponse.next()",
+        "otel-middleware-trace - middleware (edge runtime) traces a request the middleware does not match",
+        "otel-middleware-trace - middleware (edge runtime) traces /page with an incoming traceparent",
+        "otel-middleware-trace - middleware (edge runtime) traces /route-handler with an incoming traceparent",
+        "otel-middleware-trace - middleware (edge runtime) traces /rewrite with an incoming traceparent",
+        "otel-middleware-trace - middleware (edge runtime) traces instrumentation registration in the triggering request"
+      ]
+    },
+    "test/e2e/app-dir/actions-allowed-origins/app-action-allowed-origins.test.ts": {
+      "_reason": [
+        "Upstream `NextDeployInstance.deployUsingCustomScript()` drops `forcedPort: 'random'` from",
+        "`scriptEnv`, while both custom deploy scripts (`scripts/e2e-deploy.sh` and",
+        "`scripts/e2e-k3s-deploy.sh`) bind ephemeral ports dynamically. Consequently the fixture's",
+        "`next.config.js` bakes `allowedOrigins: ['localhost:undefined']` at build time and rejects",
+        "the spoofed `x-forwarded-host` POST."
+      ],
+      "failed": ["app-dir action allowed origins should pass if localhost is set as a safe origin"]
     }
   },
   "rules": {
     "include": [],
-    "exclude": ["test/e2e/app-dir/next-dist-client-esm-import/next-dist-client-esm-import.test.ts"]
+    "exclude": [
+      "test/e2e/app-dir/next-dist-client-esm-import/next-dist-client-esm-import.test.ts",
+      "test/e2e/app-dir/nx-handling/nx-handling.test.ts",
+      "test/e2e/app-dir/upward-distdir/upward-distdir.test.ts",
+      "test/e2e/app-dir/use-cache-output-export/use-cache-output-export.test.ts",
+      "test/e2e/middleware-src-node/middleware-src-node.test.ts",
+      "test/e2e/middleware-src/middleware-src.test.ts",
+      "test/e2e/app-dir/interception-routes-output-export/interception-routes-output-export.test.ts"
+    ]
   },
   "_excludeReasons": {
     "test/e2e/app-dir/next-dist-client-esm-import/next-dist-client-esm-import.test.ts": [
@@ -99,6 +242,31 @@
       "parse ordinary JSX (`return <p>hello world</p>;`) in the fixture. Excluded at FILE level",
       "rather than case level because the deploy never completes — a case exclusion would still",
       "pay for the build and still emit a panic log every run."
+    ],
+    "test/e2e/app-dir/nx-handling/nx-handling.test.ts": [
+      "Intentional S20 security/packaging invariant: adapter-k8s rejects `distDir` paths that",
+      "escape `projectDir` (`../../dist/apps/next-nx-test/.next`), enforced across build, runtime,",
+      "image packaging, and Helm cache mounts."
+    ],
+    "test/e2e/app-dir/upward-distdir/upward-distdir.test.ts": [
+      "Intentional S20 security/packaging invariant: fixture explicitly sets `distDir: '../.next'`,",
+      "which escapes `projectDir` and is refused by adapter-k8s."
+    ],
+    "test/e2e/app-dir/use-cache-output-export/use-cache-output-export.test.ts": [
+      "Intentional adapter posture: `modifyConfig` refuses `output: 'export'` because static export",
+      "emits no server entrypoints for Kubernetes pool servers."
+    ],
+    "test/e2e/middleware-src-node/middleware-src-node.test.ts": [
+      "Intentional adapter posture: the non-dev branch exclusively builds with `output: 'export'`,",
+      "which `modifyConfig` intentionally refuses."
+    ],
+    "test/e2e/middleware-src/middleware-src.test.ts": [
+      "Intentional adapter posture: the non-dev branch exclusively builds with `output: 'export'`,",
+      "which `modifyConfig` intentionally refuses."
+    ],
+    "test/e2e/app-dir/interception-routes-output-export/interception-routes-output-export.test.ts": [
+      "Intentional adapter posture: `modifyConfig` fails fast on `output: 'export'` during config",
+      "loading before Next.js runs its interception-route static-export validation."
     ]
   }
 }

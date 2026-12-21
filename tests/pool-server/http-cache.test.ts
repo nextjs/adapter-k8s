@@ -30,25 +30,29 @@ describe("static asset HTTP validators", () => {
     );
   });
 
-  it("accepts weak, list, and wildcard If-None-Match validators", () => {
+  it('emits weak W/"..." content-derived validators matching both weak and strong If-None-Match', () => {
     const etag = staticAssetEtag(Buffer.from("worker"));
+    expect(etag).toMatch(/^W\/"[^"]+"$/);
+    const strong = etag.replace(/^W\//, "");
     expect(ifNoneMatchMatches(etag, etag)).toBe(true);
-    expect(ifNoneMatchMatches(`"other", W/${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchMatches(strong, etag)).toBe(true);
+    expect(ifNoneMatchMatches(`"other", ${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchMatches(`"other", ${strong}`, etag)).toBe(true);
     expect(ifNoneMatchMatches("*", etag)).toBe(true);
     expect(ifNoneMatchMatches('"other"', etag)).toBe(false);
   });
 });
 
 describe("staticAssetEtagForFileAsync", () => {
-  it("computes the same strong validator through a bounded file stream", async () => {
+  it("computes the same weak validator through a bounded file stream", async () => {
     tempDir = mkdtempSync(path.join(os.tmpdir(), "stream-etag-"));
     const filePath = path.join(tempDir, "asset.bin");
     const content = Buffer.alloc(1024 * 1024 + 1, 0x5a);
     writeFileSync(filePath, content);
     const stat = statSync(filePath);
-    await expect(staticAssetEtagForFileAsync(filePath, stat)).resolves.toBe(
-      staticAssetEtag(content),
-    );
+    const computed = await staticAssetEtagForFileAsync(filePath, stat);
+    expect(computed).toMatch(/^W\/"[^"]+"$/);
+    expect(computed).toBe(staticAssetEtag(content));
     // A second call is served from the stable per-file cache.
     await expect(staticAssetEtagForFileAsync(filePath, stat)).resolves.toBe(
       staticAssetEtag(content),

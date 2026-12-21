@@ -199,8 +199,8 @@ describe.skipIf(!dockerAvailable)("image caching through the packaged Valkey han
       expect(generate).toHaveBeenCalledOnce();
       expect(existsSync(path.join(distDir, "cache", "images"))).toBe(true);
       expect(log).toHaveBeenCalledWith(
-        expect.stringContaining("NEXT_BUILD_ID is unsafe"),
-        expect.any(String),
+        expect.stringContaining("invalid identity for the Valkey cache keyspace"),
+        expect.stringContaining("unsafe build id"),
       );
     } finally {
       log.mockRestore();

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyPprRequest,
   decidePprInvocation,
+  shouldServeStreamingMetadata,
   type PprInvocationDecisionInput,
 } from "../../src/pool-server/dispatch.js";
 
@@ -120,6 +121,64 @@ describe("decidePprInvocation", () => {
       capturePostponedState: false,
     },
     {
+      name: "persists a fully keyed runtime-capture entry through shared cache even with partialPrefetching=false",
+      input: {
+        routeKind: "runtime-capture",
+        sharedCache: true,
+        partialPrefetching: false,
+        platformFullyKeyed: true,
+      },
+      forceNonMinimal: true,
+      capturePostponedState: false,
+    },
+    {
+      name: "keeps non-fully-keyed runtime-capture minimal with shared cache and partialPrefetching=false",
+      input: {
+        routeKind: "runtime-capture",
+        sharedCache: true,
+        partialPrefetching: false,
+        platformFullyKeyed: false,
+      },
+      forceNonMinimal: false,
+      capturePostponedState: true,
+    },
+    {
+      name: "hands build-shell PPR documents to Next when blocking metadata is required",
+      input: {
+        routeKind: "build-shell",
+        requiresBlockingMetadata: true,
+      },
+      forceNonMinimal: true,
+      capturePostponedState: false,
+    },
+    {
+      name: "hands runtime-capture PPR documents to Next when blocking metadata is required",
+      input: {
+        routeKind: "runtime-capture",
+        requiresBlockingMetadata: true,
+      },
+      forceNonMinimal: true,
+      capturePostponedState: false,
+    },
+    {
+      name: "hands root-param PPR documents to Next when blocking metadata is required",
+      input: {
+        routeKind: "root-params",
+        requiresBlockingMetadata: true,
+      },
+      forceNonMinimal: true,
+      capturePostponedState: false,
+    },
+    {
+      name: "leaves non-PPR documents minimal even when blocking metadata is requested",
+      input: {
+        routeKind: "none",
+        requiresBlockingMetadata: true,
+      },
+      forceNonMinimal: false,
+      capturePostponedState: false,
+    },
+    {
       name: "lets Next own partial-prefetch build shells without shared cache",
       input: { routeKind: "build-shell", partialPrefetching: true },
       forceNonMinimal: true,
@@ -141,4 +200,51 @@ describe("decidePprInvocation", () => {
       });
     });
   }
+});
+
+describe("shouldServeStreamingMetadata", () => {
+  it("streams metadata for absent/empty UAs and ordinary browsers", () => {
+    expect(shouldServeStreamingMetadata(undefined)).toBe(true);
+    expect(shouldServeStreamingMetadata("")).toBe(true);
+    expect(
+      shouldServeStreamingMetadata(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0",
+      ),
+    ).toBe(true);
+  });
+
+  it("streams metadata for headless-browser Googlebot but blocks HTML-limited default bots", () => {
+    expect(
+      shouldServeStreamingMetadata(
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+      ),
+    ).toBe(true);
+    expect(shouldServeStreamingMetadata("Mediapartners-Google")).toBe(false);
+    expect(shouldServeStreamingMetadata("Google-InspectionTool")).toBe(false);
+    expect(
+      shouldServeStreamingMetadata("Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com)"),
+    ).toBe(false);
+    expect(shouldServeStreamingMetadata("Discordbot/2.0")).toBe(false);
+  });
+
+  it("respects custom htmlLimitedBots regex patterns including wildcard", () => {
+    expect(shouldServeStreamingMetadata("MyCustomBot/1.0", "MyCustomBot")).toBe(false);
+    expect(shouldServeStreamingMetadata("mycustombot/1.0", "MyCustomBot")).toBe(false);
+    // Custom pattern replaces the default list.
+    expect(shouldServeStreamingMetadata("Discordbot/2.0", "MyCustomBot")).toBe(true);
+    expect(shouldServeStreamingMetadata("Mozilla/5.0 Chrome/130.0", ".*")).toBe(false);
+    // Empty UA still streams even under wildcard.
+    expect(shouldServeStreamingMetadata("", ".*")).toBe(true);
+  });
+
+  it("skips bot regex evaluation for oversized User-Agent strings (>1024 bytes)", () => {
+    const oversized = "Discordbot/" + "a".repeat(1025);
+    expect(shouldServeStreamingMetadata(oversized)).toBe(true);
+    expect(shouldServeStreamingMetadata(oversized, ".*")).toBe(true);
+  });
+
+  it("falls back safely when htmlLimitedBots is an invalid regex", () => {
+    expect(shouldServeStreamingMetadata("Discordbot/2.0", "[invalid")).toBe(false);
+    expect(shouldServeStreamingMetadata("Mozilla/5.0 Chrome/130.0", "[invalid")).toBe(true);
+  });
 });

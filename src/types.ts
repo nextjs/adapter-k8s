@@ -387,6 +387,11 @@ export interface RoutingManifest {
     blockPrivateAddresses?: boolean;
     allowLoopback?: boolean;
   };
+  /**
+   * Regex source string from `next.config.htmlLimitedBots` (compiled case-insensitively at
+   * runtime). Absent when the app uses Next's built-in `HTML_LIMITED_BOT_UA_RE`.
+   */
+  htmlLimitedBots?: string | undefined;
   nextVersion: string;
 }
 

@@ -122,6 +122,35 @@ describe("harnessInjectedEnv", () => {
     expect(() => harnessInjectedEnv(whole, [])).toThrow(/Refusing to forward 60/);
   });
 
+  it("drops K3s runner plumbing so it never leaks into pods", () => {
+    const { env } = harnessInjectedEnv(
+      {
+        K3S_TEST_CONTEXT: "k3s-lab",
+        K3S_TEST_FIXTURE: "helm",
+        K3S_TEST_NAMESPACE: "adapter-e2e-run-abcde",
+        K3S_SUITE_RUN: "a".repeat(32),
+        K3S_SUITE_DIR: "/tmp/suite",
+        HELM_KUBECONTEXT: "k3s-lab",
+        NEXTJS_DIR: "/tmp/next.js",
+        MIDDLEWARE_TEST: "asdf",
+      },
+      baseline,
+    );
+    expect(env).toEqual({ MIDDLEWARE_TEST: "asdf" });
+  });
+
+  it("forwards NEXT_TEST_CACHE_TAG_PREFIX while keeping other NEXT_TEST_* vars denied", () => {
+    const { env } = harnessInjectedEnv(
+      {
+        NEXT_TEST_CACHE_TAG_PREFIX: "tag-prefix-123",
+        NEXT_TEST_MODE: "deploy",
+        NEXT_TEST_JOB: "1",
+      },
+      baseline,
+    );
+    expect(env).toEqual({ NEXT_TEST_CACHE_TAG_PREFIX: "tag-prefix-123" });
+  });
+
   it("ignores an undefined value", () => {
     const { env } = harnessInjectedEnv({ UNSET: undefined, SET: "1" }, baseline);
     expect(env).toEqual({ SET: "1" });

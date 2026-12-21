@@ -16,6 +16,7 @@
 // module eval), so importing them statically is fine in any runtime.
 import { ValkeyIncrementalCacheHandler } from "./incremental-cache-handler.js";
 import { createValkeyClient } from "./client.js";
+import { poolCacheScope } from "./keyspace.js";
 import { createBuildSeedLookup } from "./build-seed-index.js";
 
 // `require` is available because this module is bundled to CJS. Next's file-system cache is required
@@ -42,7 +43,9 @@ function getValkeyHandler(): ValkeyIncrementalCacheHandler | undefined {
     try {
       sharedHandler = new ValkeyIncrementalCacheHandler({
         client,
+        scope: poolCacheScope(),
         buildId,
+        seedBuiltAt: process.env.ADAPTER_K8S_BUILD_AT,
         // Warm-start parity with `next start` (see build-seed-index.ts): a Valkey miss
         // consults the on-disk build prerender before reporting a miss to Next.
         seedLookup: createBuildSeedLookup(),
@@ -55,7 +58,7 @@ function getValkeyHandler(): ValkeyIncrementalCacheHandler | undefined {
       // which is per-pod and therefore safe.
       buildIdRejected = true;
       console.error(
-        "[valkey-cache] NEXT_BUILD_ID is unsafe for the Valkey cache keyspace; the shared cache " +
+        "[valkey-cache] invalid identity for the Valkey cache keyspace; the shared cache " +
           "is DISABLED for this process and each pod falls back to its local file-system cache",
         error instanceof Error ? error.message : String(error),
       );

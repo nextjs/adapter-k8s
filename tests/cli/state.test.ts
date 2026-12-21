@@ -385,11 +385,7 @@ describe("readState — N21: newest state wins (stale ConfigMap must not beat a 
     vi.mocked(execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     writeLocal(tmpDir, { buildId: "B", previousBuildId: "A", generation: 3 });
 
-    await writeState(
-      tmpDir,
-      { buildId: "C", previousBuildId: "B", basedOnGeneration: null },
-      "rel",
-    );
+    await writeState(tmpDir, { buildId: "C", previousBuildId: "B", basedOnGeneration: 7 }, "rel");
 
     expect(localState(tmpDir).generation).toBe(8);
     expect(localState(tmpDir).updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);

@@ -12,9 +12,11 @@ import {
   assertSafeImageRegistry,
   assertSafeProjectId,
   assertSafeRegion,
+  assertSafeReleaseName,
   gcpCertMapEntryName,
   gcpDnsAuthorizationName,
   gcpServiceAccountId,
+  defaultGkeClusterName,
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 
@@ -62,10 +64,11 @@ export const DEPLOY_EXT_ROLE_PERMISSIONS = [
 ] as const;
 
 // GCP custom role IDs forbid hyphens (^[a-zA-Z0-9_]{3,64}$), so derive the id from the
-// release name with `-` → `_`. The 18-char prefix + 40-char release cap fits the 64-char
-// limit; slice defensively anyway.
+// release name with `-` → `_`. Validate here since init creates the role before
+// deriving the service accounts. The prefix and validated release fit in 64 chars.
 export function deployExtRoleId(releaseName: string): string {
-  return `nextjs_deploy_ext_${releaseName.replace(/-/g, "_")}`.slice(0, 64);
+  assertSafeReleaseName(releaseName);
+  return `nextjs_deploy_ext_${releaseName.replace(/-/g, "_")}`;
 }
 
 /**
@@ -144,7 +147,7 @@ export function buildInitGcloudCommands(options: {
         "container",
         "clusters",
         "create-auto",
-        `${releaseName}-cluster`,
+        defaultGkeClusterName(releaseName),
         "--location",
         region,
         "--project",
@@ -160,7 +163,7 @@ export function buildInitGcloudCommands(options: {
         "container",
         "clusters",
         "create",
-        `${releaseName}-cluster`,
+        defaultGkeClusterName(releaseName),
         "--location",
         region,
         "--project",
@@ -894,7 +897,7 @@ export async function runInit(options: InitOptions): Promise<void> {
         "container",
         "clusters",
         "describe",
-        `${releaseName}-cluster`,
+        defaultGkeClusterName(releaseName),
         "--location",
         region,
         "--project",

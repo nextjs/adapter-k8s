@@ -6,8 +6,10 @@ import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { readState, type AdapterState } from "./state.js";
 import { discoverBuildPools, recordedBuildPools } from "./pool-topology.js";
 import {
+  assertSafeReleaseName,
   poolResourceNames,
   sanitizeK8sName,
+  defaultGkeClusterName,
   resolveK8sNamespace,
 } from "../emit/templates/utils.js";
 import { routingManifestSnapshotName } from "../emit/templates/routing-manifest-configmap.js";
@@ -112,6 +114,9 @@ export async function runRollback(options: {
 }): Promise<void> {
   const { projectDir, releaseName, dryRun, yes, skipCleanup } = options;
 
+  // Validate at entry before releaseName can reach kubectl/gcloud argv on any path
+  // (including unpinned/legacy targets without a composition plan or GKE coordinates).
+  assertSafeReleaseName(releaseName);
   if (dryRun && options.resumeLabel !== undefined)
     throw new Error("--resume-warmup requires a live rollback");
   const infraPath = infrastructurePath(projectDir);
@@ -177,7 +182,7 @@ export async function runRollback(options: {
         "container",
         "clusters",
         "get-credentials",
-        `${releaseName}-cluster`,
+        defaultGkeClusterName(releaseName),
         "--region",
         infra.region,
         "--project",
@@ -189,7 +194,7 @@ export async function runRollback(options: {
     if (credResult.exitCode !== 0) {
       // L14: gcloud stderr is externally influenced; strip control sequences before printing.
       throw new Error(
-        `Failed to connect to cluster "${releaseName}-cluster": ` +
+        `Failed to connect to cluster "${defaultGkeClusterName(releaseName)}": ` +
           `${sanitizeForTerminal(credResult.stderr.trim())}`,
       );
     }

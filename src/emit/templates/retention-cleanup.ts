@@ -115,7 +115,7 @@ ${metadata}
 subjects:
   - kind: ServiceAccount
     name: ${name}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

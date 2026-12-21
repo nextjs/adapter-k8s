@@ -13,7 +13,14 @@ interface GkeVersion {
 export function parseGkeVersion(version: string): GkeVersion | null {
   const m = version.trim().match(/^(\d+)\.(\d+)\.(\d+)-gke\.(\d+)/);
   if (!m) return null;
-  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), build: Number(m[4]) };
+  const parsed = {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    build: Number(m[4]),
+  };
+  // Rounding adjacent builds to the same number could incorrectly satisfy a version floor.
+  return Object.values(parsed).every(Number.isSafeInteger) ? parsed : null;
 }
 
 // Returns null when either version is unparseable (caller decides how to treat unknown).

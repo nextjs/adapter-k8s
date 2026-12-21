@@ -162,7 +162,7 @@ describe("manifest-backed static asset bounds", () => {
       expect(first.status).toBe(200);
       expect(first.headers["content-length"]).toBe(String(body.length));
       expect(first.body.length).toBe(body.length);
-      expect(first.headers.etag).toMatch(/^".+"$/);
+      expect(first.headers.etag).toMatch(/^W\/".+"$/);
 
       const conditional = await timedGet(front.port, "/large.bin", {
         "if-none-match": String(first.headers.etag),

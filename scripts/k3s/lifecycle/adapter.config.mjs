@@ -16,7 +16,13 @@ export default createK8sAdapter({
     },
     ...(secondary ? { secondary: { routes: ["appRoutes"], scaling } } : {}),
   },
-  cache: { enabled: false },
+  cache:
+    process.env.LAB_CACHE === "1"
+      ? { enabled: true, provider: "valkey", url: "redis://lab-cache:6379" }
+      : { enabled: false },
+  ...(process.env.LAB_STANDBY === "1"
+    ? { retention: { enabled: true, gracePeriodSeconds: 900 } }
+    : {}),
   containerStrategy: "traced-assets",
   target: defineTarget({
     cluster: kubernetesCluster({

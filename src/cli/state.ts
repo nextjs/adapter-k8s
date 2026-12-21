@@ -4,7 +4,11 @@ import path from "node:path";
 import { stateFileName } from "./infrastructure-validation.js";
 import { validateScaling, type PoolScaling } from "./build-policy.js";
 import { execCapture, execCaptureStdin } from "./exec.js";
-import { BUILD_ID_RE, resolveK8sNamespace } from "../emit/templates/utils.js";
+import {
+  assertSafeReleaseName,
+  BUILD_ID_RE,
+  resolveK8sNamespace,
+} from "../emit/templates/utils.js";
 import { DIGEST_RE } from "../pipeline/digests.js";
 import type { TargetPlatform } from "../target-platform.js";
 
@@ -401,6 +405,7 @@ export async function writeState(
   opts?: { clusterOnly?: boolean },
 ): Promise<void> {
   const namespace = resolveK8sNamespace(configuredNamespace);
+  if (releaseName) assertSafeReleaseName(releaseName);
   const clusterOnly = opts?.clusterOnly === true;
   if (clusterOnly && !releaseName) {
     throw new Error(
@@ -453,18 +458,21 @@ export async function writeState(
   // loser's stale view beat the winner's committed state on the very next read — the exact
   // failure N21 exists to prevent, arriving from the other side.
   //
-  // A null basedOnGeneration means the caller observed NO prior state (first deploy, or a
-  // legacy record with no generation). There is nothing to compare, so the check does not
-  // apply; the resourceVersion precondition is the only guard on that path.
+  // A null basedOnGeneration means the caller observed NO prior state (genuine first deploy,
+  // or a legacy record carrying no generation field, whose generationOf() is 0). Because
+  // every write from this adapter stamps generation >= 1, expecting generation 0 still lets
+  // both first deploys and un-generationed legacy migrations proceed while rejecting any
+  // concurrent deploy that already committed generation >= 1 (otherwise readClusterStateForWrite
+  // would pick up the winner's resourceVersion and kubectl replace would silently clobber it).
+  const expectedGeneration = basedOnGeneration === null ? 0 : basedOnGeneration;
   if (
     !clusterReadError &&
-    basedOnGeneration !== null &&
-    Number.isFinite(basedOnGeneration) &&
-    clusterGeneration > basedOnGeneration
+    Number.isFinite(expectedGeneration) &&
+    clusterGeneration > expectedGeneration
   ) {
     throw new ClusterStateWriteError(
       `Deploy state moved while this operation was running: it started from generation ` +
-        `${basedOnGeneration}, but the cluster ConfigMap is now at generation ` +
+        `${expectedGeneration}, but the cluster ConfigMap is now at generation ` +
         `${clusterGeneration}. Another deploy or rollback committed in the meantime, and ` +
         `writing over it would orphan that build — its resources would exist while state ` +
         `never mentions it, so nothing would scale it down and rollback would target the ` +
@@ -493,10 +501,18 @@ export async function writeState(
   // Cluster-only mode skips this entirely: the Job pod's filesystem is ephemeral, so a
   // local write would be a write-only decoy that LOOKS like the dual-store recovery
   // semantics while providing none of them.
+  let previousLocalRaw: string | null = null;
   if (!clusterOnly) {
     const dir = path.join(projectDir, STATE_DIR);
     mkdirSync(dir, { recursive: true });
     const target = path.join(dir, STATE_FILE());
+    if (existsSync(target)) {
+      try {
+        previousLocalRaw = readFileSync(target, "utf-8");
+      } catch {
+        previousLocalRaw = null;
+      }
+    }
     const tmp = path.join(dir, `${STATE_FILE()}.tmp`);
     writeFileSync(tmp, JSON.stringify(stamped, null, 2));
     renameSync(tmp, target);
@@ -506,7 +522,31 @@ export async function writeState(
 
   // Write to cluster ConfigMap (throws ClusterStateWriteError on failure)
   if (releaseName) {
-    await writeClusterState(releaseName, stamped, resourceVersion, namespace);
+    try {
+      await writeClusterState(releaseName, stamped, resourceVersion, namespace);
+    } catch (err) {
+      // N23: if the cluster write failed because another deploy/rollback moved the ConfigMap
+      // (409 / AlreadyExists -> concurrent: true), roll back the local state file so our
+      // losing write does not sit at the same or higher generation as the cluster winner
+      // (which would cause StateDisagreementError or let the loser beat the winner on the
+      // next readState). Non-concurrent errors (connectivity/RBAC) keep the local write so
+      // N21/N69 recovery still sees the newer local copy.
+      if (!clusterOnly && err instanceof ClusterStateWriteError && err.concurrent) {
+        const target = stateFilePath(projectDir);
+        const tmp = `${target}.tmp`;
+        try {
+          if (previousLocalRaw !== null) {
+            writeFileSync(tmp, previousLocalRaw);
+            renameSync(tmp, target);
+          } else {
+            rmSync(target, { force: true });
+          }
+        } catch {
+          // Best-effort local rollback; never mask the ClusterStateWriteError.
+        }
+      }
+      throw err;
+    }
   }
 }
 
@@ -591,6 +631,7 @@ function parseStateConfigMap(
 }
 
 async function readClusterState(releaseName: string, namespace: string): Promise<ClusterStateRead> {
+  assertSafeReleaseName(releaseName);
   const cmName = configMapName(releaseName);
   const result = await execCapture("kubectl", STATE_GET_ARGS(cmName, namespace), {
     timeoutMs: KUBECTL_TIMEOUT_MS,

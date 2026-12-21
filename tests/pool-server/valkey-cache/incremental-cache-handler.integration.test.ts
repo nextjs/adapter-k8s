@@ -4,6 +4,9 @@ import {
   createValkeyClient,
   type ValkeyClient,
 } from "../../../src/pool-server/valkey-cache/client.js";
+import { bufferToStream } from "../../../src/pool-server/valkey-cache/stream-codec.js";
+import { ValkeyCacheHandler } from "../../../src/pool-server/valkey-cache/use-cache-handler.js";
+import { cacheKeys } from "../../../src/pool-server/valkey-cache/keyspace.js";
 import { ValkeyIncrementalCacheHandler } from "../../../src/pool-server/valkey-cache/incremental-cache-handler.js";
 
 // Integration test against a real ephemeral Valkey (Docker). Skipped when Docker is unavailable.
@@ -81,6 +84,205 @@ describe.skipIf(!dockerAvailable)("ValkeyIncrementalCacheHandler (integration)",
     }
   });
 
+  it("does not resurrect a tagged build seed after its invalidation field ages out", async () => {
+    const scope = { namespace: "prod", releaseName: "old-seed" };
+    const client = newClient();
+    const old = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const handler = new ValkeyIncrementalCacheHandler({
+      client,
+      scope,
+      buildId: "blue",
+      seedBuiltAt: new Date(old).toISOString(),
+      seedLookup: async () => ({
+        value: appPageEntry("old-seed", "product"),
+        tags: ["product"],
+        lastModified: Date.now(),
+      }),
+    });
+    const { tagsKey } = cacheKeys("blue", scope);
+    await handler.revalidateTag("product", { expire: 0 });
+    await client.eval("return redis.call('DEL', KEYS[1], KEYS[2])", 2, tagsKey, tagsKey + ":age");
+    expect(await handler.getSeed("/old", { kind: "APP_PAGE" })).toBeNull();
+  });
+
+  it("propagates invalidation across rollback and standby without sharing page bodies", async () => {
+    const scope = { namespace: "prod", releaseName: "shop" };
+    const build = (buildId: string, release = scope) => {
+      const options = { client: newClient(), scope: release, buildId };
+      return {
+        use: new ValkeyCacheHandler(options),
+        pages: new ValkeyIncrementalCacheHandler({
+          ...options,
+          seedLookup: async () => ({
+            value: appPageEntry(buildId + "-seed", "product"),
+            tags: ["product"],
+            lastModified: Date.now() - 1000,
+          }),
+        }),
+      };
+    };
+    const blue = build("blue");
+    const green = build("green");
+    const control = build("blue", { ...scope, namespace: "staging" });
+    const builds = [
+      ["blue", blue],
+      ["green", green],
+      ["control", control],
+    ] as const;
+    for (const [name, handler] of builds) {
+      await handler.pages.set("/item", appPageEntry(name, "product"), {});
+    }
+    for (const [name, handler] of builds) {
+      expect((await handler.pages.get("/item", {}))?.value).toMatchObject({ html: name });
+    }
+    const prepared = async () =>
+      (await blue.use.prepareForInvocation())(() => blue.use.get("item", []));
+    await (
+      await blue.use.prepareForInvocation()
+    )(() =>
+      blue.use.set(
+        "item",
+        Promise.resolve({
+          value: bufferToStream(Buffer.from("blue")),
+          tags: ["product"],
+          timestamp: Date.now(),
+          expire: 300,
+          revalidate: 60,
+          stale: 300,
+        }),
+      ),
+    );
+    expect(await prepared()).toBeDefined();
+    expect(await green.use.get("item", [])).toBeUndefined();
+    expect(await blue.pages.getSeed("/seed", { kind: "APP_PAGE" })).not.toBeNull();
+    await green.pages.revalidateTag("product", { expire: 0 });
+    expect(await prepared()).toBeUndefined();
+    for (const reader of [blue, build("blue"), green]) {
+      expect(await reader.pages.get("/item", { kind: "APP_PAGE" })).toBeNull();
+      expect(await reader.pages.getSeed("/seed", { kind: "APP_PAGE" })).toBeNull();
+      expect(await reader.use.hasTagUpdates(["product"])).toBe(true);
+      expect(await reader.use.hasTagUpdates(["other"])).toBe(false);
+    }
+    expect((await control.pages.get("/item", {}))?.value).toMatchObject({ html: "control" });
+    await green.pages.set("/item", appPageEntry("regenerated", "product"), {});
+    expect((await green.pages.get("/item", {}))?.value).toMatchObject({ html: "regenerated" });
+    await blue.use.updateTags(["product"]);
+    expect(await green.pages.get("/item", { kind: "APP_PAGE" })).toBeNull();
+  });
+
+  it("orders release tag events and regenerations even when Valkey TIME never advances", async () => {
+    const client = newClient();
+    // Freeze only TIME inside the scripts. Keep real Valkey execution, command ordering,
+    // serialization, and the read/write paths of both APIs. A sleep could hide this race.
+    const run = client.eval.bind(client);
+    client.eval = (script, ...args) =>
+      run(script.replace("redis.call('TIME')", "{1700000000, 0}"), ...args);
+    const now = () => 1_700_000_000_000;
+    const scope = { namespace: "prod", releaseName: "ties" };
+    const options = { client, scope, now, buildId: "blue" };
+    const pages = new ValkeyIncrementalCacheHandler(options);
+    const use = new ValkeyCacheHandler(options);
+    const peer = new ValkeyCacheHandler({ ...options, buildId: "green" });
+    const save = async () => {
+      await pages.set("/item", appPageEntry("page", "product"), {});
+      await (
+        await use.prepareForInvocation()
+      )(() =>
+        use.set(
+          "item",
+          Promise.resolve({
+            value: bufferToStream(Buffer.from("value")),
+            tags: ["product"],
+            timestamp: now(),
+            expire: 300,
+            revalidate: 60,
+            stale: 300,
+          }),
+        ),
+      );
+    };
+    const local = async () => (await use.prepareForInvocation())(() => use.get("item", []));
+    await save();
+    expect(await local()).toBeDefined();
+    await peer.updateTags(["product"]);
+    expect(await pages.getStored("/item")).toBeNull();
+    expect(await use.get("item", [])).toBeUndefined();
+    expect(await local()).toBeUndefined();
+
+    // A replacement committed after the event survives. A second event with exactly
+    // the same tag and time must evict even the already-warm local entry.
+    await save();
+    await peer.updateTags(["unrelated"]);
+    expect((await pages.getStored("/item"))?.value).toMatchObject({ html: "page" });
+    expect(await use.get("item", [])).toBeDefined();
+    expect(await local()).toBeDefined();
+    await peer.updateTags(["product"]);
+    expect(await local()).toBeUndefined();
+    expect(await use.get("item", [])).toBeUndefined();
+
+    // A profile without expiry preserves the previous hard watermark AND its epoch.
+    await save();
+    await peer.updateTags(["product"], {});
+    expect((await pages.getStored("/item"))?.isStale).toBe(true);
+    expect((await use.get("item", []))?.revalidate).toBe(-1);
+    await save();
+    expect((await pages.getStored("/item"))?.isStale).toBeUndefined();
+    expect((await use.get("item", []))?.revalidate).toBe(60);
+  });
+
+  it("refuses late writes from a render that crossed a release invalidation", async () => {
+    const scope = { namespace: "prod", releaseName: "inflight" };
+    const opts = { client: newClient(), scope, buildId: "blue" };
+    const use = new ValkeyCacheHandler(opts);
+    const pages = new ValkeyIncrementalCacheHandler(opts);
+    const peer = new ValkeyCacheHandler({ ...opts, client: newClient(), buildId: "green" });
+    const held = await use.prepareForInvocation();
+    const write = async (html: string) => {
+      await pages.set("/item", appPageEntry(html, "product"), {});
+      await use.set(
+        "item",
+        Promise.resolve({
+          value: bufferToStream(Buffer.from(html)),
+          tags: ["product"],
+          timestamp: Date.now(),
+          expire: 300,
+          revalidate: 60,
+          stale: 300,
+        }),
+      );
+    };
+    await peer.updateTags(["product"]);
+    await held(() => write("late"));
+    expect(await pages.getStored("/item")).toBeNull();
+    expect(await use.get("item", [])).toBeUndefined();
+    await (
+      await use.prepareForInvocation()
+    )(() => write("fresh"));
+    await held(() => write("late"));
+    expect((await pages.getStored("/item"))?.value).toMatchObject({ html: "fresh" });
+    const item = await use.get("item", []);
+    expect(item).toBeDefined();
+    expect(await new Response(item!.value).text()).toBe("fresh");
+  });
+
+  it("prunes expired release fields without deleting a renewed tag", async () => {
+    const client = newClient();
+    const scope = { namespace: "prod", releaseName: "prune" };
+    const handler = new ValkeyCacheHandler({ client, scope, buildId: "v1" });
+    const { tagsKey } = cacheKeys("v1", scope);
+    await handler.updateTags(["old", "renewed", "recent"]);
+    await client.eval(
+      "return redis.call('ZADD', KEYS[1], 1, 'old', 1, 'renewed')",
+      1,
+      tagsKey + ":age",
+    );
+    await handler.updateTags(["renewed"]);
+    expect(await handler.hasTagUpdates(["old"])).toBe(false);
+    expect(await handler.hasTagUpdates(["renewed"])).toBe(true);
+    expect(await handler.hasTagUpdates(["recent"])).toBe(true);
+    expect(await client.ttl(tagsKey + ":age")).toBeGreaterThan(0);
+  });
+
   it("round-trips an APP_PAGE shell entry, preserving binary members", async () => {
     const h = new ValkeyIncrementalCacheHandler({
       client: newClient(),
@@ -121,8 +323,8 @@ describe.skipIf(!dockerAvailable)("ValkeyIncrementalCacheHandler (integration)",
   it("CROSS-REPLICA: revalidateTag on A drops the shell on B (closes the shell gap)", async () => {
     // N78: the manifest is stamped from Valkey's own TIME, so the injected clock tracks the real
     // clock (`Date.now() + offset`) instead of a literal 1970 value that the script would rebase.
-    // The entry is written 5s "ago" so the server-stamped watermark is unambiguously newer than
-    // it — comparing two clocks with a sub-millisecond margin would be a coin flip.
+    // The offset exercises skew. Both writes use Valkey TIME, so only the delay below puts the
+    // invalidation in a later millisecond for Next's strict watermark comparison.
     const offset = { ms: -5000 };
     const clientA = newClient();
     const a = new ValkeyIncrementalCacheHandler({
@@ -140,6 +342,7 @@ describe.skipIf(!dockerAvailable)("ValkeyIncrementalCacheHandler (integration)",
     expect(await b.get("/page", {})).not.toBeNull(); // B sees A's shell
 
     offset.ms = 0;
+    await sleep(5);
     await a.revalidateTag("catalog"); // hard revalidate on A, stamped from the server clock
     expect((await clientA.hmget("k8s:shared:tags", "catalog"))[0]).toMatch(/"expired":/);
 
@@ -209,6 +412,8 @@ describe.skipIf(!dockerAvailable)("ValkeyIncrementalCacheHandler (integration)",
     expect(await h.get("/long", {})).not.toBeNull();
 
     offset.ms = 0;
+    // Client offset no longer ages the entry. Both Lua scripts use Valkey TIME.
+    await sleep(5);
     await h.revalidateTag(implicit); // what revalidatePath ultimately calls
     offset.ms = 1000;
     expect(await h.get("/long", {})).toBeNull();

@@ -53,6 +53,36 @@ describe("areTagsExpired (mirrors Next tags-manifest.external.js)", () => {
   });
 });
 
+describe("release epoch tie breaks", () => {
+  it("compares each watermark against the entry epoch only at equal timestamps", () => {
+    const state = parseTagState(
+      JSON.stringify({
+        expired: NOW,
+        expiredEpoch: 4,
+        stale: NOW,
+        staleEpoch: 6,
+        at: NOW,
+      }),
+    )!;
+    const m = manifest({ a: state });
+    const verdict = (timestamp: number, tagEpoch: number) =>
+      evaluateEntry({ tags: ["a"], timestamp, tagEpoch, revalidate: 60, expire: 300 }, m, NOW)
+        .state;
+    expect(verdict(NOW, 3)).toBe("expired");
+    expect(verdict(NOW, 4)).toBe("stale");
+    expect(verdict(NOW, 6)).toBe("fresh");
+    expect(verdict(NOW - 1, 7)).toBe("expired");
+    expect(verdict(NOW + 1, 1)).toBe("fresh");
+  });
+
+  it("keeps legacy equality and does not advance a future expiry", () => {
+    expect(areTagsExpired(["a"], NOW, manifest({ a: { expired: NOW } }), NOW)).toBe(false);
+    expect(
+      areTagsExpired(["a"], NOW, manifest({ a: { expired: NOW + 1, expiredEpoch: 8 } }), NOW, 5),
+    ).toBe(false);
+  });
+});
+
 describe("areTagsStale", () => {
   it("is stale when a tag's stale watermark is newer than the entry", () => {
     expect(areTagsStale(["a"], 400, manifest({ a: { stale: 500 } }))).toBe(true);

@@ -275,6 +275,12 @@ export async function gcSupersededResources(opts: {
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
+  // Track ConfigMaps referenced by surviving release Deployments (volumes, configMapKeyRef,
+  // envFrom) so the ConfigMap sweeps below never delete a ConfigMap still mounted by a live
+  // pod template (e.g. a routing-manifest snapshot still mounted after an image-only revert).
+  // Fail closed (null) when the Deployment list cannot be read or parsed, mirroring N87's
+  // Secret-reference discipline.
+  let referencedConfigMaps: Set<string> | null = null;
   if (allDeploys.exitCode === 0 && allDeploys.stdout.trim()) {
     let deployments: Array<{
       metadata?: { name?: string; labels?: Record<string, string> };
@@ -283,15 +289,25 @@ export async function gcSupersededResources(opts: {
           spec?: {
             containers?: Array<{
               name?: string;
-              env?: Array<{ name?: string; value?: string }>;
+              env?: Array<{
+                name?: string;
+                value?: string;
+                valueFrom?: { configMapKeyRef?: { name?: string } };
+              }>;
+              envFrom?: Array<{ configMapRef?: { name?: string } }>;
             }>;
+            volumes?: Array<{ configMap?: { name?: string } }>;
           };
         };
       };
     }> = [];
+    let parsedDeployList = false;
     try {
       const parsed = JSON.parse(allDeploys.stdout) as { items?: typeof deployments };
-      deployments = Array.isArray(parsed.items) ? parsed.items : [];
+      if (Array.isArray(parsed.items)) {
+        deployments = parsed.items;
+        parsedDeployList = true;
+      }
     } catch {
       console.warn(
         `  ! Could not parse the release Deployment list; skipping superseded Deployment ` +
@@ -299,6 +315,7 @@ export async function gcSupersededResources(opts: {
       );
     }
 
+    const deletedDeployNames = new Set<string>();
     for (const deployment of deployments) {
       const name = deployment.metadata?.name;
       // The routing tier is a stable in-place Deployment — never a cleanup candidate.
@@ -378,6 +395,8 @@ export async function gcSupersededResources(opts: {
         console.warn(
           `  ! Could not delete old Deployment ${name}: ${sanitizeForTerminal(delDeploy.stderr.trim()) || `exit ${delDeploy.exitCode}`}`,
         );
+      } else {
+        deletedDeployNames.add(name);
       }
       await deleteOwnedVersionedCompanion({
         kind: "hpa",
@@ -407,6 +426,30 @@ export async function gcSupersededResources(opts: {
           buildId: rawBuildId,
           serviceName: name,
         });
+      }
+    }
+
+    if (parsedDeployList) {
+      referencedConfigMaps = new Set<string>();
+      for (const deployment of deployments) {
+        const name = deployment.metadata?.name;
+        if (name && deletedDeployNames.has(name)) continue;
+        const podSpec = deployment.spec?.template?.spec;
+        for (const vol of podSpec?.volumes ?? []) {
+          if (typeof vol.configMap?.name === "string" && vol.configMap.name.length > 0) {
+            referencedConfigMaps.add(vol.configMap.name);
+          }
+        }
+        for (const c of podSpec?.containers ?? []) {
+          for (const e of c.env ?? []) {
+            const ref = e.valueFrom?.configMapKeyRef?.name;
+            if (typeof ref === "string" && ref.length > 0) referencedConfigMaps.add(ref);
+          }
+          for (const ef of c.envFrom ?? []) {
+            const ref = ef.configMapRef?.name;
+            if (typeof ref === "string" && ref.length > 0) referencedConfigMaps.add(ref);
+          }
+        }
       }
     }
   }
@@ -543,34 +586,43 @@ export async function gcSupersededResources(opts: {
       routingManifestSnapshotName(releaseName, buildId),
       routingManifestSnapshotName(releaseName, previousBuildId),
     ]);
-    const snapshots = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "configmaps",
-        "-n",
-        namespace,
-        "-l",
-        `app.kubernetes.io/name=${releaseName},` +
-          `app.kubernetes.io/component=${ROUTING_MANIFEST_SNAPSHOT_COMPONENT}`,
-        "-o",
-        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (snapshots.exitCode === 0) {
-      for (const cmName of snapshots.stdout.trim().split("\n")) {
-        if (
-          !cmName ||
-          keepSnapshots.has(cmName) ||
-          !displaced ||
-          cmName !== routingManifestSnapshotName(releaseName, displaced)
-        )
-          continue;
-        console.log(`  → Deleting old routing-manifest snapshot: ${cmName}`);
-        await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
-          timeoutMs: EXEC_TIMEOUTS.kubectl,
-        });
+    if (referencedConfigMaps === null) {
+      console.warn(
+        `  ! Could not read which ConfigMaps the release's Deployments mount ` +
+          `(kubectl exit ${allDeploys.exitCode}) — skipping routing-manifest snapshot prune. ` +
+          `Old snapshots stay until the next successful deploy.`,
+      );
+    } else {
+      const snapshots = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "configmaps",
+          "-n",
+          namespace,
+          "-l",
+          `app.kubernetes.io/name=${releaseName},` +
+            `app.kubernetes.io/component=${ROUTING_MANIFEST_SNAPSHOT_COMPONENT}`,
+          "-o",
+          'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (snapshots.exitCode === 0) {
+        for (const cmName of snapshots.stdout.trim().split("\n")) {
+          if (
+            !cmName ||
+            keepSnapshots.has(cmName) ||
+            referencedConfigMaps.has(cmName) ||
+            !displaced ||
+            cmName !== routingManifestSnapshotName(releaseName, displaced)
+          )
+            continue;
+          console.log(`  → Deleting old routing-manifest snapshot: ${cmName}`);
+          await execCapture("kubectl", ["delete", "configmap", cmName, "-n", namespace], {
+            timeoutMs: EXEC_TIMEOUTS.kubectl,
+          });
+        }
       }
     }
 
@@ -638,6 +690,7 @@ export async function gcSupersededResources(opts: {
         if (
           !cmName ||
           keepEmitMeta.has(cmName) ||
+          referencedConfigMaps?.has(cmName) ||
           !displaced ||
           cmName !== emitMetadataConfigMapName(releaseName, displaced)
         )

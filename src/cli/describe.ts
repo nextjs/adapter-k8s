@@ -4,7 +4,11 @@ import path from "node:path";
 import boxen from "boxen";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
-import { resolveK8sNamespace, sanitizeK8sName } from "../emit/templates/utils.js";
+import {
+  defaultGkeClusterName,
+  resolveK8sNamespace,
+  sanitizeK8sName,
+} from "../emit/templates/utils.js";
 import {
   assertSafeInfrastructure,
   infrastructurePath,
@@ -76,7 +80,7 @@ export async function runDescribe(options: {
         "container",
         "clusters",
         "get-credentials",
-        `${releaseName}-cluster`,
+        defaultGkeClusterName(releaseName),
         "--region",
         infra.region,
         "--project",

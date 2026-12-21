@@ -18,8 +18,15 @@ export function normalizeNextDistDir(value: unknown): string {
     throw new Error(`Next distDir must be project-relative, got ${JSON.stringify(raw)}`);
   }
   const posix = raw.split(path.win32.sep).join(path.posix.sep);
-  const normalized = path.posix.normalize(posix);
-  if (normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+  // Strip trailing slashes after normalization: path.posix.normalize("./") returns "./",
+  // which would otherwise bypass the "." check and resolve to the project root itself.
+  const normalized = path.posix.normalize(posix).replace(/\/+$/, "");
+  if (
+    normalized === "" ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../")
+  ) {
     throw new Error(`Next distDir must stay inside the project, got ${JSON.stringify(raw)}`);
   }
   return normalized;
@@ -32,7 +39,7 @@ export function resolveNextDistDir(
   const relative = normalizeNextDistDir(value);
   const absolute = path.resolve(projectDir, ...relative.split("/"));
   const root = path.resolve(projectDir);
-  if (absolute !== root && !absolute.startsWith(root + path.sep)) {
+  if (!absolute.startsWith(root + path.sep)) {
     throw new Error(`Next distDir must stay inside the project, got ${JSON.stringify(value)}`);
   }
   return { relative, absolute };

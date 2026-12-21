@@ -341,7 +341,10 @@ export function createHandlerLoader(
     | typeof import("next/dist/server/lib/route-cache-key.js").getRouteCacheKey
     | undefined;
   const moduleCache = new Map<string, Promise<LoadedModule>>();
-  const handlerCache = new Map<string, Promise<ArtifactRouteHandler>>();
+  const handlerCache = new Map<
+    string,
+    { promise: Promise<ArtifactRouteHandler>; modulePromise: Promise<LoadedModule> }
+  >();
 
   function loadModuleForOutput(outputId: string): Promise<LoadedModule> {
     const output = manifest.outputs[outputId];
@@ -379,8 +382,16 @@ export function createHandlerLoader(
       return resolved;
     });
     // A transient import failure must not poison either transport for the life of the pod.
+    // Evict dependent handlerCache entries in the same rejection reaction as moduleCache so a
+    // concurrent `loadUpgrade()` caller that catches this rejection and immediately retries
+    // `load()` cannot observe a stale rejected handler promise before its own `.catch()` runs.
     promise.catch(() => {
-      if (moduleCache.get(moduleKey) === promise) moduleCache.delete(moduleKey);
+      if (moduleCache.get(moduleKey) === promise) {
+        moduleCache.delete(moduleKey);
+        for (const [id, entry] of handlerCache) {
+          if (entry.modulePromise === promise) handlerCache.delete(id);
+        }
+      }
     });
     moduleCache.set(moduleKey, promise);
     return promise;
@@ -405,14 +416,15 @@ export function createHandlerLoader(
 
     async load(outputId: string): Promise<ArtifactRouteHandler> {
       const cached = handlerCache.get(outputId);
-      if (cached) return cached;
+      if (cached) return cached.promise;
 
       const output = manifest.outputs[outputId];
       if (!output) {
         throw new Error(`Unknown output ID: ${outputId} for pool ${manifest.poolName}`);
       }
 
-      const promise = loadModuleForOutput(outputId).then((resolved): ArtifactRouteHandler => {
+      const modulePromise = loadModuleForOutput(outputId);
+      const promise = modulePromise.then((resolved): ArtifactRouteHandler => {
         try {
           // The route's own pathname keys the _ENTRIES fallback — the registry is
           // process-global, so a pool with several edge routes must select by key.
@@ -426,10 +438,11 @@ export function createHandlerLoader(
       });
       // Handler-shape failures are retryable too. The module stays imported, but a later call can
       // observe a generated registry entry that completed initialization in the meantime.
+      const entry = { promise, modulePromise };
       promise.catch(() => {
-        if (handlerCache.get(outputId) === promise) handlerCache.delete(outputId);
+        if (handlerCache.get(outputId) === entry) handlerCache.delete(outputId);
       });
-      handlerCache.set(outputId, promise);
+      handlerCache.set(outputId, entry);
       return promise;
     },
 

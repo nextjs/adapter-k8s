@@ -7,6 +7,7 @@ import {
   assertSafeHostname,
   assertSafeKubernetesObjectName,
   assertSafePoolName,
+  formatYaml11Key,
 } from "./utils.js";
 
 /**
@@ -152,7 +153,7 @@ export function renderHTTPRoute({
           extensionRef:
             group: networking.gke.io
             kind: GCPHTTPFilter
-            name: ${cdnFilterName}
+            name: ${formatYaml11Key(cdnFilterName)}
         - type: ResponseHeaderModifier
           responseHeaderModifier:
             set:
@@ -275,7 +276,7 @@ export function renderHTTPRoute({
               # apiserver then rejects the chart (HTTPHeaderMatch.value is a string).
               value: "${poolName}"${requestTimeoutYaml}
       backendRefs:
-        - name: ${backendName}
+        - name: ${formatYaml11Key(backendName)}
           port: 3000${filtersYaml}`;
   });
 
@@ -296,7 +297,7 @@ export function renderHTTPRoute({
         - path: { type: ${rule.matchType}, value: "${encodeGatewayPath(rule.path)}" }
 ${requestTimeoutYaml}
       backendRefs:
-        - name: ${backendName}
+        - name: ${formatYaml11Key(backendName)}
           port: 3000${filtersYaml}`;
   });
 
@@ -306,7 +307,7 @@ ${requestTimeoutYaml}
         - path: { type: ${catchAllRule.matchType}, value: "${encodeGatewayPath(catchAllRule.path)}" }
 ${requestTimeoutYaml}
       backendRefs:
-        - name: ${backendName}
+        - name: ${formatYaml11Key(backendName)}
           port: 3000${filtersYaml}`;
   })();
 

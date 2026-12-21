@@ -131,7 +131,7 @@ The adapter provisions Memorystore instances with AUTH and TLS (`SERVER_AUTHENTI
 Additional cache rules:
 
 - **Never commit a cache password.** `adapter.config.mjs` is normally committed; use managed provisioning or `password: process.env.VALKEY_PASSWORD`. Generated files under `.k8s-adapter/` are gitignored and mode `0600`.
-- **One instance per application.** Keys are namespaced by build ID, which is not a security boundary. Do not share a Valkey/Redis instance across unrelated tenants.
+- **One instance, one tenant.** Rendered entries are scoped by build, and tag invalidations span builds of one release in a namespace. Neither prefix is a security boundary—do not share a Valkey/Redis instance across unrelated tenants.
 
 ## Cloud IAM: two identities, split by pod-assumability
 

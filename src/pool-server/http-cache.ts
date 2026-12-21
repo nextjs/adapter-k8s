@@ -9,19 +9,72 @@ import { createReadStream } from "node:fs";
 export const STATIC_STREAM_THRESHOLD_BYTES = 512 * 1024;
 
 export function staticAssetEtag(content: Buffer): string {
-  // Strong content identity lets mutable static artifacts such as generated service workers use
-  // `max-age=0, must-revalidate` without downloading an unchanged body on every update check.
-  // Do not derive this from mtime: staged image layers can change timestamps without changing the
-  // asset, while the bytes are the cache validator shared by every pool replica.
-  return `"${createHash("sha1").update(content).digest("base64url")}"`;
+  // Weak content-derived identity (`W/"..."`, matching `next start`'s `serve-static.ts`) lets
+  // mutable static artifacts such as generated service workers use `max-age=0, must-revalidate`
+  // without downloading an unchanged body on every update check. Emit a weak ETag because
+  // Envoy's compression sidecar strips strong ETags per RFC 9110 §8.8.3.3 when compressing
+  // responses while preserving weak ETags (`W/"..."`), so strong ETags broke `304 Not Modified`
+  // revalidation on compressed mutable assets (`sw.js`, `public/` JS/CSS/SVG/JSON/HTML).
+  // `ifNoneMatchMatches` performs RFC 9110 §13.1.2 weak comparison. Do not derive this from
+  // mtime: staged image layers can change timestamps without changing the asset, while the bytes
+  // are the cache validator shared by every pool replica.
+  return `W/"${createHash("sha1").update(content).digest("base64url")}"`;
 }
 
+/**
+ * Weak comparison for RFC 9110 §13.1.2 `If-None-Match` (`"*"` or a comma-delimited list of
+ * entity-tags `[W/]"..."`). Commas are legal characters inside an opaque-tag, so splitting on
+ * `,` without quote awareness would let `"a,*,b"` falsely match `*` (spurious 304). `W/*` is
+ * likewise invalid and never matches.
+ */
 export function ifNoneMatchMatches(value: string | undefined, etag: string): boolean {
   if (!value) return false;
-  return value.split(",").some((candidate) => {
-    const normalized = candidate.trim().replace(/^W\//, "");
-    return normalized === "*" || normalized === etag;
-  });
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+
+  const targetOpaque = etag.replace(/^W\//, "");
+  let i = 0;
+  while (i < trimmed.length) {
+    while (
+      i < trimmed.length &&
+      (trimmed[i] === " " || trimmed[i] === "\t" || trimmed[i] === ",")
+    ) {
+      i++;
+    }
+    if (i >= trimmed.length) break;
+
+    if (trimmed.startsWith("W/", i)) i += 2;
+    if (trimmed[i] !== '"') {
+      // Unquoted or malformed member (e.g. `W/*` or bare token): skip to next comma.
+      const nextComma = trimmed.indexOf(",", i);
+      if (nextComma === -1) break;
+      i = nextComma + 1;
+      continue;
+    }
+
+    const start = i;
+    i++;
+    // RFC 9110 §8.8.3: `opaque-tag = DQUOTE *etagc DQUOTE` where `\` (%x5C) is an ordinary
+    // literal character with no quoted-pair escaping. Treating `\"` as an escaped quote
+    // swallows the closing DQUOTE of a valid tag ending in `\` and breaks parsing of the
+    // remaining list members.
+    const end = trimmed.indexOf('"', i);
+    if (end === -1) break; // unterminated quoted entity-tag
+    const candidate = trimmed.slice(start, end + 1);
+    i = end + 1;
+    while (i < trimmed.length && (trimmed[i] === " " || trimmed[i] === "\t")) i++;
+    if (i < trimmed.length && trimmed[i] !== ",") {
+      // Trailing garbage after closing quote: skip to next comma rather than matching.
+      const nextComma = trimmed.indexOf(",", i);
+      if (nextComma === -1) break;
+      i = nextComma + 1;
+      continue;
+    }
+    if (candidate === targetOpaque) return true;
+    if (i < trimmed.length && trimmed[i] === ",") i++;
+  }
+  return false;
 }
 
 /**
@@ -128,7 +181,7 @@ function hashFileWithAdmission(filePath: string): Promise<string> {
         const stream = createReadStream(filePath);
         stream.on("data", (chunk: Buffer) => hash.update(chunk));
         stream.once("error", (error) => settle(error));
-        stream.once("end", () => settle(null, `"${hash.digest("base64url")}"`));
+        stream.once("end", () => settle(null, `W/"${hash.digest("base64url")}"`));
       } catch (error) {
         settle(error instanceof Error ? error : new Error(String(error)));
       }
@@ -140,12 +193,12 @@ function hashFileWithAdmission(filePath: string): Promise<string> {
 }
 
 /**
- * The manifest dispatch path needs the same strong, per-file ETag without first allocating the
- * whole asset or synchronously hashing it on the event loop. Hash one bounded stream, share that
- * work across concurrent first requests, then reuse the digest for the process lifetime. Distinct
- * cold assets are bounded too: at most four descriptors/hash streams run and at most 64 unique
- * hashes may be active or queued. Beyond that, return null so dispatch can safely serve without
- * a validator instead of turning an asset fan-out into descriptor/memory exhaustion.
+ * The manifest dispatch path needs the same weak, content-derived per-file ETag without first
+ * allocating the whole asset or synchronously hashing it on the event loop. Hash one bounded
+ * stream, share that work across concurrent first requests, then reuse the digest for the process
+ * lifetime. Distinct cold assets are bounded too: at most four descriptors/hash streams run and at
+ * most 64 unique hashes may be active or queued. Beyond that, return null so dispatch can safely
+ * serve without a validator instead of turning an asset fan-out into descriptor/memory exhaustion.
  */
 export async function staticAssetEtagForFileAsync(
   filePath: string,

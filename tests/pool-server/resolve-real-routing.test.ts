@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { extractRouteParams } from "../../src/pool-server/dispatch.js";
 import { createLocalResolver } from "../../src/pool-server/resolve.js";
+import {
+  computeRewriteSignalHeaders,
+  filterInternalQuery,
+  routingPathnames,
+  sanitizeRouteMatches,
+} from "../../src/routing-common.js";
 import { createRequestHandler } from "../../src/routing-service/handler.js";
 import type { RoutingManifest } from "../../src/types.js";
 
@@ -676,4 +682,159 @@ describe("Next 16.5 collapsed routes with real @next/routing", () => {
       expect(matched?.header.value).toBe(page + suffix);
     },
   );
+
+  it("matches static routes with trailingSlash: true so onMatch emits x-nextjs-deployment-id on both tiers", async () => {
+    const pathnames = [
+      "/",
+      "/parallel-scroll/nav",
+      "/parallel-scroll/nav.rsc",
+      "/intercepting-siblings/(.)modal",
+      "/favicon.ico",
+      "/_next/static/chunks/app.js",
+    ];
+    const rp = routingPathnames(pathnames, true);
+    expect(rp.paths).toContain("/parallel-scroll/nav/");
+    expect(rp.output("/parallel-scroll/nav/")).toBe("/parallel-scroll/nav");
+    expect(rp.paths).toContain("/intercepting-siblings/(.)modal/");
+    expect(rp.output("/intercepting-siblings/(.)modal/")).toBe("/intercepting-siblings/(.)modal");
+    expect(rp.paths).not.toContain("/parallel-scroll/nav.rsc/");
+    expect(rp.paths).not.toContain("/favicon.ico/");
+    expect(rp.paths).not.toContain("/_next/static/chunks/app.js/");
+
+    const app: RoutingManifest = {
+      ...manifest,
+      trailingSlash: true,
+      pathnames,
+      poolAssignments: Object.fromEntries(pathnames.map((p) => [p, "default"])),
+      routeGraph: {
+        ...manifest.routeGraph,
+        rsc,
+        onMatch: [
+          {
+            sourceRegex: "^/.*$",
+            headers: { "x-nextjs-deployment-id": "dpl_test_123" },
+          },
+        ],
+      },
+    };
+
+    // Phase 1: createLocalResolver
+    const local = await createLocalResolver(app).resolve(
+      new URL("http://localhost/parallel-scroll/nav/?_rsc=abc123"),
+      new Headers({ rsc: "1" }),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(local).toMatchObject({
+      kind: "route",
+      matchedPathname: "/parallel-scroll/nav.rsc",
+    });
+    expect(local.kind === "route" && local.resolvedHeaders?.get("x-nextjs-deployment-id")).toBe(
+      "dpl_test_123",
+    );
+
+    // Phase 2: routing-service ext_proc handler
+    const response = await createRequestHandler(
+      app,
+      null,
+    )([
+      { key: ":path", value: "/parallel-scroll/nav/?_rsc=abc123" },
+      { key: ":method", value: "GET" },
+      { key: ":scheme", value: "http" },
+      { key: ":authority", value: "localhost" },
+      { key: "rsc", value: "1" },
+    ]);
+    const setHeaders = response.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
+    const byKey = Object.fromEntries(setHeaders.map(({ header }) => [header.key, header.value]));
+    expect(byKey["x-matched-pathname"]).toBe("/parallel-scroll/nav.rsc");
+    const resolvedHeaders = JSON.parse(byKey["x-resolved-headers"] ?? "{}") as Record<
+      string,
+      string | string[]
+    >;
+    expect(resolvedHeaders["x-nextjs-deployment-id"]).toBe("dpl_test_123");
+  });
+
+  it("strips nxtI* interception capture params from internal queries and extracts params from nxtI<name>", async () => {
+    expect(
+      filterInternalQuery({
+        nxtIid: "1",
+        nxtPslug: "hello",
+        unmatched: "$nxtIopt",
+        _rsc: "abc",
+        keep: "yes",
+      }),
+    ).toEqual({ keep: "yes" });
+
+    expect(
+      sanitizeRouteMatches({
+        nxtIid: "1",
+        nxtIopt: "$nxtIopt",
+        "2": "$nxtIopt",
+      }),
+    ).toEqual({ nxtIid: "1" });
+
+    expect(extractRouteParams("/intercepting/(.)[id]", { nxtIid: "42" })).toEqual({ id: "42" });
+    expect(extractRouteParams("/intercepting/(.)[id]", { nxtIid: "$nxtIid" })).toBeUndefined();
+
+    // computeRewriteSignalHeaders must not emit x-nextjs-rewritten-query for nxtIid=1.
+    const signal = computeRewriteSignalHeaders({
+      originalUrl: new URL("http://localhost/intercepting/1/"),
+      addedLocale: null,
+      isRscRequest: true,
+      invocationTarget: { pathname: "/intercepting/1/" },
+      invocationQuery: filterInternalQuery({ nxtIid: "1" }),
+    });
+    expect(signal).toEqual({});
+
+    // End-to-end through real @next/routing interception rewrite on both tiers.
+    const interceptedPage = "/intercepting/(.)[id]";
+    const pathnames = [interceptedPage, `${interceptedPage}.rsc`, "/intercepting/[id]"];
+    const app: RoutingManifest = {
+      ...manifest,
+      trailingSlash: true,
+      pathnames,
+      poolAssignments: Object.fromEntries(pathnames.map((p) => [p, "default"])),
+      routeGraph: {
+        ...manifest.routeGraph,
+        rsc,
+        beforeFiles: [
+          {
+            sourceRegex: "^/intercepting/(?<nxtIid>[^/]+?)(?:/)?$",
+            destination: `${interceptedPage}?nxtIid=$nxtIid`,
+            has: [{ type: "header", key: "next-url", value: "^/intercepting/?$" }],
+          },
+        ],
+      },
+    };
+
+    const local = await createLocalResolver(app).resolve(
+      new URL("http://localhost/intercepting/1/"),
+      new Headers({ rsc: "1", "next-url": "/intercepting/" }),
+      "GET",
+      new ReadableStream<Uint8Array>(),
+    );
+    expect(local.kind).toBe("route");
+    if (local.kind === "route") {
+      expect(local.resolvedHeaders?.get("x-nextjs-rewritten-query")).toBeNull();
+    }
+
+    const response = await createRequestHandler(
+      app,
+      null,
+    )([
+      { key: ":path", value: "/intercepting/1/" },
+      { key: ":method", value: "GET" },
+      { key: ":scheme", value: "http" },
+      { key: ":authority", value: "localhost" },
+      { key: "rsc", value: "1" },
+      { key: "next-url", value: "/intercepting/" },
+    ]);
+    const setHeaders = response.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
+    const byKey = Object.fromEntries(setHeaders.map(({ header }) => [header.key, header.value]));
+    const resolvedHeaders = JSON.parse(byKey["x-resolved-headers"] ?? "{}") as Record<
+      string,
+      string | string[]
+    >;
+    expect(resolvedHeaders["x-nextjs-rewritten-query"]).toBeUndefined();
+  });
 });

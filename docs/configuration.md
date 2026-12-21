@@ -79,7 +79,7 @@ cache: {
 },
 ```
 
-- Managed Memorystore instances enable AUTH and TLS by default and connect over `rediss://` via a generated Secret. Do not share one cache instance across unrelated tenants. See [SECURITY.md](../SECURITY.md#cache-security) for the `auth` tri-state.
+- Managed Memorystore instances enable AUTH and TLS by default and connect over `rediss://` via a generated Secret. Do not share one cache instance across unrelated tenants—key prefixes provide no access control. See [SECURITY.md](../SECURITY.md#cache-security) for the `auth` tri-state.
 - Never commit a literal `cache.password` in `adapter.config.mjs`; source it from the deploy environment.
 - Cross-replica PPR-shell and ISR revalidation requires Node middleware (`proxy.ts`). Apps using edge `middleware.ts` retain shared `use cache` but fall back to per-replica shell/ISR revalidation.
 - Store failures degrade to cache misses rather than taking the application down.
@@ -90,9 +90,45 @@ Managed cache provisioning is currently provided only by `gkeCluster()` (and leg
 
 **Instance reuse and coordination:** An existing Memorystore instance is reused only when size, tier, VPC network, connect mode, and AUTH/TLS settings match. Before creation, `deploy` records a cluster claim in `<release>-cache-identity` (serializing concurrent CI runs) and a local pending marker (so `destroy` remains recoverable on timeout). Do not hand-edit partial cache coordinates in `infrastructure.json`. Changing the managed-cache project or region in place is rejected; destroy and recreate explicitly.
 
-### Dragonfly (verified)
+### Cache tags across deployments
 
-[Dragonfly](https://www.dragonflydb.io/) works as a `valkey`/`redis` backend (verified live on v1.40.1 across `GET`/`SET EX`/`SET NX EX`, hashes, `MULTI`/`EXEC`, binary payloads up to the 16 MiB cap, the tag-manifest Lua script with `TIME` and `cjson`, 1-year TTLs, and `requirepass` AUTH).
+Pool pods share tag invalidations across builds that use the same Kubernetes namespace,
+Helm release name and Valkey database. Cached page bodies and `use cache` values stay
+private to each build. For example, if the active build expires a product tag, rolling
+back to the previous build requires that build to regenerate the tagged page. A mutation
+handled by a retained build also invalidates the active build's tag. Use consistent tags
+for shared data across versions.
+
+The handlers use a release-wide counter to order writes and invalidations even when
+they share a millisecond. If the counter changes during a prepared pool request, the
+request can still return its result, but Valkey rejects its late cache writes. This
+can also cause a cache miss when the changed tag was unrelated to the request.
+
+Both builds must run the updated cache handlers and chart. The first upgrade starts with
+cold runtime entries. An older rollback image still uses its own tag history. Changing
+the cache endpoint or the release identity also separates invalidations. Independent
+clusters sharing a database should use distinct namespace and release combinations.
+
+The shared tag history uses a 30-day retention window. Once a tagged build artifact
+reaches that age, the pool withholds it even if the tag history is empty. The age
+comes from the routing manifest's build timestamp (`builtAt`, derived from
+`SOURCE_DATE_EPOCH` when set or `<distDir>/BUILD_ID` mtime, with a 60-second tolerance
+for build-host clock skew; when no manifest timestamp is passed to the incremental cache
+handler, it falls back to the seed file's mtime). A missing, far-future, or >30-day-old
+`SOURCE_DATE_EPOCH` build timestamp also withholds tagged build artifacts immediately.
+Runtime entries remain usable. A route that cannot regenerate, including
+some handlerless or `dynamicParams: false` routes, can return 404 or 500 until a new
+build replaces its aged artifact. Deploy a fresh build within 30 days for such routes.
+Losing Valkey data before that age still loses invalidation history and requires a
+rebuild to restore freshness guarantees.
+
+Within the window a matching event can also suppress a newer build's baked page,
+since the build machine and Valkey clocks may differ. Runtime entries use Valkey time. The expiry index requires
+`ZADD`, `ZRANGEBYSCORE`, `ZREM` and `HDEL` in the tag update script.
+
+### Dragonfly
+
+[Dragonfly](https://www.dragonflydb.io/) works as a `valkey`/`redis` backend (verified live on v1.40.1 before the release-wide expiry index was added, covering `GET`/`SET EX`/`SET NX EX`, hashes, `MULTI`/`EXEC`, binary payloads up to the 16 MiB cap, the tag-manifest Lua script with `TIME` and `cjson`, 1-year TTLs, and `requirepass` AUTH).
 
 Operational notes:
 

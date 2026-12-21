@@ -430,6 +430,73 @@ describe("mergeResolvedHeadersIntoHeadersArg", () => {
       "theme=dark; Path=/",
     ]);
   });
+
+  it("combines proxy Link headers with handler preload Link headers across object, tuple, flat, and staged forms without mutating cached values", () => {
+    const proxyLink =
+      '</en>; rel="alternate"; hreflang="en", </ru>; rel="alternate"; hreflang="ru"';
+    const preloadLink = '</_next/static/media/font.woff2>; rel=preload; as="font"';
+    const resolvedHeaders = new Headers({
+      link: proxyLink,
+      "cache-control": "private",
+    });
+
+    // Object form (case-variant Link key, plus non-Link header still replaced)
+    const objOut = mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, {
+      Link: preloadLink,
+      "Cache-Control": "public, max-age=60",
+    }) as Record<string, string | string[]>;
+    expect(objOut["link"]).toEqual([proxyLink, preloadLink]);
+    expect(objOut["Link"]).toBeUndefined();
+    expect(objOut["cache-control"]).toBe("private");
+
+    // Repeated calls do not duplicate proxy Link entries
+    const cachedHandlerLinks = [preloadLink];
+    const objOut2 = mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, {
+      link: cachedHandlerLinks,
+    }) as Record<string, string | string[]>;
+    expect(objOut2["link"]).toEqual([proxyLink, preloadLink]);
+    expect(cachedHandlerLinks).toEqual([preloadLink]);
+
+    // Tuple-array form
+    const tupleOut = mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, [
+      ["Link", preloadLink],
+      ["content-type", "text/html"],
+    ]) as [string, string][];
+    expect(tupleOut.filter(([n]) => n.toLowerCase() === "link").map(([, v]) => v)).toEqual([
+      proxyLink,
+      preloadLink,
+    ]);
+
+    // Flat-array form
+    const flatOut = mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, [
+      "Link",
+      preloadLink,
+      "content-type",
+      "text/html",
+    ]) as [string, string][];
+    expect(flatOut.filter(([n]) => n.toLowerCase() === "link").map(([, v]) => v)).toEqual([
+      proxyLink,
+      preloadLink,
+    ]);
+
+    // Staged Link via res.setHeader("link", ...) before writeHead(200, obj)
+    let written: unknown;
+    const res = {
+      getHeader(name: string) {
+        return name.toLowerCase() === "link" ? preloadLink : undefined;
+      },
+      writeHead(_status: number, headers: unknown) {
+        written = headers;
+        return res;
+      },
+    } as unknown as ServerResponse;
+    installResolvedResponseHeaders(res, resolvedHeaders);
+    res.writeHead(200, { "content-type": "text/html" });
+    expect((written as Record<string, string | string[]>)["link"]).toEqual([
+      proxyLink,
+      preloadLink,
+    ]);
+  });
 });
 
 describe("applyMiddlewareRequestHeaders", () => {

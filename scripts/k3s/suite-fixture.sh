@@ -78,11 +78,19 @@ cleanup)
   ns=$(cat "$marker")
   owned || exit 0
   trap 'release' EXIT
-  # A setup-only test may issue no requests. Probe the routed listener once
-  # after its readiness snapshot and check both native processing and TLS.
-  if [[ ${NEXT_TEST_DEPLOY_URL:-} =~ ^http://localhost:([0-9]{1,5})/?$ ]] &&
-     curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:${BASH_REMATCH[1]}/healthz" >/dev/null &&
-     cluster -n "$ns" exec pool -c runtime -- node /config/stats.cjs helm; then
+  # Check ext_proc + TLS stats first. A suite that already drove verified
+  # traffic (even if it crashed its own pool pods afterward) passes without
+  # needing a /healthz nudge. Only probe /healthz when Envoy saw 0 new
+  # messages since readiness (setup-only suites, exit code 3 from stats.cjs).
+  stats_rc=0
+  cluster -n "$ns" exec pool -c runtime -- node /config/stats.cjs helm || stats_rc=$?
+  if [[ $stats_rc -eq 3 ]] &&
+     [[ ${NEXT_TEST_DEPLOY_URL:-} =~ ^http://localhost:([0-9]{1,5})/?$ ]] &&
+     curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:${BASH_REMATCH[1]}/healthz" >/dev/null; then
+    stats_rc=0
+    cluster -n "$ns" exec pool -c runtime -- node /config/stats.cjs helm || stats_rc=$?
+  fi
+  if [[ $stats_rc -eq 0 ]]; then
     echo "$ns" >> "$dir/verified"
   else
     # Upstream logs and ignores cleanup hook failures. Propagate independently.

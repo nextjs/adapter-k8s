@@ -945,7 +945,7 @@ describe("build-seed fallback: an empty Valkey behaves like next start's warm fi
       client,
       buildId: "fetch-current-seed",
       now: () => now,
-      seedLookup: vi.fn().mockResolvedValue(seed),
+      seedLookup: vi.fn().mockResolvedValue({ ...seed, lastModified: now - 1000 }),
     });
     await h.revalidateTag("test", { expire: 3600 });
 
@@ -956,6 +956,45 @@ describe("build-seed fallback: an empty Valkey behaves like next start's warm fi
     });
     expect(got).not.toBeNull();
     expect((now - got!.lastModified!) / 1000).toBeGreaterThan(currentRevalidate);
+  });
+
+  it("uses manifest seedBuiltAt over zeroed container mtimes for tagged build seeds", async () => {
+    const client = new FakeValkeyClient();
+    const now = 1_800_000_000_000;
+    const clampedSeed = {
+      value: appPageEntry("reproducible-image-page", "product"),
+      tags: ["product"],
+      // Reproducible container builders (Kaniko --reproducible, BuildKit rewrite-timestamp)
+      // clamp layer file mtimes to epoch 0.
+      lastModified: 0,
+    };
+
+    const freshHandler = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "repro-fresh",
+      now: () => now,
+      seedBuiltAt: new Date(now - 5_000).toISOString(),
+      seedLookup: vi.fn().mockResolvedValue(clampedSeed),
+    });
+    expect(await freshHandler.getSeed("/p", { kind: "APP_PAGE" })).not.toBeNull();
+
+    const agedHandler = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "repro-aged",
+      now: () => now,
+      seedBuiltAt: new Date(now - 31 * 24 * 60 * 60 * 1000).toISOString(),
+      seedLookup: vi.fn().mockResolvedValue({ ...clampedSeed, lastModified: now }),
+    });
+    expect(await agedHandler.getSeed("/p", { kind: "APP_PAGE" })).toBeNull();
+
+    const missingBuiltAtHandler = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "repro-missing",
+      now: () => now,
+      seedBuiltAt: "",
+      seedLookup: vi.fn().mockResolvedValue({ ...clampedSeed, lastModified: now }),
+    });
+    expect(await missingBuiltAtHandler.getSeed("/p", { kind: "APP_PAGE" })).toBeNull();
   });
 
   it("keeps SWR for a stored stale FETCH whose lifetime fits before the current epoch", async () => {
@@ -1331,5 +1370,57 @@ describe("Wave 3 incremental-cache hardening", () => {
       if (prev === undefined) delete process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES;
       else process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES = prev;
     }
+  });
+
+  it("forwards cacheControl from build-seed fallback on non-FETCH hits and omits it on FETCH hits", async () => {
+    const client = new FakeValkeyClient();
+    const pageSeed = {
+      lastModified: 900_000,
+      tags: ["_N_T_/static"],
+      cacheControl: { revalidate: 60, expire: 3600 },
+      value: appPageEntry("seeded-page"),
+    };
+    const fetchSeed = {
+      lastModified: 900_000,
+      tags: ["api"],
+      cacheControl: { revalidate: 60, expire: 3600 },
+      value: {
+        kind: "FETCH",
+        data: { headers: {}, body: "ok", status: 200, url: "https://example.test" },
+        revalidate: 60,
+        tags: ["api"],
+      },
+    };
+    const h = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "seed-cc",
+      now: () => 1_000_000,
+      seedLookup: vi.fn(async (_key, ctx) => (ctx?.kind === "FETCH" ? fetchSeed : pageSeed)),
+    });
+
+    const pageRes = await h.get(
+      "/route-cache/APP_PAGE/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/$/static",
+      { kind: "APP_PAGE", isFallback: false },
+    );
+    expect(pageRes).not.toBeNull();
+    expect(pageRes!.cacheControl).toEqual({ revalidate: 60, expire: 3600 });
+    expect(pageRes!.lastModified).toBe(900_000);
+
+    // Soft-stale tag on a non-FETCH seed uses seed.cacheControl.revalidate for SWR shifting
+    // rather than collapsing to blocking -1.
+    await h.revalidateTag("_N_T_/static", { expire: 3600 });
+    const stalePageRes = await h.get(
+      "/route-cache/APP_PAGE/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/$/static",
+      { kind: "APP_PAGE", isFallback: false },
+    );
+    expect(stalePageRes).not.toBeNull();
+    expect(stalePageRes!.cacheControl).toEqual({ revalidate: 60, expire: 3600 });
+    expect(stalePageRes!.lastModified).toBeGreaterThan(-1);
+    expect(stalePageRes!.lastModified).toBeLessThan(1_000_000);
+
+    // FETCH hits must not attach page cacheControl.
+    const fetchRes = await h.get("fetch-hash-1", { kind: "FETCH", tags: ["api"] });
+    expect(fetchRes).not.toBeNull();
+    expect(fetchRes!.cacheControl).toBeUndefined();
   });
 });

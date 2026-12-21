@@ -48,11 +48,12 @@ export function parseEnvoyGatewayImageVersion(image: string): EnvoyGatewayVersio
     image.trim(),
   );
   if (!match) return null;
-  return {
+  const version = {
     major: Number(match[1]),
     minor: Number(match[2]),
     patch: Number(match[3]),
   };
+  return Object.values(version).every(Number.isSafeInteger) ? version : null;
 }
 
 function compare(a: EnvoyGatewayVersion, b: EnvoyGatewayVersion): number {

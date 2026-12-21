@@ -1,5 +1,6 @@
 import {
   context,
+  createContextKey,
   isSpanContextValid,
   metrics,
   propagation,
@@ -127,6 +128,54 @@ const traceHeaderGetter: TextMapGetter<TraceHeaderCarrier> = {
   keys: (carrier) => Object.keys(carrier),
   get: (carrier, key) => carrier[key.toLowerCase()],
 };
+
+// Canonical key defined by @opentelemetry/core (`suppressTracing`). `createContextKey` uses
+// `Symbol.for`, so suppression reaches @opentelemetry/instrumentation-http even when the app
+// registers its SDK through a separate physical copy of @opentelemetry/api than the one bundled
+// in this adapter.
+const SUPPRESS_TRACING_KEY = createContextKey("OpenTelemetry SDK Context Key SUPPRESS_TRACING");
+
+/** Run work with OpenTelemetry auto-instrumentation suppressed (e.g. internal loopback hops). */
+export function withSuppressedTracing<T>(run: () => T): T {
+  try {
+    return context.with(context.active().setValue(SUPPRESS_TRACING_KEY, true), run);
+  } catch {
+    return run();
+  }
+}
+
+/**
+ * Run work in an OTel context extracted strictly from wire headers (starting from ROOT_CONTEXT),
+ * without inheriting the adapter's outer `adapter-k8s.*.request` span.
+ *
+ * Next.js Node middleware/proxy (adapter.ts) creates its synthetic `Next.request` root span only
+ * when `!tracer.hasActiveSpanContext()`. Inheriting `adapter-k8s.pool.request` or
+ * `adapter-k8s.routing.request` suppressed `Next.request` on headerless requests; extracting
+ * directly from wire headers gives Node proxy parity with Edge middleware while still honoring
+ * incoming client `traceparent` headers.
+ */
+export function withWireTraceContext<T>(carrier: Headers | TraceHeaderCarrier, run: () => T): T {
+  let plainCarrier: TraceHeaderCarrier;
+  if (carrier instanceof Headers) {
+    plainCarrier = {};
+    for (const [key, value] of carrier.entries()) {
+      plainCarrier[key.toLowerCase()] = value;
+    }
+  } else {
+    plainCarrier = carrier;
+  }
+  let wireContext: Context;
+  try {
+    wireContext = propagation.extract(ROOT_CONTEXT, plainCarrier, traceHeaderGetter);
+  } catch {
+    wireContext = ROOT_CONTEXT;
+  }
+  try {
+    return context.with(wireContext, run);
+  } catch {
+    return run();
+  }
+}
 
 const traceHeaderSetter: TextMapSetter<Record<string, string>> = {
   set: (carrier, key, value) => {

@@ -262,9 +262,14 @@ export function proxyToPool(
 
     // Hop-by-hop headers (and anything the client's Connection header nominated) are
     // stripped before forwarding — they describe the client↔pool connection, and Node
-    // sets its own connection semantics on the outbound request.
+    // sets its own connection semantics on the outbound request. Always preserve the
+    // public Host header afterwards: a client sending `Connection: host` must not strip
+    // it, or computeDispatchProof signs `host` absent while Node's http.request injects
+    // `Host: <targetHost>:3000` on the wire — breaking HMAC verification and leaking the
+    // internal Kubernetes Service hostname to the receiving pool.
     const forwardHeaders: Record<string, string | string[] | undefined> = {
       ...stripRequestHopByHopHeaders(req.headers),
+      ...(req.headers.host !== undefined ? { host: req.headers.host } : {}),
     };
     // S15 (SECURITY). Strip the entire internal dispatch vocabulary and credentials from
     // `req.headers` BEFORE stamping what this hop actually asserts. `req.headers` was
