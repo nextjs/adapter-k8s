@@ -190,9 +190,15 @@ esac
       "bin/kubectl",
       `#!/bin/bash
 set -euo pipefail
+if [[ "$*" == "version --client" ]]; then
+  echo "Client Version: v1.33.0"
+  exit 0
+fi
 echo "\${KUBECONFIG:-<unset>} :: $*" >> "$KUBECTL_CALLS"
 case "$*" in
   "config current-context")
+    # Simulate gke-gcloud-auth-plugin writing a sibling OAuth token cache next to KUBECONFIG.
+    touch "$(dirname "\${KUBECONFIG:?}")/gke_gcloud_auth_plugin_cache"
     sed -n 's/^current-context: //p' "\${KUBECONFIG:?}"
     ;;
   *"get nodes"*)
@@ -279,7 +285,10 @@ if [[ "$FAULT" != lost ]]; then "$NEXT_TEST_CLEANUP_SCRIPT_PATH" || true; fi
     const suiteDirs = existsSync(reportsDir)
       ? readdirSync(reportsDir).map((name) => join(reportsDir, name))
       : [];
-    const kubeconfigsLeft = suiteDirs.filter((d) => existsSync(join(d, "kubeconfig")));
+    const kubeconfigsLeft = suiteDirs.filter(
+      (d) =>
+        existsSync(join(d, "kubeconfig")) || existsSync(join(d, "gke_gcloud_auth_plugin_cache")),
+    );
 
     return {
       result,

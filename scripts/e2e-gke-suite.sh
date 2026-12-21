@@ -413,6 +413,11 @@ fi
 
 # --- Subcommand: run ---
 require_tools "$GCLOUD_BIN" "$KUBECTL_BIN" helm openssl curl tar flock timeout node npm
+# Verify kubectl actually executes (catches broken version-manager shims before scaling GKE nodes).
+if ! "$KUBECTL_BIN" version --client >/dev/null 2>&1; then
+  echo "ERROR: '$KUBECTL_BIN version --client' failed. Set KUBECTL to a working kubectl binary." >&2
+  exit 1
+fi
 # shellcheck source=./e2e-run-tmpdir.sh
 source "$here/e2e-run-tmpdir.sh"
 
@@ -535,8 +540,9 @@ finish() {
         "--node-pool=$NODE_POOL" --num-nodes=0 --quiet || rc=1
     fi
   fi
-  # Never leave credentials/kubeconfig inside reports/ where CI archives artifacts.
-  rm -f "$SUITE_KUBECONFIG"
+  # Never leave credentials, kubeconfig, or gke-gcloud-auth-plugin OAuth token
+  # caches inside reports/ where CI archives artifacts.
+  rm -f "$SUITE_KUBECONFIG" "$K3S_SUITE_DIR"/gke_gcloud_auth_plugin_cache*
   exit "$rc"
 }
 trap finish EXIT
