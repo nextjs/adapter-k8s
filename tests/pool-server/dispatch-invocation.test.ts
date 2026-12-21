@@ -489,6 +489,7 @@ describe("shared use-cache preparation", () => {
         handlerLoader: handlerLoaderFor("/seed", vi.fn(), "APP_PAGE"),
         poolName: "ssr",
         buildId: "test123",
+        builtAt: new Date().toISOString(),
         staticAssets: [
           {
             pathname: "/seed",
@@ -2538,6 +2539,7 @@ describe("shared terminal shell revalidation (partialPrefetching=false)", () => 
         handlerLoader: handlerLoaderFor("/prefix/[one]/[two]", vi.fn(), "APP_PAGE"),
         poolName: "ssr",
         buildId: "test123",
+        builtAt: new Date().toISOString(),
         staticAssets: [],
         outputIds: ["/prefix/[one]/[two]"],
         pprRoutes: {
@@ -2613,6 +2615,7 @@ describe("shared terminal shell revalidation (partialPrefetching=false)", () => 
         handlerLoader: handlerLoaderFor("/prefix/[one]/[two]", vi.fn(), "APP_PAGE"),
         poolName: "ssr",
         buildId: "test123",
+        builtAt: new Date().toISOString(),
         staticAssets: [],
         outputIds: ["/prefix/[one]/[two]"],
         pprRoutes: {

@@ -30,6 +30,7 @@ import {
   type RscConfig,
 } from "../routing-common.js";
 import { nextCacheTags } from "../next-cache-tags.js";
+import { taggedSeedAgeExpired } from "./valkey-cache/seed-age.js";
 import { parseCacheControlDirectives } from "../cache-control.js";
 import { cdnCacheTag } from "../cdn-tags.js";
 import {
@@ -1344,8 +1345,9 @@ export function createDispatcher(options: DispatcherOptions) {
 
   // Anchor the ISR seed-freshness window to BUILD time, not pod start: a pod
   // (re)started long after the build must not re-serve a stale seed as "fresh" for
-  // another full revalidate window. Older manifests carry no builtAt — fall back to
-  // pod start (the previous behavior). A garbage timestamp parses to NaN → same fallback.
+  // another full revalidate window. Older manifests carry no builtAt — untagged ISR
+  // windows fall back to pod start via `deployedAt`, while tagged build seeds fail
+  // closed in `taggedSeedAgeExpired` because `builtAtMs` stays NaN.
   const builtAtMs = builtAt ? Date.parse(builtAt) : Number.NaN;
   const deployedAt = Number.isFinite(builtAtMs) ? builtAtMs : Date.now();
   // In-flight canonical regenerations, one per platform-cache key (bounded backstop — a
@@ -1855,8 +1857,11 @@ export function createDispatcher(options: DispatcherOptions) {
         // can recover (PPR shells especially must not be served incomplete by a
         // non-owning pool). Build assets and public/ files stay GET/HEAD-only too:
         // upstream 404s writes to them.
+        const seedTags = nextCacheTags(staticAsset?.headers);
+        const seedAgeExpired =
+          !!checkShellStale && taggedSeedAgeExpired(seedTags, builtAtMs, Date.now());
         const serveHandlerlessPrerender =
-          staticAsset?.prerender && !hasHandler && resolution.pool === poolName;
+          staticAsset?.prerender && !hasHandler && resolution.pool === poolName && !seedAgeExpired;
         // A concrete non-PPR prerender under a dynamic template is the initial response-cache
         // seed. Serve it while its build-time revalidate window is fresh; after expiry (or shared
         // tag invalidation), the handler regenerates and onCacheEntryV2 owns later completed
@@ -1867,9 +1872,13 @@ export function createDispatcher(options: DispatcherOptions) {
           (typeof seedRevalidate === "number" &&
             seedRevalidate > 0 &&
             Date.now() - deployedAt < seedRevalidate * 1000);
-        const seedTags = nextCacheTags(staticAsset?.headers);
-        let seedTagsStale = false;
-        if (seedWithinRevalidateWindow && checkShellStale && seedTags.length > 0) {
+        let seedTagsStale = seedAgeExpired;
+        if (
+          !seedTagsStale &&
+          seedWithinRevalidateWindow &&
+          checkShellStale &&
+          seedTags.length > 0
+        ) {
           await prepareUseCacheOnce();
           seedTagsStale = await checkShellStale(seedTags);
         }
@@ -1921,6 +1930,7 @@ export function createDispatcher(options: DispatcherOptions) {
           !FALLBACK_BLOCKING_BOT_UA_RE.test(req.headers["user-agent"] ?? "") &&
           !!staticAsset?.prerender &&
           !staticAsset.ppr &&
+          !seedAgeExpired &&
           /\[[^/]+\]/.test(staticAsset.pathname) &&
           handlerPathname === mp &&
           resolution.pool === poolName;
@@ -1929,19 +1939,20 @@ export function createDispatcher(options: DispatcherOptions) {
         // RSC requests can run, but a segment-prefetch request must still read its exact seeded
         // entry. Sending it to the parent with a document postponed token makes the app-page
         // entrypoint reject the request (404) and loses the Resume Data Cache payload.
-        const serveRscPrerenderVariant =
+        const isRscPrerenderVariant =
           isReadMethod &&
           isRSC &&
           !isPreviewRequest &&
           !!staticAsset?.prerender &&
           handlerPathname !== mp &&
           resolution.pool === poolName;
+        const serveRscPrerenderVariant = isRscPrerenderVariant && !seedAgeExpired;
         // Next specializes partial prefetches and unresolved root params on
         // demand. A generic /[lang]/... segment cannot stand in for /fr/...
         // Honor a current materialized segment below, but never replay the
         // original fallback indefinitely or race Next with a second fill.
         const nextOwnsVariant =
-          serveRscPrerenderVariant &&
+          isRscPrerenderVariant &&
           hasHandler &&
           (entrypointOwnsPprShell || incrementalCacheShared) &&
           (partialPrefetching ||
@@ -2028,10 +2039,19 @@ export function createDispatcher(options: DispatcherOptions) {
         // supersedes the build seed for document serves — the seed is the cold-start answer
         // only. Measured: revalidate-reason's res.revalidate() rendered 'on-demand' and
         // persisted the fresh page, but the seed rung kept serving the build artifact.
+        // Keep serving fresh runtime-stored documents even after `seedAgeExpired` withholds
+        // the baked build seed, while preserving Draft Mode bypass and pool-ownership guards.
+        const canServeStoredDocument =
+          serveConcretePrerenderSeed ||
+          serveHandlerlessPrerender ||
+          (seedAgeExpired &&
+            !isPreviewRequest &&
+            !(emulatePlatformCache && hasHandler) &&
+            resolution.pool === poolName);
         if (
           staticAsset?.prerender &&
           !staticAsset.ppr &&
-          (serveConcretePrerenderSeed || serveHandlerlessPrerender) &&
+          canServeStoredDocument &&
           platformCache?.readStored &&
           isReadMethod &&
           !isPagesDataRequest &&
@@ -2049,7 +2069,7 @@ export function createDispatcher(options: DispatcherOptions) {
             | { kind?: string; html?: unknown; headers?: Record<string, string>; status?: number }
             | undefined;
           if (
-            (stored?.isStale === true && !serveHandlerlessPrerender) ||
+            (stored?.isStale === true && hasHandler) ||
             (isHtmlLimitedBot && hasHandler && hasDeferredPreludeMetadata(sv?.headers))
           ) {
             // Stale stored entry (or one with deferred streaming metadata requested by an
@@ -2087,7 +2107,7 @@ export function createDispatcher(options: DispatcherOptions) {
         // without this segment) falls through to the seeded file unchanged.
         if (
           !nextOwnsVariant &&
-          serveRscPrerenderVariant &&
+          isRscPrerenderVariant &&
           staticAsset &&
           incrementalCacheShared &&
           platformCache?.readStored &&
@@ -3041,7 +3061,11 @@ export function createDispatcher(options: DispatcherOptions) {
               (shellRevalidate > 0 && Date.now() - deployedAt < shellRevalidate * 1000);
             const shellPath = path.resolve(process.cwd(), pprInfo.fallbackFilePath);
             const shellAvailable = existsSync(shellPath);
-            const shellUsable = !isServerAction && !shellStale && shellWithinWindow;
+            const shellAgeExpired =
+              !!checkShellStale &&
+              taggedSeedAgeExpired(shellCheckTags ?? [], builtAtMs, Date.now());
+            const shellUsable =
+              !isServerAction && !shellStale && !shellAgeExpired && shellWithinWindow;
 
             // MATERIALIZATION READ: the platform cache (Valkey classic handler; get() owns
             // tag staleness and falls back to the build seed) is the authority when wired.

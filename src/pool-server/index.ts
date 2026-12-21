@@ -653,6 +653,14 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // tag manifest, and seed semantics — Valkey is the shared truth. Constructed lazily-safe:
   // any failure leaves the dispatcher without a platformCache, which is exactly the old
   // behavior.
+  const configDir = process.env.CONFIG_DIR ?? "/config";
+  const routingManifestPath = path.join(configDir, "routing-manifest.json");
+  if (!existsSync(routingManifestPath)) {
+    throw new Error(`Routing manifest not found: ${routingManifestPath}`);
+  }
+  const routingManifest: RoutingManifest = JSON.parse(readFileSync(routingManifestPath, "utf-8"));
+  assertValidRoutingManifest(routingManifest, routingManifestPath);
+  process.env.ADAPTER_K8S_BUILD_AT = routingManifest.builtAt ?? "";
   let platformCacheHandler: ValkeyIncrementalCacheHandler | undefined;
   if (valkeyUrl) {
     try {
@@ -664,6 +672,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         }),
         scope: poolCacheScope(),
         buildId,
+        seedBuiltAt: process.env.ADAPTER_K8S_BUILD_AT,
         seedLookup: createBuildSeedLookup(),
       });
     } catch (error) {
@@ -679,7 +688,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // dial the actual kernel-assigned listening port rather than port 0.
   let boundPort = port;
   const releaseName = process.env.RELEASE_NAME ?? "nextjs";
-  const configDir = process.env.CONFIG_DIR ?? "/config";
 
   // Load pool manifest (mounted as ConfigMap or baked into container)
   const poolManifestPath = path.join(configDir, `pool-manifest-${poolName}.json`);
@@ -689,12 +697,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const poolManifest: PoolManifest = JSON.parse(readFileSync(poolManifestPath, "utf-8"));
 
   // Load routing manifest (for local route resolution in Phase 1)
-  const routingManifestPath = path.join(configDir, "routing-manifest.json");
-  if (!existsSync(routingManifestPath)) {
-    throw new Error(`Routing manifest not found: ${routingManifestPath}`);
-  }
-  const routingManifest: RoutingManifest = JSON.parse(readFileSync(routingManifestPath, "utf-8"));
-  assertValidRoutingManifest(routingManifest, routingManifestPath);
   const runtimeDistDir = resolveNextDistDir(process.cwd(), routingManifest.distDir);
   const distDir = runtimeDistDir.absolute;
   // The bundled cache handler is constructed lazily after app modules load. Publish the validated
@@ -1437,9 +1439,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     basePath: routingManifest.basePath ?? "",
     distDir,
     i18nLocales: (routingManifest.i18n as { locales?: string[] } | null)?.locales ?? [],
-    // Build timestamp anchoring the ISR seed-freshness window. Newer adapters write it
-    // into the routing manifest; read defensively — older manifests (and any build
-    // without it) fall back to pod-start anchoring inside the dispatcher.
+    // Build timestamp anchoring the ISR seed-freshness window and tagged build-seed age bound.
+    // Newer adapters write it into the routing manifest; when absent, untagged ISR windows fall
+    // back to pod start while tagged build seeds fail closed in `taggedSeedAgeExpired`.
     builtAt: (routingManifest as { builtAt?: string }).builtAt,
     routeExecutionTimeouts: routingManifest.routeExecutionTimeouts,
     poolResponseHeadTimeouts: routingManifest.poolResponseHeadTimeouts,

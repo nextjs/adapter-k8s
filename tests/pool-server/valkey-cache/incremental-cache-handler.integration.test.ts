@@ -84,6 +84,27 @@ describe.skipIf(!dockerAvailable)("ValkeyIncrementalCacheHandler (integration)",
     }
   });
 
+  it("does not resurrect a tagged build seed after its invalidation field ages out", async () => {
+    const scope = { namespace: "prod", releaseName: "old-seed" };
+    const client = newClient();
+    const old = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const handler = new ValkeyIncrementalCacheHandler({
+      client,
+      scope,
+      buildId: "blue",
+      seedBuiltAt: new Date(old).toISOString(),
+      seedLookup: async () => ({
+        value: appPageEntry("old-seed", "product"),
+        tags: ["product"],
+        lastModified: Date.now(),
+      }),
+    });
+    const { tagsKey } = cacheKeys("blue", scope);
+    await handler.revalidateTag("product", { expire: 0 });
+    await client.eval("return redis.call('DEL', KEYS[1], KEYS[2])", 2, tagsKey, tagsKey + ":age");
+    expect(await handler.getSeed("/old", { kind: "APP_PAGE" })).toBeNull();
+  });
+
   it("propagates invalidation across rollback and standby without sharing page bodies", async () => {
     const scope = { namespace: "prod", releaseName: "shop" };
     const build = (buildId: string, release = scope) => {

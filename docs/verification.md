@@ -884,7 +884,7 @@ E2E_CONTINUITY_A=http://127.0.0.1:3001 E2E_CONTINUITY_B=http://127.0.0.1:3002 \
 
 ## See also
 
-- [Reviewed failures](./reviewed-failures.md) — testing two inverted encoded-slash assertions separately
+- [Reviewed failures](./reviewed-failures.md) — testing seven inverted upstream assertions separately
 - [Targets](./targets.md) — the topologies these layers verify
 - [Lifecycle](./lifecycle.md) — the cutover and rollback mechanics under test
 - [CI/CD](./ci-cd.md) — running deploys from your own pipeline

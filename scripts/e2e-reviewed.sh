@@ -3,6 +3,18 @@
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd -P)
+(( $# <= 1 )) || { echo "Expected one fixture name or all" >&2; exit 2; }
+id=${1-prerender-encoding}
+if [[ $id == all ]]; then
+  # Keep evidence for every fixture, including those after a failed runner.
+  status=0
+  for name in prerender-encoding metadata-streaming-parallel-routes rsc-contract expire-time; do
+    bash "$here/e2e-reviewed.sh" "$name" || status=$?
+  done
+  exit "$status"
+fi
+plan=$(node "$here/e2e-reviewed.mjs" plan "$id")
+read -r directory deployments assertions <<< "$plan"
 root=$(dirname "$here")
 workspace="$root/../.adapter-k8s-e2e"
 sha=22ab07987c4de8e903097dd651c3a8ee99816a2a
@@ -27,12 +39,12 @@ run=$(mktemp -d "$root/reports/reviewed-XXXXXX")
 echo "Reviewed lane evidence: $run"
 cp "$ADAPTER_K8S_PREBUILT_TARBALL" "$run/adapter.tgz"
 export ADAPTER_K8S_PREBUILT_TARBALL="$run/adapter.tgz"
-fixture=$(mktemp -d "$NEXTJS_DIR/test/e2e/app-dir/reviewed-XXXXXX")
+fixture=$(mktemp -d "$NEXTJS_DIR/${directory%/*}/reviewed-XXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 # git archive omits all untracked files, including stale .results.json from earlier runs.
-git -C "$NEXTJS_DIR" archive "$sha:test/e2e/app-dir/prerender-encoding" | tar -xf - -C "$fixture"
-suite="test/e2e/app-dir/$(basename "$fixture")/prerender-encoding.test.ts"
-node "$here/e2e-reviewed.mjs" prepare "$NEXTJS_DIR/$suite" > "$fixture/prepared"
+git -C "$NEXTJS_DIR" archive "$sha:$directory" | tar -xf - -C "$fixture"
+suite="${fixture#"$NEXTJS_DIR/"}/$id.test.ts"
+node "$here/e2e-reviewed.mjs" prepare "$NEXTJS_DIR/$suite" "$id" > "$fixture/prepared"
 mv "$fixture/prepared" "$NEXTJS_DIR/$suite"
 printf 'next=%s\nnode=%s\ntopology=pool-local\nretries=0\nsuite=%s\n' "$sha" "$(node -v)" "$suite" > "$run/plan"
 sha256sum "$run/adapter.tgz" "$NEXTJS_DIR/$suite" "$root/test/deploy-tests-manifest.adapter-k8s.json" \
@@ -63,9 +75,10 @@ if [[ -f "$NEXTJS_DIR/$suite.results.json" ]]; then
   cp "$NEXTJS_DIR/$suite.results.json" "$run/suite.results.json"
 fi
 if (( rc != 0 )); then echo "Runner failed. See $run/runner.log" >&2; exit "$rc"; fi
+expected=$(for ((i=0; i<deployments; i++)); do printf 'start\nok\n'; done)
 for action in deploy cleanup; do
-  [[ $(cat "$run/$action.receipt") == $'start\nok' ]] || { echo "Missing or invalid $action receipt" >&2; exit 1; }
+  [[ $(cat "$run/$action.receipt") == "$expected" ]] || { echo "Missing or invalid $action receipt" >&2; exit 1; }
 done
 sha256sum --check --status "$run/inputs.sha256"
-node "$here/e2e-reviewed.mjs" verify "$run/suite.results.json" "$suite"
-echo "Five ordinary passes including both reviewed encoded-slash assertions." | tee "$run/verdict"
+node "$here/e2e-reviewed.mjs" verify "$run/suite.results.json" "$suite" "$id"
+echo "$id passed (assertions $assertions, deployments $deployments)." | tee "$run/verdict"

@@ -45,6 +45,7 @@ function getValkeyHandler(): ValkeyIncrementalCacheHandler | undefined {
         client,
         scope: poolCacheScope(),
         buildId,
+        seedBuiltAt: process.env.ADAPTER_K8S_BUILD_AT,
         // Warm-start parity with `next start` (see build-seed-index.ts): a Valkey miss
         // consults the on-disk build prerender before reporting a miss to Next.
         seedLookup: createBuildSeedLookup(),

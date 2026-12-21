@@ -945,7 +945,7 @@ describe("build-seed fallback: an empty Valkey behaves like next start's warm fi
       client,
       buildId: "fetch-current-seed",
       now: () => now,
-      seedLookup: vi.fn().mockResolvedValue(seed),
+      seedLookup: vi.fn().mockResolvedValue({ ...seed, lastModified: now - 1000 }),
     });
     await h.revalidateTag("test", { expire: 3600 });
 
@@ -956,6 +956,45 @@ describe("build-seed fallback: an empty Valkey behaves like next start's warm fi
     });
     expect(got).not.toBeNull();
     expect((now - got!.lastModified!) / 1000).toBeGreaterThan(currentRevalidate);
+  });
+
+  it("uses manifest seedBuiltAt over zeroed container mtimes for tagged build seeds", async () => {
+    const client = new FakeValkeyClient();
+    const now = 1_800_000_000_000;
+    const clampedSeed = {
+      value: appPageEntry("reproducible-image-page", "product"),
+      tags: ["product"],
+      // Reproducible container builders (Kaniko --reproducible, BuildKit rewrite-timestamp)
+      // clamp layer file mtimes to epoch 0.
+      lastModified: 0,
+    };
+
+    const freshHandler = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "repro-fresh",
+      now: () => now,
+      seedBuiltAt: new Date(now - 5_000).toISOString(),
+      seedLookup: vi.fn().mockResolvedValue(clampedSeed),
+    });
+    expect(await freshHandler.getSeed("/p", { kind: "APP_PAGE" })).not.toBeNull();
+
+    const agedHandler = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "repro-aged",
+      now: () => now,
+      seedBuiltAt: new Date(now - 31 * 24 * 60 * 60 * 1000).toISOString(),
+      seedLookup: vi.fn().mockResolvedValue({ ...clampedSeed, lastModified: now }),
+    });
+    expect(await agedHandler.getSeed("/p", { kind: "APP_PAGE" })).toBeNull();
+
+    const missingBuiltAtHandler = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "repro-missing",
+      now: () => now,
+      seedBuiltAt: "",
+      seedLookup: vi.fn().mockResolvedValue({ ...clampedSeed, lastModified: now }),
+    });
+    expect(await missingBuiltAtHandler.getSeed("/p", { kind: "APP_PAGE" })).toBeNull();
   });
 
   it("keeps SWR for a stored stale FETCH whose lifetime fits before the current epoch", async () => {

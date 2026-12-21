@@ -34,6 +34,7 @@ import {
   warnOnClockSkewClamp,
   type TagState,
 } from "./tag-manifest.js";
+import { taggedSeedAgeExpired } from "./seed-age.js";
 
 const SERVER_LAST_MODIFIED_MARKER = "__adapter_k8s_valkey_time__";
 
@@ -352,6 +353,8 @@ export interface ValkeyIncrementalCacheOptions {
   client: ValkeyClient;
   buildId: string;
   scope?: CacheScope | undefined;
+  /** Stable build timestamp from the routing manifest, when available. */
+  seedBuiltAt?: string | undefined;
   now?: () => number;
   /**
    * Build-seed fallback (see build-seed-index.ts). `next start`'s filesystem cache STARTS
@@ -480,6 +483,7 @@ export class ValkeyIncrementalCacheHandler {
   private readonly prefix: string;
   private readonly tagsKey: string;
   private readonly seedLookup: ValkeyIncrementalCacheOptions["seedLookup"];
+  private readonly seedBuiltAt: number | undefined;
 
   constructor(options: ValkeyIncrementalCacheOptions) {
     this.client = options.client;
@@ -490,6 +494,8 @@ export class ValkeyIncrementalCacheHandler {
     this.prefix = keys.prefix;
     this.tagsKey = keys.tagsKey;
     this.seedLookup = options.seedLookup;
+    this.seedBuiltAt =
+      options.seedBuiltAt === undefined ? undefined : Date.parse(options.seedBuiltAt);
   }
 
   private entryKey(cacheKey: string): string {
@@ -599,6 +605,14 @@ export class ValkeyIncrementalCacheHandler {
         ctx.kind === "FETCH"
           ? [...capTags(ctx.tags ?? []), ...capTags(ctx.softTags ?? [])]
           : [...seed.tags, ...(ctx.softTags ?? ctx.tags ?? [])];
+      // Bound a tagged build artifact's trust lifetime to the shared tag-manifest retention
+      // window. Prefer the routing manifest's build timestamp when supplied (reproducible
+      // container builders such as Kaniko `--reproducible` or BuildKit `rewrite-timestamp`
+      // clamp layer file mtimes to epoch 0, which must not falsely expire a fresh build);
+      // fall back to the seed file mtime only when no manifest build timestamp was provided.
+      const seedAgeTimestamp =
+        this.seedBuiltAt === undefined ? seed.lastModified : this.seedBuiltAt;
+      if (taggedSeedAgeExpired(tags, seedAgeTimestamp, this.now())) return null;
       const manifest = await this.tagStates(tags);
       // Skip the Valkey TIME round trip when the seed has no tags to evaluate against the
       // shared manifest — local wall clock suffices for age checks and keeps untagged seeds

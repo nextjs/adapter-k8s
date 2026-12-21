@@ -118,10 +118,21 @@ cold runtime entries. An older rollback image still uses its own tag history. Ch
 the cache endpoint or the release identity also separates invalidations. Independent
 clusters sharing a database should use distinct namespace and release combinations.
 
-The shared tag history uses a 30-day retention window. After that window or cache loss,
-do not rely on an invalidation to suppress an old baked page. Within the window a
-matching event can also suppress a newer build's baked page, since the build machine
-and Valkey clocks may differ. Runtime entries use Valkey time. The expiry index requires
+The shared tag history uses a 30-day retention window. Once a tagged build artifact
+reaches that age, the pool withholds it even if the tag history is empty. The age
+comes from the routing manifest's build timestamp (`builtAt`, derived from
+`SOURCE_DATE_EPOCH` when set or `<distDir>/BUILD_ID` mtime, with a 60-second tolerance
+for build-host clock skew; when no manifest timestamp is passed to the incremental cache
+handler, it falls back to the seed file's mtime). A missing, far-future, or >30-day-old
+`SOURCE_DATE_EPOCH` build timestamp also withholds tagged build artifacts immediately.
+Runtime entries remain usable. A route that cannot regenerate, including
+some handlerless or `dynamicParams: false` routes, can return 404 or 500 until a new
+build replaces its aged artifact. Deploy a fresh build within 30 days for such routes.
+Losing Valkey data before that age still loses invalidation history and requires a
+rebuild to restore freshness guarantees.
+
+Within the window a matching event can also suppress a newer build's baked page,
+since the build machine and Valkey clocks may differ. Runtime entries use Valkey time. The expiry index requires
 `ZADD`, `ZRANGEBYSCORE`, `ZREM` and `HDEL` in the tag update script.
 
 ### Dragonfly

@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { judge, positiveCopy } from "../scripts/e2e-reviewed.mjs";
+import { judge, plan, positiveCopy } from "../scripts/e2e-reviewed.mjs";
 
 const original = "test/e2e/app-dir/prerender-encoding/prerender-encoding.test.ts";
 const refusal =
@@ -60,6 +60,43 @@ it("only accepts the two exact inverted outcomes in a raw report", () => {
   expect(() => judge(report(true))).toThrow();
   expect(() => judge(report(), original)).toThrow();
   expect(() => positiveCopy(" // @gate !deploy")).toThrow(/Unreviewed/);
+});
+
+it.each([
+  ["prerender-encoding", "app-dir", 1, 5],
+  ["metadata-streaming-parallel-routes", "app-dir", 2, 16],
+  ["rsc-contract", "routing-server/router", 2, 22],
+  ["expire-time", "app-dir", 1, 1],
+] as const)(
+  "pins %s to a specific source, directory, deployment count and assertion count",
+  (id, folder, deployments, cases) => {
+    const fixture = plan(id);
+    expect(fixture.directory).toBe(`test/e2e/${folder}/${id}`);
+    expect(fixture.deployments).toBe(deployments);
+    expect(fixture.names).toHaveLength(cases);
+    expect(new Set(fixture.names).size).toBe(cases);
+    expect(() => positiveCopy("changed upstream body", id)).toThrow(/Unreviewed/);
+  },
+);
+
+it("requires a single ordinary pass for blocking expiry", () => {
+  const r = report(true);
+  const suite = "test/e2e/app-dir/reviewed-123456/expire-time.test.ts";
+  const result = r.testResults[0]!;
+  result.name = "/next/" + suite;
+  r.numPassedTests = r.numTotalTests = 1;
+  const row = result.assertionResults[0]!;
+  row.fullName = "expire-time should do a blocking revalidation when the cache entry has expired";
+  result.assertionResults = [row];
+  judge(r, suite, "expire-time");
+  expect(() => judge(r, suite, "rsc-contract")).toThrow();
+  expect(() => judge(r, suite, "__proto__")).toThrow();
+  row.status = "pending";
+  expect(() => judge(r, suite, "expire-time")).toThrow();
+  row.status = "failed";
+  row.failureDetails = [{ message: refusal }];
+  row.failureMessages = ["Error: " + refusal];
+  expect(() => judge(r, suite, "expire-time")).toThrow();
 });
 
 it.each([
@@ -123,6 +160,8 @@ it.each([
 // A private fake checkout and stub local runner exercise shell status handling without Next or a cluster.
 it.each([
   ["ok", 0],
+  ["two", 0],
+  ["missingSecondCleanup", 1],
   ["runner", 37],
   ["cleanup", 1],
   ["deploy", 1],
@@ -165,10 +204,15 @@ esac`,
     // Only pin the synthetic fixture in the temporary copy.
     write(
       "repo/scripts/e2e-reviewed.mjs",
-      readFileSync("scripts/e2e-reviewed.mjs", "utf8").replace(
-        /const sourceSha = "[a-f0-9]{64}"/,
-        'const sourceSha = "' + createHash("sha256").update(source).digest("hex") + '"',
-      ),
+      readFileSync("scripts/e2e-reviewed.mjs", "utf8")
+        .replace(
+          "deployments: 1",
+          fault === "two" || fault === "missingSecondCleanup" ? "deployments: 2" : "deployments: 1",
+        )
+        .replace(
+          /const sourceSha = "[a-f0-9]{64}"/,
+          'const sourceSha = "' + createHash("sha256").update(source).digest("hex") + '"',
+        ),
     );
     write("repo/scripts/e2e-deploy.sh", '[[ "$FAULT" != deploy ]]');
     write("repo/scripts/e2e-cleanup.sh", '[[ "$FAULT" != cleanup ]]');
@@ -183,6 +227,10 @@ suite=\${f#"$NEXTJS_DIR/"}
 [[ $suite =~ $1 && $(cat "$f") == $'\\nbody1\\n\\nbody2' ]]
 "$NEXT_TEST_DEPLOY_SCRIPT_PATH" || true
 "$NEXT_TEST_CLEANUP_SCRIPT_PATH" || true
+if [[ $FAULT == two || $FAULT == missingSecondCleanup ]]; then
+  "$NEXT_TEST_DEPLOY_SCRIPT_PATH"
+  if [[ $FAULT == two ]]; then "$NEXT_TEST_CLEANUP_SCRIPT_PATH"; fi
+fi
 if [[ $FAULT != missing ]]; then sed "s|\${ORIGINAL}|$suite|" "$ROOT/positive.json" > "$f.results.json"; fi
 if [[ $FAULT == runner ]]; then exit 37; fi`,
     );
@@ -202,7 +250,7 @@ if [[ $FAULT == runner ]]; then exit 37; fi`,
     });
     expect(r.status, r.stderr).toBe(code);
     expect(readdirSync(join(dir, "next/test/e2e/app-dir"))).toEqual([]);
-    expect(r.stdout.includes("Five ordinary passes")).toBe(code === 0);
+    expect(r.stdout.includes("prerender-encoding passed (assertions 5,")).toBe(code === 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

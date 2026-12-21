@@ -2541,6 +2541,215 @@ describe("createDispatcher", () => {
       expect(res._headers["x-vercel-cache"]).toBe("HIT");
     });
 
+    it("withholds a tagged prerender after the shared manifest retention window", async () => {
+      writeFileSync(path.join(tmpDir, "aged.html"), "<html>old product</html>");
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn().mockReturnValue(true),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        builtAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+        staticAssets: [
+          {
+            pathname: "/aged",
+            filePath: "aged.html",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: { "x-next-cache-tags": "product" },
+            prerender: true,
+            revalidate: false,
+          },
+        ],
+        checkShellStale: async () => false,
+        localHandlerInvoker,
+      });
+      const res = mockRes();
+      await dispatcher.dispatch(mockReq("/aged"), res as unknown as ServerResponse, {
+        kind: "route",
+        pool: "ssr",
+        matchedPathname: "/aged",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+      expect(res._body).not.toContain("old product");
+      expect(localHandlerInvoker).toHaveBeenCalled();
+    });
+
+    it("keeps Draft Mode bypass and pool ownership when an aged build has a stored entry", async () => {
+      writeFileSync(path.join(tmpDir, "aged-preview.html"), "<html>old seed</html>");
+      const prevPreviewId = process.env.__NEXT_PREVIEW_MODE_ID;
+      process.env.__NEXT_PREVIEW_MODE_ID = "secret-preview-token";
+      try {
+        const readStored = vi.fn().mockResolvedValue({
+          lastModified: Date.now(),
+          value: { kind: "APP_PAGE", html: "<html>cached published</html>", status: 200 },
+        });
+        const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+        const dispatcher = createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: vi.fn().mockReturnValue(true),
+            get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          builtAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+          staticAssets: [
+            {
+              pathname: "/aged-preview",
+              filePath: "aged-preview.html",
+              cacheControl: "public, max-age=0, must-revalidate",
+              headers: { "x-next-cache-tags": "product" },
+              prerender: true,
+              revalidate: false,
+            },
+          ],
+          checkShellStale: async () => false,
+          platformCache: { read: vi.fn(), readStored, readSeed: vi.fn() },
+          localHandlerInvoker,
+        });
+
+        // Verified preview request MUST bypass stored published HTML even when seedAgeExpired is true.
+        const resPreview = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/aged-preview", { cookie: "__prerender_bypass=secret-preview-token" }),
+          resPreview as unknown as ServerResponse,
+          {
+            kind: "route",
+            pool: "ssr",
+            matchedPathname: "/aged-preview",
+            routeMatches: null,
+            resolvedHeaders: undefined,
+          },
+        );
+        expect(readStored).not.toHaveBeenCalled();
+        expect(localHandlerInvoker).toHaveBeenCalledTimes(1);
+
+        // Non-owning pool MUST NOT serve stored HTML directly when seedAgeExpired is true.
+        const resWrongPool = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/aged-preview"),
+          resWrongPool as unknown as ServerResponse,
+          {
+            kind: "route",
+            pool: "other-pool",
+            matchedPathname: "/aged-preview",
+            routeMatches: null,
+            resolvedHeaders: undefined,
+          },
+        );
+        expect(readStored).not.toHaveBeenCalled();
+      } finally {
+        if (prevPreviewId === undefined) delete process.env.__NEXT_PREVIEW_MODE_ID;
+        else process.env.__NEXT_PREVIEW_MODE_ID = prevPreviewId;
+      }
+    });
+
+    it("keeps serving a stale stored entry for an aged handlerless prerender instead of 404ing", async () => {
+      writeFileSync(path.join(tmpDir, "aged-handlerless.html"), "<html>old seed</html>");
+      const readStored = vi.fn().mockResolvedValue({
+        lastModified: Date.now() - 10_000,
+        isStale: true,
+        value: { kind: "APP_PAGE", html: "<html>stored fallback</html>", status: 200 },
+      });
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn(),
+          has: vi.fn().mockReturnValue(false),
+          get: vi.fn().mockReturnValue(undefined),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        builtAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+        staticAssets: [
+          {
+            pathname: "/aged-handlerless",
+            filePath: "aged-handlerless.html",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: { "x-next-cache-tags": "product" },
+            prerender: true,
+            revalidate: false,
+          },
+        ],
+        checkShellStale: async () => false,
+        platformCache: { read: vi.fn(), readStored, readSeed: vi.fn() },
+      });
+
+      const res = mockRes();
+      await dispatcher.dispatch(mockReq("/aged-handlerless"), res as unknown as ServerResponse, {
+        kind: "route",
+        pool: "ssr",
+        matchedPathname: "/aged-handlerless",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+      expect(res._status).toBe(200);
+      expect(res._body).toBe("<html>stored fallback</html>");
+    });
+
+    it("serves a fresh Valkey-stored segment prefetch even after the build seed ages out", async () => {
+      writeFileSync(path.join(tmpDir, "aged.segments._tree.segment.rsc"), "old-segment-seed");
+      const readStored = vi.fn().mockResolvedValue({
+        lastModified: Date.now(),
+        value: {
+          kind: "APP_PAGE",
+          segmentData: new Map([["/_tree", Buffer.from("fresh-runtime-segment")]]),
+        },
+      });
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/aged-seg"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        builtAt: new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString(),
+        incrementalCacheShared: true,
+        rscConfig: {
+          header: "rsc",
+          suffix: ".rsc",
+          prefetchSegmentHeader: "next-router-segment-prefetch",
+          prefetchSegmentDirSuffix: ".segments",
+          prefetchSegmentSuffix: ".segment.rsc",
+        },
+        staticAssets: [
+          {
+            pathname: "/aged-seg.segments/_tree.segment.rsc",
+            filePath: "aged.segments._tree.segment.rsc",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: { "x-next-cache-tags": "product" },
+            prerender: true,
+            revalidate: false,
+          },
+        ],
+        checkShellStale: async () => false,
+        platformCache: { read: vi.fn(), readStored, readSeed: vi.fn() },
+      });
+
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/aged-seg", {
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/_tree",
+        }),
+        res as unknown as ServerResponse,
+        {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/aged-seg.segments/_tree.segment.rsc",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        },
+      );
+      expect(res._status).toBe(200);
+      expect(res._body).toBe("fresh-runtime-segment");
+    });
+
     it("routes an EXPIRED prerender through the handler (ISR/draft/revalidate semantics)", async () => {
       writeFileSync(path.join(tmpDir, "stale.html"), "<html>stale build file</html>");
 
