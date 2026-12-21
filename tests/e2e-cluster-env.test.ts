@@ -122,7 +122,7 @@ describe("harnessInjectedEnv", () => {
     expect(() => harnessInjectedEnv(whole, [])).toThrow(/Refusing to forward 60/);
   });
 
-  it("drops K3s runner plumbing so it never leaks into pods", () => {
+  it("drops K3s and GKE runner plumbing so it never leaks into pods", () => {
     const { env } = harnessInjectedEnv(
       {
         K3S_TEST_CONTEXT: "k3s-lab",
@@ -131,6 +131,10 @@ describe("harnessInjectedEnv", () => {
         K3S_SUITE_RUN: "a".repeat(32),
         K3S_SUITE_DIR: "/tmp/suite",
         HELM_KUBECONTEXT: "k3s-lab",
+        KUBECONFIG: "/tmp/suite/kubeconfig",
+        GCP_PROJECT: "my-proj-1",
+        GKE_CLUSTER: "adapter-k8s-e2e",
+        CLOUDSDK_CORE_PROJECT: "my-proj-1",
         NEXTJS_DIR: "/tmp/next.js",
         MIDDLEWARE_TEST: "asdf",
       },

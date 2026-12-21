@@ -102,10 +102,30 @@ it("refuses expired requests, a different context, and another fixture in the sa
   await expect(readK3sRuntimeLogs(dir, { ...options, deadline: 0 })).rejects.toThrow(/deadline/);
   vi.stubEnv("K3S_TEST_CONTEXT", "other");
   await expect(readK3sRuntimeLogs(dir, options)).rejects.toThrow(/lab suite/);
+  // A GKE context must also be pinned to the suite's isolated kubeconfig file.
+  vi.stubEnv("K3S_TEST_CONTEXT", "gke_my-proj-1_us-central1-a_adapter-k8s-e2e");
+  vi.stubEnv("KUBECONFIG", "/tmp/ambient-kubeconfig");
+  await expect(readK3sRuntimeLogs(dir, options)).rejects.toThrow(/lab suite/);
   vi.stubEnv("K3S_TEST_CONTEXT", "k3s-lab");
   writeFileSync(join(root, "live", ns), dir + "-other\n");
   await expect(readK3sRuntimeLogs(dir, options)).rejects.toThrow(/ownership/);
   expect(existsSync(join(root, "calls"))).toBe(false);
+});
+
+it("accepts a canonical GKE suite context when pinned to the isolated suite kubeconfig", async () => {
+  const gkeCtx = "gke_my-proj-1_us-central1-a_adapter-k8s-e2e";
+  vi.stubEnv("K3S_TEST_CONTEXT", gkeCtx);
+  vi.stubEnv("KUBECONFIG", join(root, "kubeconfig"));
+  expect(await readK3sRuntimeLogs(dir, { ...options, query: "[otel-span]" })).toBe(
+    '[otel-span] {"id":"x","attributes":{"http.route":"/"}}',
+  );
+  const calls = readFileSync(join(root, "calls"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as string[]);
+  for (const args of calls) {
+    expect(args.slice(0, 2)).toEqual(["--context=" + gkeCtx, "--namespace=" + ns]);
+  }
 });
 
 it.each([
