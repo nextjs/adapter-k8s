@@ -521,6 +521,7 @@ export async function invokeLocalHandlerOverHttp({
   handlerTimeoutMs = HANDLER_TIMEOUT_MS,
   executionTimeoutMs,
   capturePostponedState = false,
+  onPersistCacheEntry,
   buildFallbackBacked = false,
   platformCacheSeen,
 }: {
@@ -589,6 +590,16 @@ export async function invokeLocalHandlerOverHttp({
    * touched, which is what the build-time signal could not provide (rev 3).
    */
   capturePostponedState?: boolean;
+  /**
+   * Optional persistence sink for minimal-mode `onCacheEntryV2` callbacks on fully-keyed
+   * shell-less PPR routes (`fallback: null`). Invoked ONLY with validated, cacheable,
+   * pre-resume `APP_PAGE` entries (non-error, `revalidate !== 0`, non-dynamic static HTML).
+   * Failing open: errors are logged and never abort the foreground response.
+   */
+  onPersistCacheEntry?: (
+    data: Record<string, unknown>,
+    cacheControl?: { revalidate?: number | false; expire?: number },
+  ) => Promise<void>;
   /** pprRoutes membership: a build fallback artifact backs this route (x-vercel-cache). */
   buildFallbackBacked?: boolean;
   /** Seen-key registry verdict: this platform cache key was served before (→ HIT). */
@@ -772,10 +783,116 @@ export async function invokeLocalHandlerOverHttp({
                 // present either way so Next's presence-keyed branches cannot vary by eligibility).
                 onCacheEntryV2: captureActive
                   ? async (entry: unknown) => {
-                      const postponed = (entry as { value?: { postponed?: unknown } } | undefined)
-                        ?.value?.postponed;
-                      if (typeof postponed === "string" && postponed.length > 0) {
-                        capturedPostponed = postponed;
+                      const cacheEntry = entry as
+                        | {
+                            value?: {
+                              kind?: unknown;
+                              html?: unknown;
+                              rscData?: unknown;
+                              postponed?: unknown;
+                              headers?: Record<string, string | string[]>;
+                              status?: unknown;
+                              segmentData?: unknown;
+                            };
+                            cacheControl?: { revalidate?: number | false; expire?: number };
+                          }
+                        | undefined;
+                      const value = cacheEntry?.value;
+                      if (typeof value?.postponed === "string" && value.postponed.length > 0) {
+                        capturedPostponed = value.postponed;
+                      }
+                      // Persist validated pre-resume APP_PAGE entries into the shared incremental
+                      // cache (Valkey). Next invokes onCacheEntryV2 before any per-request resume,
+                      // so cookies, Authorization, and dynamic holes are never baked into `value`.
+                      // Skip error responses (status >= 500), uncacheable entries (revalidate === 0),
+                      // and live dynamic streams (isDynamic === true) so we never consume a
+                      // single-use ReadableStream before Next sends it to `innerRes`.
+                      if (
+                        onPersistCacheEntry &&
+                        value?.kind === "APP_PAGE" &&
+                        (typeof value.status !== "number" || value.status < 500) &&
+                        cacheEntry?.cacheControl?.revalidate !== 0
+                      ) {
+                        const rawHtml = value.html as
+                          | string
+                          | Buffer
+                          | {
+                              isDynamic?: boolean;
+                              toUnchunkedString?: (stream?: boolean) => string | Promise<string>;
+                            }
+                          | undefined;
+                        let htmlString: string | undefined;
+                        if (typeof rawHtml === "string") {
+                          htmlString = rawHtml;
+                        } else if (Buffer.isBuffer(rawHtml)) {
+                          htmlString = rawHtml.toString("utf8");
+                        } else if (
+                          rawHtml &&
+                          typeof rawHtml.toUnchunkedString === "function" &&
+                          rawHtml.isDynamic !== true
+                        ) {
+                          htmlString = await rawHtml.toUnchunkedString(false);
+                        }
+                        if (htmlString !== undefined) {
+                          const incrementalValue: Record<string, unknown> = {
+                            kind: "APP_PAGE",
+                            html: htmlString,
+                            ...(value.rscData !== undefined ? { rscData: value.rscData } : {}),
+                            ...(typeof value.postponed === "string" && value.postponed.length > 0
+                              ? { postponed: value.postponed }
+                              : {}),
+                            ...(value.headers !== undefined ? { headers: value.headers } : {}),
+                            ...(typeof value.status === "number" ? { status: value.status } : {}),
+                            ...(value.segmentData !== undefined
+                              ? { segmentData: value.segmentData }
+                              : {}),
+                          };
+                          try {
+                            await onPersistCacheEntry(incrementalValue, cacheEntry?.cacheControl);
+                          } catch (error) {
+                            console.error(
+                              `[pool-server] failed to persist onCacheEntryV2 entry for ${matchedPathname}:`,
+                              error,
+                            );
+                          }
+                          // Deliver the prerendered shell/document directly and return `true`
+                          // (matching Next's onCacheEntryV2 deploy contract at app-page-runtime:1478).
+                          // Returning `false` on a complete minimal-mode prerender lets Next fall
+                          // through to `body.unshift(createPPRBoundarySentinel())` at line 1635,
+                          // prepending a spurious `<!-- PPR_BOUNDARY_SENTINEL -->` before
+                          // `<!DOCTYPE html>` and breaking static-completeness assertions
+                          // (`ensure-static-navigation-runtime`, `param-matching-ensure-static`).
+                          if (!innerRes.headersSent && !innerRes.writableEnded) {
+                            if (typeof value.status === "number")
+                              innerRes.statusCode = value.status;
+                            if (value.headers) {
+                              for (const [k, v] of Object.entries(value.headers)) {
+                                if (v === undefined) continue;
+                                const lower = k.toLowerCase();
+                                if (
+                                  lower === "x-next-cache-tags" ||
+                                  lower === "content-length" ||
+                                  lower === "transfer-encoding"
+                                ) {
+                                  continue;
+                                }
+                                innerRes.setHeader(k, v);
+                              }
+                            }
+                            if (!innerRes.getHeader("content-type")) {
+                              innerRes.setHeader("content-type", "text/html; charset=utf-8");
+                            }
+                            if (capturedPostponed) {
+                              innerRes.setHeader("x-nextjs-postponed", "1");
+                              innerRes.setHeader(
+                                "cache-control",
+                                "private, no-cache, no-store, max-age=0, must-revalidate",
+                              );
+                            }
+                            innerRes.end(req.method === "HEAD" ? undefined : htmlString);
+                            return true;
+                          }
+                        }
                       }
                       return false;
                     }

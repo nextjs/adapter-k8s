@@ -65,19 +65,6 @@
       ],
       "failed": ["app-dir - catchError should recover Server Component error after retry"]
     },
-    "test/e2e/app-dir/cache-components-allow-otel-spans/cache-components-allow-otel-spans.test.ts": {
-      "_reason": [
-        "This isNextDeploy-only assertion requires durable materialization of a shell-less",
-        "fallback:null PPR entry. The adapter's Option-D path resumes it correctly, but currently",
-        "retains only the callback's postponed state; it does not validate and atomically persist",
-        "the complete APP_PAGE entry in Valkey for another replica. Adding raw response replay",
-        "would be unsafe because its key omits cookies, authorization, and personalization inputs.",
-        "The other three OTel/cache lifecycle assertions remain enabled."
-      ],
-      "failed": [
-        "cache-components OTEL spans should allow creating Spans during prerendering at runtime - inside a Cache Components"
-      ]
-    },
     "test/e2e/getserversideprops/test/index.test.ts": {
       "_reason": [
         "The dedupe fixture stores its hit counter in a module global, then expects two separate",
