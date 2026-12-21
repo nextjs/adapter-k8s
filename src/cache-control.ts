@@ -179,3 +179,45 @@ export function enforceSharedCachePolicyHeaders(
   }
   return headers;
 }
+
+/**
+ * True when an HTTP response's headers forbid storing or replaying it in a shared cross-visitor
+ * cache (Valkey incremental cache, `onCacheEntryV2` persistence, or direct stored-entry serve):
+ *  - any non-empty `Set-Cookie` header (replaying it would hand one visitor's session cookie to
+ *    subsequent visitors);
+ *  - any `Cache-Control`, `CDN-Cache-Control`, or `Surrogate-Control` directive declaring
+ *    `private` or `no-store` (exact RFC 9111 directive names via `parseCacheControlDirectives`, so
+ *    extension names such as `x-no-store` do not false-positive while both unqualified `private`
+ *    and qualified `private="field"` veto shared storage).
+ */
+export function hasNonSharedCacheHeaders(
+  headers: Record<string, unknown> | undefined | null,
+): boolean {
+  if (!headers || typeof headers !== "object") return false;
+  for (const [name, rawValue] of Object.entries(headers)) {
+    if (rawValue === undefined || rawValue === null) continue;
+    const lower = name.toLowerCase();
+    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+    if (lower === "set-cookie") {
+      if (values.some((v) => typeof v === "string" && v.trim().length > 0)) return true;
+      continue;
+    }
+    if (
+      lower === "cache-control" ||
+      lower === "cdn-cache-control" ||
+      lower === "surrogate-control"
+    ) {
+      for (const value of values) {
+        if (typeof value !== "string") continue;
+        if (
+          parseCacheControlDirectives(value).some(
+            (directive) => directive.name === "private" || directive.name === "no-store",
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}

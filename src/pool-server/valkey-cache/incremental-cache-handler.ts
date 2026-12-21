@@ -13,6 +13,7 @@
 // `revalidateTag` is honored consistently by both. Like the V2 handler, it owns its own staleness:
 // `get` returns null when the entry's tags have been revalidated since it was stored (Next then
 // regenerates), so the per-process `tags-manifest.external` check Next also runs is irrelevant here.
+import { hasNonSharedCacheHeaders } from "../../cache-control.js";
 import { nextCacheTags } from "../../next-cache-tags.js";
 import { decodeNextPathname } from "../../next-runtime/pathname.js";
 import { cacheKeys, type CacheScope } from "./keyspace.js";
@@ -820,6 +821,17 @@ export class ValkeyIncrementalCacheHandler {
   ): Promise<void> {
     cacheKey = canonicalPathCacheKey(cacheKey);
     try {
+      // Never persist private, non-storable, or Set-Cookie HTTP responses into the shared
+      // cross-replica Valkey cache. FETCH entries cache explicit upstream fetch() calls and carry
+      // upstream headers under `data.data.headers`, not top-level response headers.
+      if (
+        data &&
+        typeof data === "object" &&
+        data.kind !== "FETCH" &&
+        hasNonSharedCacheHeaders((data as { headers?: Record<string, unknown> }).headers)
+      ) {
+        return;
+      }
       // `null` is a real cached value (Next stores it for not-found / 404 responses) — keep it as an
       // entry so the negative result is shared across replicas, don't delete.
       const tags = extractTags(data, ctx);
