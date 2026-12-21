@@ -9,11 +9,16 @@ import { createReadStream } from "node:fs";
 export const STATIC_STREAM_THRESHOLD_BYTES = 512 * 1024;
 
 export function staticAssetEtag(content: Buffer): string {
-  // Strong content identity lets mutable static artifacts such as generated service workers use
-  // `max-age=0, must-revalidate` without downloading an unchanged body on every update check.
-  // Do not derive this from mtime: staged image layers can change timestamps without changing the
-  // asset, while the bytes are the cache validator shared by every pool replica.
-  return `"${createHash("sha1").update(content).digest("base64url")}"`;
+  // Weak content-derived identity (`W/"..."`, matching `next start`'s `serve-static.ts`) lets
+  // mutable static artifacts such as generated service workers use `max-age=0, must-revalidate`
+  // without downloading an unchanged body on every update check. Emit a weak ETag because
+  // Envoy's compression sidecar strips strong ETags per RFC 9110 §8.8.3.3 when compressing
+  // responses while preserving weak ETags (`W/"..."`), so strong ETags broke `304 Not Modified`
+  // revalidation on compressed mutable assets (`sw.js`, `public/` JS/CSS/SVG/JSON/HTML).
+  // `ifNoneMatchMatches` performs RFC 9110 §13.1.2 weak comparison. Do not derive this from
+  // mtime: staged image layers can change timestamps without changing the asset, while the bytes
+  // are the cache validator shared by every pool replica.
+  return `W/"${createHash("sha1").update(content).digest("base64url")}"`;
 }
 
 /**
@@ -176,7 +181,7 @@ function hashFileWithAdmission(filePath: string): Promise<string> {
         const stream = createReadStream(filePath);
         stream.on("data", (chunk: Buffer) => hash.update(chunk));
         stream.once("error", (error) => settle(error));
-        stream.once("end", () => settle(null, `"${hash.digest("base64url")}"`));
+        stream.once("end", () => settle(null, `W/"${hash.digest("base64url")}"`));
       } catch (error) {
         settle(error instanceof Error ? error : new Error(String(error)));
       }
@@ -188,12 +193,12 @@ function hashFileWithAdmission(filePath: string): Promise<string> {
 }
 
 /**
- * The manifest dispatch path needs the same strong, per-file ETag without first allocating the
- * whole asset or synchronously hashing it on the event loop. Hash one bounded stream, share that
- * work across concurrent first requests, then reuse the digest for the process lifetime. Distinct
- * cold assets are bounded too: at most four descriptors/hash streams run and at most 64 unique
- * hashes may be active or queued. Beyond that, return null so dispatch can safely serve without
- * a validator instead of turning an asset fan-out into descriptor/memory exhaustion.
+ * The manifest dispatch path needs the same weak, content-derived per-file ETag without first
+ * allocating the whole asset or synchronously hashing it on the event loop. Hash one bounded
+ * stream, share that work across concurrent first requests, then reuse the digest for the process
+ * lifetime. Distinct cold assets are bounded too: at most four descriptors/hash streams run and at
+ * most 64 unique hashes may be active or queued. Beyond that, return null so dispatch can safely
+ * serve without a validator instead of turning an asset fan-out into descriptor/memory exhaustion.
  */
 export async function staticAssetEtagForFileAsync(
   filePath: string,

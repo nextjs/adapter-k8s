@@ -1,6 +1,16 @@
 // src/build/staging.ts
 import { constants, existsSync, realpathSync, statSync } from "node:fs";
-import { copyFile, cp, lstat, mkdir, readdir, realpath } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  lstat,
+  mkdir,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { StaticAssetEntry } from "../types.js";
@@ -31,6 +41,8 @@ export interface BuildStagerOptions {
   repoRoot?: string;
   /** Additional canonical source roots permitted for traced assets (e.g. monorepo `repoRoot`). */
   allowedSourceRoots?: readonly string[];
+  /** Next build output directory (defaults to `<projectDir>/.next`). */
+  distDir?: string;
 }
 
 const EXTERNAL_ASSET_DIR = ".adapter-k8s-external";
@@ -130,6 +142,59 @@ export function parseEnvAllowedAssetRoots(): string[] {
     .split(path.delimiter)
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0 && path.isAbsolute(entry));
+}
+
+/**
+ * Extract canonical existing directories declared in Next 16.5+'s
+ * `experimental.turbopackAdditionalRoots` (`Record<string, string | { path: string; ignoreIfMissing?: boolean }>`).
+ * Relative paths are resolved against `projectDir`, missing/non-directory paths are skipped,
+ * duplicates are removed, and `.k8s-adapter/` operator state paths remain blocked.
+ */
+export function resolveTurbopackAdditionalRoots(nextConfig: unknown, projectDir: string): string[] {
+  const experimental = (nextConfig as { experimental?: unknown } | null | undefined)?.experimental;
+  const rawRoots = (experimental as { turbopackAdditionalRoots?: unknown } | null | undefined)
+    ?.turbopackAdditionalRoots;
+  if (!rawRoots || typeof rawRoots !== "object" || Array.isArray(rawRoots)) return [];
+
+  const resolvedProjectDir = path.resolve(projectDir);
+  let realProjectDir = resolvedProjectDir;
+  try {
+    realProjectDir = realpathSync(resolvedProjectDir);
+  } catch {
+    // keep lexical projectDir if nonexistent
+  }
+
+  const out = new Set<string>();
+  for (const entry of Object.values(rawRoots as Record<string, unknown>)) {
+    let rawPath: string | undefined;
+    if (typeof entry === "string") {
+      rawPath = entry;
+    } else if (
+      entry &&
+      typeof entry === "object" &&
+      !Array.isArray(entry) &&
+      typeof (entry as { path?: unknown }).path === "string"
+    ) {
+      rawPath = (entry as { path: string }).path;
+    }
+    if (!rawPath) continue;
+    const trimmed = rawPath.trim();
+    if (!trimmed) continue;
+
+    const resolved = path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(resolvedProjectDir, trimmed);
+    if (!existsSync(resolved)) continue;
+    try {
+      if (!statSync(resolved).isDirectory()) continue;
+      const canonical = realpathSync(resolved);
+      if (isBlockedOperatorStatePath(realProjectDir, canonical)) continue;
+      out.add(canonical);
+    } catch {
+      // Skip unreadable or transiently removed roots.
+    }
+  }
+  return [...out];
 }
 
 export async function resolveCanonicalRoots(roots: readonly string[]): Promise<string[]> {
@@ -342,15 +407,16 @@ export function isReservedContextDest(relDest: string): boolean {
 
 /**
  * Sibling files a prerendered document needs at RUNTIME that the static-assets manifest
- * does not carry: the `.meta` next to a `server/{app,pages}` html prerender (postponed
- * state + segmentPaths — what the fs-mirror seed reads). The staging loop copies exactly
+ * does not carry: the `.meta` next to a `server/{app,pages,route-cache}` html prerender
+ * (postponed state + segmentPaths + Next 16.5+ `routeCache` owner metadata — what the
+ * fs-mirror seed and scoped route-cache verification read). The staging loop copies exactly
  * the manifest's filePaths, so pool images shipped `.html` + `.segments` with ZERO `.meta`
  * files and every PPR fs-mirror seed silently missed in containers (measured:
  * resume-data-cache pods) while local runs — cwd = the real build dir — worked.
  */
 export function prerenderSiblingFiles(asset: { filePath: string; prerender?: boolean }): string[] {
   if (!asset.prerender) return [];
-  if (!/(^|[/\\])server[/\\](app|pages)[/\\]/.test(asset.filePath)) return [];
+  if (!/(^|[/\\])server[/\\](?:app|pages|route-cache)[/\\]/.test(asset.filePath)) return [];
   if (!asset.filePath.endsWith(".html")) return [];
   return [`${asset.filePath.slice(0, -".html".length)}.meta`];
 }
@@ -374,9 +440,47 @@ export class BuildStager {
   private readonly extraAllowedSourceRoots: readonly string[];
 
   private readonly repoRoot: string | undefined;
+  private readonly distDir: string | undefined;
   constructor(options?: BuildStagerOptions) {
     this.repoRoot = options?.repoRoot;
     this.extraAllowedSourceRoots = options?.allowedSourceRoots ?? [];
+    this.distDir = options?.distDir;
+  }
+
+  private syntheticSymlinksDir(projectDir: string): string {
+    const baseDistDir = this.distDir
+      ? path.isAbsolute(this.distDir)
+        ? path.resolve(this.distDir)
+        : path.resolve(projectDir, this.distDir)
+      : path.resolve(projectDir, ".next");
+    return path.join(baseDistDir, "adapter", "synthetic_symlinks");
+  }
+
+  private isSyntheticSymlinkSourceLexical(projectDir: string, absSource: string): boolean {
+    const syntheticDir = this.syntheticSymlinksDir(projectDir);
+    const resolvedSource = path.resolve(absSource);
+    if (resolvedSource.startsWith(syntheticDir + path.sep)) return true;
+    try {
+      const realSyntheticDir = realpathSync(syntheticDir);
+      const realParent = realpathSync(path.dirname(resolvedSource));
+      return realParent === realSyntheticDir || realParent.startsWith(realSyntheticDir + path.sep);
+    } catch {
+      return false;
+    }
+  }
+
+  private async isInsideSyntheticSymlinksDir(
+    projectDir: string,
+    absSource: string,
+  ): Promise<boolean> {
+    const syntheticDir = this.syntheticSymlinksDir(projectDir);
+    const resolvedSource = path.resolve(absSource);
+    if (resolvedSource.startsWith(syntheticDir + path.sep)) return true;
+    const realSyntheticDir = await realpath(syntheticDir).catch(() => null);
+    if (!realSyntheticDir) return false;
+    const realParent = await realpath(path.dirname(resolvedSource)).catch(() => null);
+    if (!realParent) return false;
+    return realParent === realSyntheticDir || realParent.startsWith(realSyntheticDir + path.sep);
   }
 
   private async approvedSourceRoots(projectDir: string): Promise<{
@@ -432,6 +536,21 @@ export class BuildStager {
     const abs = path.isAbsolute(absAsset)
       ? path.resolve(absAsset)
       : path.resolve(normalizedProjectDir, absAsset);
+    // Next 16.5+ emits cross-root synthetic symlinks under `<distDir>/adapter/synthetic_symlinks/<hash>`
+    // whose destination in the staged context is the `repoRootRelativeKey` (e.g.
+    // `.next/node_modules/sibling-<hash>`), NOT the temporary content-addressed source path.
+    if (this.isSyntheticSymlinkSourceLexical(normalizedProjectDir, abs)) {
+      const resolvedKey = path.resolve(repoRoot, repoRootRelativeKey);
+      if (
+        resolvedKey === normalizedProjectDir ||
+        resolvedKey.startsWith(normalizedProjectDir + path.sep)
+      ) {
+        return path.relative(normalizedProjectDir, resolvedKey);
+      }
+      if (!escapesContext(repoRootRelativeKey)) {
+        return stagedRepoPath(path.normalize(repoRootRelativeKey), projectDir, repoRoot);
+      }
+    }
     if (abs === normalizedProjectDir || abs.startsWith(normalizedProjectDir + path.sep)) {
       return path.relative(normalizedProjectDir, abs);
     }
@@ -538,6 +657,56 @@ export class BuildStager {
     assertStagedWithin(stageDir, absDest, destRelativePath);
 
     if (this.stagedPaths.has(absDest)) return;
+
+    // Next 16.5+ synthetic symlinks (`<distDir>/adapter/synthetic_symlinks/<name>`) carry a
+    // relative link target computed for the STAGED destination (e.g.
+    // `../../next_additional_roots/@pkg/...`), so they are intentionally dangling on the build
+    // host. Inspect via lstat BEFORE existsSync and recreate the relative symlink in-context
+    // after verifying it stays strictly inside `stageDir` and never targets `.k8s-adapter/`.
+    if (await this.isInsideSyntheticSymlinksDir(projectDir, absSource)) {
+      const linkStat = await lstat(absSource).catch(() => null);
+      if (linkStat?.isSymbolicLink()) {
+        const linkTarget = await readlink(absSource);
+        if (!linkTarget || linkTarget.includes("\0") || path.isAbsolute(linkTarget)) {
+          throw new Error(
+            `[adapter-k8s] Refusing to stage synthetic symlink "${absSource}": link target ` +
+              `${JSON.stringify(linkTarget)} must be a non-empty relative path.`,
+          );
+        }
+        const resolvedLinkDest = path.resolve(path.dirname(absDest), linkTarget);
+        assertStagedWithin(stageDir, resolvedLinkDest, linkTarget);
+        if (resolvedLinkDest === stageDir) {
+          throw new Error(
+            `[adapter-k8s] Refusing to stage synthetic symlink "${absSource}": link target ` +
+              `${JSON.stringify(linkTarget)} resolves to the build context root rather than a ` +
+              `contained path inside ${stageDir}.`,
+          );
+        }
+        const hasBlockedSegment = (candidate: string) =>
+          candidate.split(/[/\\]/).some((segment) => segment.toLowerCase() === ".k8s-adapter");
+        const relTargetInStage = path.relative(stageDir, resolvedLinkDest);
+        if (hasBlockedSegment(linkTarget) || hasBlockedSegment(relTargetInStage)) {
+          throw new Error(
+            `[adapter-k8s] Refusing to stage synthetic symlink "${absSource}" targeting ` +
+              `operator state path ${JSON.stringify(linkTarget)}.`,
+          );
+        }
+        try {
+          await mkdir(path.dirname(absDest), { recursive: true });
+          await rm(absDest, { recursive: true, force: true });
+          await symlink(linkTarget, absDest);
+          this.stagedPaths.add(absDest);
+        } catch (err) {
+          this.stagingFailures.push({
+            source: sourcePath,
+            dest: destRelativePath,
+            message: (err as Error).message,
+          });
+        }
+        return;
+      }
+    }
+
     if (!existsSync(absSource)) return;
 
     const realSource = await realpath(absSource).catch(() => absSource);

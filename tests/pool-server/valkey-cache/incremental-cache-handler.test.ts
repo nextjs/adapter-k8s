@@ -1332,4 +1332,56 @@ describe("Wave 3 incremental-cache hardening", () => {
       else process.env.ADAPTER_K8S_MAX_CACHE_ENTRY_BYTES = prev;
     }
   });
+
+  it("forwards cacheControl from build-seed fallback on non-FETCH hits and omits it on FETCH hits", async () => {
+    const client = new FakeValkeyClient();
+    const pageSeed = {
+      lastModified: 900_000,
+      tags: ["_N_T_/static"],
+      cacheControl: { revalidate: 60, expire: 3600 },
+      value: appPageEntry("seeded-page"),
+    };
+    const fetchSeed = {
+      lastModified: 900_000,
+      tags: ["api"],
+      cacheControl: { revalidate: 60, expire: 3600 },
+      value: {
+        kind: "FETCH",
+        data: { headers: {}, body: "ok", status: 200, url: "https://example.test" },
+        revalidate: 60,
+        tags: ["api"],
+      },
+    };
+    const h = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "seed-cc",
+      now: () => 1_000_000,
+      seedLookup: vi.fn(async (_key, ctx) => (ctx?.kind === "FETCH" ? fetchSeed : pageSeed)),
+    });
+
+    const pageRes = await h.get(
+      "/route-cache/APP_PAGE/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/$/static",
+      { kind: "APP_PAGE", isFallback: false },
+    );
+    expect(pageRes).not.toBeNull();
+    expect(pageRes!.cacheControl).toEqual({ revalidate: 60, expire: 3600 });
+    expect(pageRes!.lastModified).toBe(900_000);
+
+    // Soft-stale tag on a non-FETCH seed uses seed.cacheControl.revalidate for SWR shifting
+    // rather than collapsing to blocking -1.
+    await h.revalidateTag("_N_T_/static", { expire: 3600 });
+    const stalePageRes = await h.get(
+      "/route-cache/APP_PAGE/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/$/static",
+      { kind: "APP_PAGE", isFallback: false },
+    );
+    expect(stalePageRes).not.toBeNull();
+    expect(stalePageRes!.cacheControl).toEqual({ revalidate: 60, expire: 3600 });
+    expect(stalePageRes!.lastModified).toBeGreaterThan(-1);
+    expect(stalePageRes!.lastModified).toBeLessThan(1_000_000);
+
+    // FETCH hits must not attach page cacheControl.
+    const fetchRes = await h.get("fetch-hash-1", { kind: "FETCH", tags: ["api"] });
+    expect(fetchRes).not.toBeNull();
+    expect(fetchRes!.cacheControl).toBeUndefined();
+  });
 });

@@ -57,6 +57,7 @@ import {
   BuildStager,
   isBlockedOperatorStatePath,
   prerenderSiblingFiles,
+  resolveTurbopackAdditionalRoots,
   type StageFileOptions,
 } from "./build/staging.js";
 
@@ -558,7 +559,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Isolated per-build staging state (stagedPaths, stagingFailures, rebasedAssetWarnings)
       // so sequential or concurrent builds in the same process never leak state or failures.
-      const stager = new BuildStager({ repoRoot, allowedSourceRoots: [projectDir, repoRoot] });
+      const additionalRoots = resolveTurbopackAdditionalRoots(nextConfig, projectDir);
+      const allowedSourceRoots = [projectDir, repoRoot, ...additionalRoots];
+      const stager = new BuildStager({ repoRoot, allowedSourceRoots, distDir });
 
       // Config and release name are needed by the collision guard below (and the
       // rest of the build); resolve them before any artifact is touched.
@@ -744,6 +747,12 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           (nextConfig.experimental as { caseSensitiveRoutes?: boolean } | undefined)
             ?.caseSensitiveRoutes ?? false,
         requestLogging: nextConfig.logging !== false,
+        ...((nextConfig as { htmlLimitedBots?: string | RegExp }).htmlLimitedBots !== undefined
+          ? {
+              htmlLimitedBots: (nextConfig as { htmlLimitedBots?: string | RegExp })
+                .htmlLimitedBots,
+            }
+          : {}),
         ...(cfg.externalRewrites ? { externalRewrites: cfg.externalRewrites } : {}),
         nextVersion,
         projectDir,
@@ -1048,6 +1057,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       const { poolImageLayout } = await stagePoolContexts({
         projectDir,
         repoRoot,
+        allowedSourceRoots,
         distDir,
         distDirRel,
         absOutputDir,
@@ -1100,6 +1110,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         await stageRoutingServiceContext({
           projectDir,
           repoRoot,
+          allowedSourceRoots,
           distDir,
           distDirRel,
           buildId,

@@ -28,6 +28,7 @@ import {
 } from "../next-runtime/instrumentation.js";
 import {
   getRscConfig,
+  grantsSharedCacheFreshness,
   INTERNAL_EXECUTION_DEADLINE_HEADER,
   manifestNextConfig,
   middlewareMayCoverPath,
@@ -102,6 +103,7 @@ import {
 } from "./valkey-cache/register.js";
 import { createValkeyClient } from "./valkey-cache/client.js";
 import { ValkeyIncrementalCacheHandler } from "./valkey-cache/incremental-cache-handler.js";
+import { poolCacheScope } from "./valkey-cache/keyspace.js";
 import { createBuildSeedLookup } from "./valkey-cache/build-seed-index.js";
 import {
   createPprRouteMatcher,
@@ -602,9 +604,38 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const valkeyUrl = process.env.VALKEY_URL;
   let valkeyHandler: ReturnType<typeof registerValkeyCacheHandler> | undefined;
   if (valkeyUrl) {
+    let workUnitStorageResolved = false;
+    let workUnitAsyncStorage: { getStore?: () => unknown } | undefined;
+    const isStagedRender = (): boolean => {
+      if (!workUnitStorageResolved) {
+        workUnitStorageResolved = true;
+        try {
+          const appReq = createRequire(path.join(process.cwd(), "package.json"));
+          const mod = appReq("next/dist/server/app-render/work-unit-async-storage.external") as {
+            workUnitAsyncStorage?: { getStore?: () => unknown };
+          };
+          if (typeof mod?.workUnitAsyncStorage?.getStore === "function") {
+            workUnitAsyncStorage = mod.workUnitAsyncStorage;
+          }
+        } catch {
+          workUnitAsyncStorage = undefined;
+        }
+      }
+      // Fail safe to staged mode when Next's ALS is unavailable so a cold local front
+      // never introduces async I/O into a staged prerender.
+      if (!workUnitAsyncStorage) return true;
+      const store = workUnitAsyncStorage.getStore?.();
+      return Boolean(
+        store &&
+        typeof store === "object" &&
+        "stagedRendering" in store &&
+        store.stagedRendering != null,
+      );
+    };
     valkeyHandler = registerValkeyCacheHandler({
       url: valkeyUrl,
       buildId,
+      isStagedRender,
       ...(process.env.VALKEY_AUTH ? { password: process.env.VALKEY_AUTH } : {}),
       ...(process.env.VALKEY_CA_CERT ? { caCert: process.env.VALKEY_CA_CERT } : {}),
     });
@@ -631,6 +662,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           ...(process.env.VALKEY_AUTH ? { password: process.env.VALKEY_AUTH } : {}),
           ...(process.env.VALKEY_CA_CERT ? { caCert: process.env.VALKEY_CA_CERT } : {}),
         }),
+        scope: poolCacheScope(),
         buildId,
         seedLookup: createBuildSeedLookup(),
       });
@@ -1379,6 +1411,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     edgeRouteRunner,
     pprRoutes: routingManifest.pprRoutes,
     pprCapableRoutes: routingManifest.pprCapableRoutes,
+    ...(routingManifest.htmlLimitedBots !== undefined
+      ? { htmlLimitedBots: routingManifest.htmlLimitedBots }
+      : {}),
     rscConfig: poolRscConfig,
     externalRewritePolicy: {
       mode: "external-rewrite",
@@ -1678,11 +1713,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // `next start`, which serves the headers() value on matched responses.
         // explicitCacheControlWins pins the precedence: never for the PPR `no-store`
         // verdict, and never weakening a response that itself declares `no-store`.
+        const currentCacheControls = observedCacheControls(args, res);
         if (
           explicitCacheControlWins({
             forced: forcedCacheControl,
             resolvedCacheControl: appCacheControl,
-            responseCacheControls: [...preMergeCacheControls, ...observedCacheControls(args, res)],
+            responseCacheControls: [...preMergeCacheControls, ...currentCacheControls],
           })
         ) {
           // dispatch's resolved-header merge only rewrites a headers ARGUMENT — a serve
@@ -1710,10 +1746,24 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           if (reconciledTag) res.setHeader("cache-tag", reconciledTag);
           return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
         }
+        // When the forced verdict is middleware `no-cache` (not strict `no-store` / preview)
+        // and the response itself already emits a non-empty Cache-Control policy that grants
+        // NO shared-cache freshness (e.g. Next's dynamic `private, no-cache, no-store,
+        // max-age=0, must-revalidate`), preserve that stricter/equivalent header verbatim
+        // instead of downgrading it to bare `no-cache`. Shared-cache alternates and deploy
+        // cache-tags are still stripped so no CDN caches or tags the response.
+        const nonEmptyResponseCacheControls = currentCacheControls
+          .map((cc) => cc.trim())
+          .filter(Boolean);
+        const preserveResponseCacheControl =
+          forcedCacheControl === "no-cache" &&
+          !previewRequest &&
+          nonEmptyResponseCacheControls.length > 0 &&
+          nonEmptyResponseCacheControls.every((cc) => !grantsSharedCacheFreshness(cc));
         // forcedCacheControl is always no-cache/no-store (uncacheable), so a serve site's
-        // preliminary cache-control, alternate CDN cache headers (Expires, CDN-Cache-Control,
-        // Surrogate-Control), AND its CDN cache-tag are all moot — strip them so no CDN
-        // caches the response or receives a stale tag.
+        // preliminary cache-control (unless preserved above), alternate CDN cache headers
+        // (Expires, CDN-Cache-Control, Surrogate-Control), AND its CDN cache-tag are all
+        // moot — strip them so no CDN caches the response or receives a stale tag.
         // The headers argument may be an object, a tuple array, or a FLAT array
         // ([name1, value1, …]) — filterWriteHeadHeadersArg handles every shape Node
         // accepts (a tuple-only filter let the flat form sail past).
@@ -1723,7 +1773,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             args[i] = filterWriteHeadHeadersArg(arg, (name) => {
               const lower = name.toLowerCase();
               return (
-                lower === "cache-control" ||
+                (!preserveResponseCacheControl && lower === "cache-control") ||
                 lower === "cache-tag" ||
                 (SHARED_CACHE_ALTERNATE_HEADERS as readonly string[]).includes(lower)
               );
@@ -1732,7 +1782,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         }
         res.removeHeader("cache-tag");
         for (const alt of SHARED_CACHE_ALTERNATE_HEADERS) res.removeHeader(alt);
-        res.setHeader("cache-control", previewRequest ? "private, no-store" : forcedCacheControl);
+        if (!preserveResponseCacheControl) {
+          res.setHeader("cache-control", previewRequest ? "private, no-store" : forcedCacheControl);
+        }
         return originalWriteHead(...(args as Parameters<typeof originalWriteHead>));
       } as typeof res.writeHead;
       // Accessor instead of a plain assignment: later wrappers install themselves with

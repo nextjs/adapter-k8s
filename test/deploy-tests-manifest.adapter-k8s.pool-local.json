@@ -2,21 +2,11 @@
   "_doc": [
     "Pool-local-only overlay merged by scripts/e2e-local.sh ONLY when running the bare local",
     "pool-server topology (`scripts/e2e-deploy.sh`, no Envoy sidecar and no Valkey).",
-    "Kubernetes / K3s runs do NOT load this file, so Envoy compression, real-Valkey prerender",
-    "seed serving, and deployed-origin Server Action checks stay enabled there."
+    "Kubernetes / K3s runs do NOT load this file, so Envoy compression and real-Valkey",
+    "prerender seed serving stay enabled there."
   ],
   "version": 2,
   "suites": {
-    "test/e2e/app-dir/actions-allowed-origins/app-action-allowed-origins.test.ts": {
-      "_reason": [
-        "Upstream `NextDeployInstance.deployUsingCustomScript()` drops `forcedPort: 'random'` from",
-        "`scriptEnv`, while `scripts/e2e-deploy.sh` uses atomic `PORT=0` to avoid close-to-listen",
-        "port races across concurrent lanes. Consequently the fixture's `next.config.js` bakes",
-        "`allowedOrigins: ['localhost:undefined']` at build time and rejects the spoofed",
-        "`x-forwarded-host` POST."
-      ],
-      "failed": ["app-dir action allowed origins should pass if localhost is set as a safe origin"]
-    },
     "test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts": {
       "_reason": [
         "In the no-Valkey pool-local harness (`emulatePlatformCache = true`), `serveConcretePrerenderSeed`",

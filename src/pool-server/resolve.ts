@@ -86,7 +86,7 @@ export function createLocalResolver(
   // runs when the request matches. Absent → run always.
   middlewareMatchers?: MiddlewareMatcher[] | undefined,
 ) {
-  const routePaths = routingPathnames(manifest.pathnames);
+  const routePaths = routingPathnames(manifest.pathnames, manifest.trailingSlash);
   const resolveRequest = routingPhases(manifest.routeGraph, resolveRoutes);
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
   return {

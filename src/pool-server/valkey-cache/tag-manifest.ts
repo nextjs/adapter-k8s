@@ -14,6 +14,7 @@
 //
 // Watermarks are absolute milliseconds since the epoch, matching Next.
 
+import type { ValkeyClient } from "./client.js";
 import { warnOnce } from "./stream-codec.js";
 
 /**
@@ -31,6 +32,48 @@ export const TAG_MANIFEST_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
  * prefix is outside Next's generated tag namespace, and filterManifestTags rejects it explicitly.
  */
 export const TAG_MANIFEST_EPOCH_FIELD = "\u001fadapter-k8s-epoch";
+
+// Valkey serializes scripts, but two consecutive scripts regularly see the same millisecond.
+// A release-scoped writer snapshots the shared epoch inside the body write. Keep independent
+// epochs on the stale and expired watermarks so a later profile cannot revive an old hard event.
+// Standalone stores retain their original script keys and strict timestamp comparison.
+export function entryEpochKeys(tagsKey: string): string[] {
+  return tagsKey.startsWith("k8s-v2:") ? [tagsKey] : [];
+}
+
+// The pool and Next's cacheHandler are separate bundles in the same Node process.
+// Only the pool installs the async store. Reading its slot needs no Node import, so
+// evaluating the classic handler in an Edge runtime remains safe.
+export interface RenderSnapshot {
+  tagsKey: string;
+  epoch: string | undefined;
+}
+export const renderStoreKey = Symbol.for("adapter-k8s.valkey.render");
+export const renderHost = globalThis as typeof globalThis & {
+  [renderStoreKey]?: import("node:async_hooks").AsyncLocalStorage<RenderSnapshot>;
+};
+
+export function renderEpochArgs(tagsKey: string): string[] {
+  const snapshot = renderHost[renderStoreKey]?.getStore();
+  // No preflight means an unprepared writer. A failed preflight, however, must not let a
+  // render overwrite a peer's fresh result if the store recovers before this write.
+  if (!tagsKey.startsWith("k8s-v2:") || snapshot?.tagsKey !== tagsKey) return [];
+  return [snapshot.epoch ?? "unknown"];
+}
+
+export function entryEpochScript(key: number, expectedArg: number): string {
+  return `
+local epochField = ''
+if KEYS[${key}] then
+  local epoch = redis.call('HGET', KEYS[${key}], '${TAG_MANIFEST_EPOCH_FIELD}') or '0'
+  if not string.match(epoch, '^%d+$') then return redis.error_reply('invalid tag epoch') end
+  -- An event that landed after the request started may predate the SET by many
+  -- milliseconds. Reject it atomically, before any writes, even for an unrelated tag.
+  if ARGV[${expectedArg}] and ARGV[${expectedArg}] ~= epoch then return -1 end
+  epochField = ',"tagEpoch":' .. epoch
+end
+`;
+}
 
 /**
  * How far a replica's clock may differ from the Valkey SERVER clock before the skew is reported
@@ -128,7 +171,7 @@ export function chunkManifestTags(tags: readonly string[]): string[][] {
 
 /**
  * Atomic last-event-wins merge for the shared tag manifest, used by both the V2 and the classic
- * incremental handlers. KEYS[1] is the manifest key; ARGV is `[field, json, field, json, …,
+ * incremental handlers. KEYS[1] is the manifest key, KEYS[2] the optional release expiry index; ARGV is `[field, json, field, json, …,
  * ttlSeconds]` (the trailing TTL refreshes the manifest key's own retention, M11). Each field is
  * overwritten only when the incoming event is `>=` the stored one, so a concurrent older
  * revalidation from another replica can't clobber a newer one. Runs atomically (Redis/Valkey
@@ -175,6 +218,10 @@ local ttlSeconds = tonumber(ARGV[#ARGV])
 local pairCount = #ARGV - 1
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
+-- The fixed-size epoch lets pool requests notice any peer invalidation without HGETALL-ing an
+-- unbounded manifest inside the request path. It shares this script's atomic boundary: a reader
+-- can observe either the old fields+epoch or the new fields+epoch, never a torn update.
+local epoch = redis.call('HINCRBY', KEYS[1], '${TAG_MANIFEST_EPOCH_FIELD}', 1)
 local clamped = 0
 local i = 1
 while i <= pairCount do
@@ -215,14 +262,20 @@ while i <= pairCount do
     if type(nw.stale) == 'number' then nw.stale = nw.stale + shift end
     if type(nw.expired) == 'number' then nw.expired = nw.expired + shift end
     nw.at = effNow
+    if KEYS[2] then
+      if nw.stale then nw.staleEpoch = epoch end
+      if nw.expired then nw.expiredEpoch = epoch end
+    end
     if cur then
       -- M12: per-dimension merge (see the TS docstring) — never whole-field replace.
       -- Treat cjson.null the same as nil so explicit JSON nulls never overwrite stored watermarks.
       if (nw.stale == nil or nw.stale == cjson.null) and cur.stale ~= nil and cur.stale ~= cjson.null then
         nw.stale = cur.stale
+        nw.staleEpoch = cur.staleEpoch
       end
       if (nw.expired == nil or nw.expired == cjson.null) and cur.expired ~= nil and cur.expired ~= cjson.null then
         nw.expired = cur.expired
+        nw.expiredEpoch = cur.expiredEpoch
       end
     end
     incoming = cjson.encode(nw)
@@ -230,15 +283,50 @@ while i <= pairCount do
   redis.call('HSET', KEYS[1], field, incoming)
   i = i + 2
 end
--- The fixed-size epoch lets pool requests notice any peer invalidation without HGETALL-ing an
--- unbounded manifest inside the request path. It shares this script's atomic boundary: a reader
--- can observe either the old fields+epoch or the new fields+epoch, never a torn update.
-redis.call('HINCRBY', KEYS[1], '${TAG_MANIFEST_EPOCH_FIELD}', 1)
 -- M11: bound the manifest's own lifetime, refreshed on each write (entry keys are TTL-bounded;
 -- the manifest must be too, or every deploy leaks a build-namespaced hash forever).
 if ttlSeconds and ttlSeconds > 0 then redis.call('EXPIRE', KEYS[1], ttlSeconds) end
+-- A busy release, unlike a retired build, may never reach the hash's idle TTL. Retire
+-- old fields incrementally, at most two per incoming field. Updating a tag first moves
+-- it out of this range. No scans, and the new epoch covers the removals too.
+if KEYS[2] then
+  -- Publish every field and the epoch before housekeeping. A server that rejects sorted-set
+  -- commands must not leave an updated field invisible to a warmed reader.
+  for j = 1, pairCount, 2 do
+    redis.call('ZADD', KEYS[2], now, ARGV[j])
+  end
+  local old = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now - ttlSeconds * 1000, 'LIMIT', 0, pairCount)
+  if #old > 0 then
+    redis.call('HDEL', KEYS[1], unpack(old))
+    redis.call('ZREM', KEYS[2], unpack(old))
+  end
+  redis.call('EXPIRE', KEYS[2], ttlSeconds)
+end
 return clamped
 `;
+
+export async function updateManifest(
+  client: ValkeyClient,
+  key: string,
+  tags: string[],
+  now: number,
+  durations?: { expire?: number },
+): Promise<void> {
+  const keys = key.startsWith("k8s-v2:") ? [key, key + ":age"] : [key];
+  // Chunked, never truncated. Both Next cache APIs must publish the same epoch and TTL.
+  const event = JSON.stringify(computeTagUpdate(undefined, now, durations));
+  for (const chunk of chunkManifestTags(tags)) {
+    const args = chunk.flatMap((tag) => [tag, event]);
+    const clamped = await client.eval(
+      UPDATE_TAGS_SCRIPT,
+      keys.length,
+      ...keys,
+      ...args,
+      String(TAG_MANIFEST_TTL_SECONDS),
+    );
+    warnOnClockSkewClamp(clamped);
+  }
+}
 
 /**
  * Surface the skew flag/count returned by the server-clocked cache scripts. Entries and tag
@@ -257,6 +345,9 @@ export function warnOnClockSkewClamp(clamped: unknown): void {
 
 /** Per-tag revalidation watermarks (absolute ms). */
 export interface TagState {
+  /** Order within a millisecond. Each dimension may have been updated independently. */
+  staleEpoch?: number;
+  expiredEpoch?: number;
   /** Entry became stale at this time — the stale-while-revalidate boundary. */
   stale?: number;
   /** Entry hard-expired at this time. */
@@ -292,6 +383,8 @@ export function parseTagState(raw: string): TagState | undefined {
   if (stale !== undefined) out.stale = stale;
   const expired = finite(s.expired);
   if (expired !== undefined) out.expired = expired;
+  if (Number.isSafeInteger(s.staleEpoch)) out.staleEpoch = s.staleEpoch as number;
+  if (Number.isSafeInteger(s.expiredEpoch)) out.expiredEpoch = s.expiredEpoch as number;
   out.at = finite(s.at) ?? 0;
   return out;
 }
@@ -309,6 +402,7 @@ export function areTagsExpired(
   entryTimestamp: number,
   manifest: TagManifest,
   now: number,
+  entryEpoch = 0,
 ): boolean {
   for (const tag of tags) {
     const state = manifest.get(tag);
@@ -318,7 +412,12 @@ export function areTagsExpired(
     // must remain immediately expired rather than being resurrected as serveable stale until
     // wall time catches up.
     const effNow = Math.max(now, state?.at ?? 0);
-    if (typeof expiredAt === "number" && expiredAt <= effNow && expiredAt > entryTimestamp) {
+    if (
+      typeof expiredAt === "number" &&
+      expiredAt <= effNow &&
+      (expiredAt > entryTimestamp ||
+        (expiredAt === entryTimestamp && (state?.expiredEpoch ?? 0) > entryEpoch))
+    ) {
       return true;
     }
   }
@@ -333,10 +432,16 @@ export function areTagsStale(
   tags: readonly string[],
   entryTimestamp: number,
   manifest: TagManifest,
+  entryEpoch = 0,
 ): boolean {
   for (const tag of tags) {
-    const staleAt = manifest.get(tag)?.stale ?? 0;
-    if (staleAt > entryTimestamp) return true;
+    const state = manifest.get(tag);
+    const staleAt = state?.stale ?? 0;
+    if (
+      staleAt > entryTimestamp ||
+      (staleAt === entryTimestamp && (state?.staleEpoch ?? 0) > entryEpoch)
+    )
+      return true;
   }
   return false;
 }
@@ -401,13 +506,21 @@ export type Freshness =
  * future expire watermark is stale-while-revalidate.
  */
 export function evaluateEntry(
-  entry: { timestamp: number; revalidate: number; expire: number; tags: readonly string[] },
+  entry: {
+    timestamp: number;
+    tagEpoch?: number;
+    revalidate: number;
+    expire: number;
+    tags: readonly string[];
+  },
   manifest: TagManifest,
   now: number,
 ): Freshness {
   if (now > entry.timestamp + entry.expire * 1000) return { state: "expired" };
-  if (areTagsExpired(entry.tags, entry.timestamp, manifest, now)) return { state: "expired" };
+  if (areTagsExpired(entry.tags, entry.timestamp, manifest, now, entry.tagEpoch))
+    return { state: "expired" };
   if (now > entry.timestamp + entry.revalidate * 1000) return { state: "expired" };
-  if (areTagsStale(entry.tags, entry.timestamp, manifest)) return { state: "stale" };
+  if (areTagsStale(entry.tags, entry.timestamp, manifest, entry.tagEpoch))
+    return { state: "stale" };
   return { state: "fresh", revalidate: entry.revalidate };
 }

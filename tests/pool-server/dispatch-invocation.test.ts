@@ -2098,3 +2098,651 @@ describe("prerendered APP_ROUTE non-read methods (auto-implemented OPTIONS)", ()
     });
   }
 });
+
+describe("htmlLimitedBots & x-next-prelude-metadata on PPR document requests", () => {
+  function captureInvoker() {
+    const calls: any[] = [];
+    const invoker = vi.fn(async (args: any) => {
+      calls.push(args);
+    });
+    return { calls, invoker };
+  }
+
+  it("bypasses PPR shell injection and stored complete entries for HTML-limited bots, while streaming for Googlebot and browsers", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-bots-"));
+    const shellFile = path.join(dir, "ppr-page.html");
+    writeFileSync(shellFile, "<html>shell</html>");
+    try {
+      const { calls, invoker } = captureInvoker();
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/ppr-page", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        pprRoutes: {
+          "/ppr-page": {
+            postponedState: "build-token",
+            fallbackFilePath: shellFile,
+            initialHeaders: {
+              "x-next-prelude-metadata": "0",
+              "x-shell-header": "yes",
+            },
+          },
+        },
+        incrementalCacheShared: true,
+        localHandlerInvoker: invoker as any,
+      });
+
+      // Default HTML-limited bot (Discordbot) -> non-minimal blocking metadata render, no shell injected.
+      const botReq = mockReq("/ppr-page", { "user-agent": "Discordbot/2.0" });
+      await dispatcher.dispatch(
+        botReq,
+        mockRes(),
+        routeResolution({ matchedPathname: "/ppr-page" }),
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0].minimalMode).toBe(false);
+      expect(calls[0].capturePostponedState).toBe(false);
+      expect(calls[0].responsePrefix).toBeUndefined();
+      expect((botReq as any)[Symbol.for("NextInternalRequestMeta")]?.postponed).toBeUndefined();
+
+      // Googlebot (headless browser) -> still uses PPR shell and preserves x-next-prelude-metadata.
+      const googleReq = mockReq("/ppr-page", {
+        "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+      });
+      await dispatcher.dispatch(
+        googleReq,
+        mockRes(),
+        routeResolution({ matchedPathname: "/ppr-page" }),
+      );
+      expect(calls).toHaveLength(2);
+      expect(calls[1].minimalMode).toBe(true);
+      expect(calls[1].responsePrefix?.filePath).toBe(shellFile);
+      expect(calls[1].responsePrefix?.headers?.["x-next-prelude-metadata"]).toBe("0");
+      expect(calls[1].responsePrefix?.headers?.["x-shell-header"]).toBe("yes");
+      expect((googleReq as any)[Symbol.for("NextInternalRequestMeta")]?.postponed).toBe(
+        "build-token",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips stored complete-entry direct serve for bots, and still serves segment prefetches cached under wildcard htmlLimitedBots", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-wildcard-bots-"));
+    const shellFile = path.join(dir, "ppr-page.html");
+    writeFileSync(shellFile, "<html>shell</html>");
+    try {
+      const { calls, invoker } = captureInvoker();
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/ppr-page", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        pprRoutes: {
+          "/ppr-page": {
+            postponedState: "build-token",
+            fallbackFilePath: shellFile,
+          },
+        },
+        htmlLimitedBots: ".*",
+        incrementalCacheShared: true,
+        platformCache: {
+          read: async () => null,
+          readStored: async () => ({
+            lastModified: Date.now(),
+            value: {
+              kind: "APP_PAGE",
+              html: "<html>complete-cached</html>",
+              headers: { "x-next-prelude-metadata": "0", "x-ok": "1" },
+              status: 200,
+              segmentData: new Map([["/__PAGE__", Buffer.from("cached-segment-bytes")]]),
+            },
+          }),
+        },
+        localHandlerInvoker: invoker as any,
+      });
+
+      // Document request with wildcard htmlLimitedBots -> skips stored complete entry, runs non-minimal.
+      const docRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/ppr-page", { "user-agent": "Mozilla/5.0 Chrome/130.0" }),
+        docRes,
+        routeResolution({ matchedPathname: "/ppr-page" }),
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0].minimalMode).toBe(false);
+      expect(calls[0].capturePostponedState).toBe(false);
+
+      // Segment prefetch with wildcard htmlLimitedBots -> STILL served directly from cache!
+      const segRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/ppr-page", {
+          "user-agent": "Mozilla/5.0 Chrome/130.0",
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/__PAGE__",
+        }),
+        segRes,
+        routeResolution({ matchedPathname: "/ppr-page" }),
+      );
+      expect(calls).toHaveLength(1);
+      expect(segRes._status).toBe(200);
+      expect(segRes._body).toBe("cached-segment-bytes");
+      expect(segRes._headers["x-nextjs-postponed"]).toBe("2");
+      expect(segRes._headers["x-nextjs-prerender"]).toBe("1");
+      expect(segRes._headers["x-next-prelude-metadata"]).toBeUndefined();
+
+      // Oversized UA (>1024 bytes) -> skips bot regex and serves stored complete entry preserving x-next-prelude-metadata.
+      const oversizedRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/ppr-page", { "user-agent": "x".repeat(1025) }),
+        oversizedRes,
+        routeResolution({ matchedPathname: "/ppr-page" }),
+      );
+      expect(calls).toHaveLength(1);
+      expect(oversizedRes._body).toBe("<html>complete-cached</html>");
+      expect(oversizedRes._headers["x-next-prelude-metadata"]).toBe("0");
+      expect(oversizedRes._headers["x-ok"]).toBe("1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bypasses concrete static prerender seed carrying x-next-prelude-metadata: 0 for HTML-limited bots, preserves it for browsers, and omits it on segment prefetches", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-prelude-static-"));
+    const htmlFile = path.join(dir, "page.html");
+    const segFile = path.join(dir, "_tree.segment.rsc");
+    writeFileSync(htmlFile, "<html>static-prelude</html>");
+    writeFileSync(segFile, "0:segment-bytes");
+    try {
+      const { calls, invoker } = captureInvoker();
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/static-meta", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        rscConfig: {
+          header: "rsc",
+          suffix: ".rsc",
+          prefetchSegmentHeader: "next-router-segment-prefetch",
+          prefetchSegmentDirSuffix: ".segments",
+          prefetchSegmentSuffix: ".segment.rsc",
+        },
+        staticAssets: [
+          {
+            pathname: "/static-meta",
+            filePath: htmlFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+            ppr: false,
+            revalidate: false,
+            headers: {
+              "X-Next-Prelude-Metadata": "0",
+              "x-keep": "yes",
+            },
+          },
+          {
+            pathname: "/static-meta.segments/_tree.segment.rsc",
+            filePath: segFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+            ppr: false,
+            revalidate: false,
+            headers: {
+              "X-Next-Prelude-Metadata": "0",
+              "x-keep": "yes",
+            },
+          },
+        ],
+        htmlLimitedBots: "CustomMetaBot",
+        localHandlerInvoker: invoker as any,
+      });
+
+      // Normal browser -> served directly from seed, x-next-prelude-metadata preserved.
+      const browserRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/static-meta", { "user-agent": "Mozilla/5.0" }),
+        browserRes,
+        routeResolution({ matchedPathname: "/static-meta" }),
+      );
+      expect(calls).toHaveLength(0);
+      expect(browserRes._body).toBe("<html>static-prelude</html>");
+      expect(browserRes._headers["x-keep"]).toBe("yes");
+      expect(browserRes._headers["x-next-prelude-metadata"]).toBe("0");
+
+      // Segment prefetch direct serve -> never emits x-next-prelude-metadata.
+      const segRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/static-meta", {
+          "user-agent": "Mozilla/5.0",
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/_tree",
+        }),
+        segRes,
+        routeResolution({ matchedPathname: "/static-meta.segments/_tree.segment.rsc" }),
+      );
+      expect(calls).toHaveLength(0);
+      expect(segRes._body).toBe("0:segment-bytes");
+      expect(
+        Object.keys(segRes._headers).some((k) => k.toLowerCase() === "x-next-prelude-metadata"),
+      ).toBe(false);
+
+      // HTML-limited bot -> bypasses seed and runs handler non-minimally for blocking metadata.
+      await dispatcher.dispatch(
+        mockReq("/static-meta", { "user-agent": "CustomMetaBot/1.0" }),
+        mockRes(),
+        routeResolution({ matchedPathname: "/static-meta" }),
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0].minimalMode).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fully-keyed runtime-capture persistence with partialPrefetching=false", () => {
+  it("runs non-minimal for fully-keyed runtime-capture with shared cache even when partialPrefetching is false", async () => {
+    const dispatchWithAllowQuery = async (allowQuery: string[]) => {
+      const calls: any[] = [];
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/ensure/[category]/[id]", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        pprRoutes: {},
+        pprCapableRoutes: {
+          "/ensure/[category]/[id]": { rootParams: [], allowQuery },
+        },
+        incrementalCacheShared: true,
+        partialPrefetching: false,
+        localHandlerInvoker: (async (args: any) => {
+          calls.push(args);
+        }) as any,
+      });
+      await dispatcher.dispatch(
+        mockReq("/ensure/books/42"),
+        mockRes(),
+        routeResolution({
+          matchedPathname: "/ensure/[category]/[id]",
+          routeMatches: { category: "books", id: "42" },
+        }),
+      );
+      return calls[0];
+    };
+
+    const fullyKeyed = await dispatchWithAllowQuery(["nxtPcategory", "nxtPid"]);
+    expect(fullyKeyed.minimalMode).toBe(false);
+    expect(fullyKeyed.capturePostponedState).toBe(false);
+
+    const unkeyed = await dispatchWithAllowQuery([]);
+    expect(unkeyed.minimalMode).toBe(true);
+    expect(unkeyed.capturePostponedState).toBe(true);
+  });
+});
+
+describe("stored segment-prefetch fast path guard and prerender headers", () => {
+  const rscConfig = {
+    header: "rsc",
+    varyHeader: "rsc",
+    prefetchHeader: "next-router-prefetch",
+    didPostponeHeader: "x-nextjs-postponed",
+    contentTypeHeader: "text/x-component",
+    suffix: ".rsc",
+    prefetchSuffix: ".prefetch.rsc",
+    prefetchSegmentHeader: "next-router-segment-prefetch",
+    prefetchSegmentSuffix: ".segment.rsc",
+    prefetchSegmentDirSuffix: ".segments",
+  };
+
+  it("skips the stored segment-prefetch fast path when nextOwnsVariant is true (partialPrefetching=true)", async () => {
+    const calls: any[] = [];
+    const readStored = vi.fn().mockResolvedValue({
+      lastModified: Date.now(),
+      value: {
+        kind: "APP_PAGE",
+        segmentData: new Map([["/__PAGE__", Buffer.from("stored-seg")]]),
+      },
+    });
+    const dispatcher = createDispatcher({
+      handlerLoader: handlerLoaderFor("/items/[id]", vi.fn(), "APP_PAGE"),
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [
+        {
+          pathname: "/items/[id].segments/__PAGE__.segment.rsc",
+          filePath: ".next/server/app/items/[id].segments/__PAGE__.segment.rsc",
+          cacheControl: "public, max-age=0, must-revalidate",
+          prerender: true,
+          ppr: true,
+        },
+      ],
+      outputIds: ["/items/[id]"],
+      pprRoutes: {
+        "/items/[id]": {
+          postponedState: "tok",
+          fallbackFilePath: ".next/server/app/items/[id].html",
+        },
+      },
+      incrementalCacheShared: true,
+      partialPrefetching: true,
+      rscConfig,
+      platformCache: {
+        read: async () => null,
+        readStored,
+      },
+      localHandlerInvoker: (async (args: any) => {
+        calls.push(args);
+      }) as any,
+    });
+
+    await dispatcher.dispatch(
+      mockReq("/items/1", {
+        rsc: "1",
+        "next-router-prefetch": "1",
+        "next-router-segment-prefetch": "/__PAGE__",
+      }),
+      mockRes(),
+      routeResolution({ matchedPathname: "/items/[id].segments/__PAGE__.segment.rsc" }),
+    );
+
+    expect(readStored).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].minimalMode).toBe(false);
+  });
+
+  it("emits x-nextjs-prerender: 1 (and x-nextjs-deployment-id when configured) on stored segment fast path when nextOwnsVariant is false", async () => {
+    const prevDpl = process.env.NEXT_DEPLOYMENT_ID;
+    process.env.NEXT_DEPLOYMENT_ID = "dpl-seg-123";
+    try {
+      const invoker = vi.fn();
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/items/[id]", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [
+          {
+            pathname: "/items/[id].segments/__PAGE__.segment.rsc",
+            filePath: ".next/server/app/items/[id].segments/__PAGE__.segment.rsc",
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+            ppr: true,
+          },
+        ],
+        outputIds: ["/items/[id]"],
+        incrementalCacheShared: true,
+        partialPrefetching: false,
+        rscConfig,
+        platformCache: {
+          read: async () => null,
+          readStored: async () => ({
+            lastModified: Date.now(),
+            value: {
+              kind: "APP_PAGE",
+              segmentData: new Map([["/__PAGE__", Buffer.from("stored-seg-body")]]),
+            },
+          }),
+        },
+        localHandlerInvoker: invoker as any,
+      });
+
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/items/1", {
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/__PAGE__",
+        }),
+        res,
+        routeResolution({ matchedPathname: "/items/[id].segments/__PAGE__.segment.rsc" }),
+      );
+
+      // The foreground response is served directly from stored segmentData (only the detached
+      // background shell fill, if any, may invoke the handler with discardResponse: true).
+      expect(invoker.mock.calls.filter((c) => !c[0].discardResponse)).toHaveLength(0);
+      expect(res._status).toBe(200);
+      expect(res._body).toBe("stored-seg-body");
+      expect(res._headers["x-nextjs-postponed"]).toBe("2");
+      expect(res._headers["x-nextjs-prerender"]).toBe("1");
+      expect(res._headers["x-nextjs-deployment-id"]).toBe("dpl-seg-123");
+    } finally {
+      if (prevDpl === undefined) delete process.env.NEXT_DEPLOYMENT_ID;
+      else process.env.NEXT_DEPLOYMENT_ID = prevDpl;
+    }
+  });
+});
+
+describe("shared terminal shell revalidation (partialPrefetching=false)", () => {
+  it("checks _N_T_<concreteReadPath> in checkShellStale and drops out to non-minimal regeneration on miss", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-shared-shell-"));
+    const shellFile = path.join(dir, "shell.html");
+    writeFileSync(shellFile, "<html>build-shell-b</html>");
+    try {
+      const calls: any[] = [];
+      const checkShellStale = vi.fn(async (tags: string[]) => tags.includes("_N_T_/prefix/b/foo"));
+      const readStored = vi.fn().mockResolvedValue(null);
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/prefix/[one]/[two]", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        outputIds: ["/prefix/[one]/[two]"],
+        pprRoutes: {
+          "/prefix/b/[two]": {
+            postponedState: "build-token-b",
+            fallbackFilePath: shellFile,
+            tags: ["_N_T_/prefix/b/[two]"],
+            allowQuery: ["nxtPone"],
+          },
+        },
+        incrementalCacheShared: true,
+        partialPrefetching: false,
+        checkShellStale,
+        platformCache: {
+          read: async () => null,
+          readStored,
+        },
+        localHandlerInvoker: (async (args: any) => {
+          calls.push(args);
+        }) as any,
+      });
+
+      const req = mockReq("/prefix/b/foo");
+      await dispatcher.dispatch(
+        req,
+        mockRes(),
+        routeResolution({
+          matchedPathname: "/prefix/b/[two]",
+          routeMatches: { one: "b", two: "foo" },
+        }),
+      );
+
+      expect(checkShellStale).toHaveBeenCalledWith(["_N_T_/prefix/b/[two]", "_N_T_/prefix/b/foo"]);
+      expect(readStored.mock.calls.map((c) => c[0])).toEqual(["/prefix/b/foo", "/prefix/b/[two]"]);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].minimalMode).toBe(false);
+      expect(calls[0].capturePostponedState).toBe(false);
+      expect(calls[0].responsePrefix).toBeUndefined();
+      expect((req as any)[Symbol.for("NextInternalRequestMeta")]?.postponed).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serves a revalidated shared terminal shell stored under exact handlerPprPathname for siblings without cross-branch leakage", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-shared-shell-hit-"));
+    const shellFileB = path.join(dir, "shell-b.html");
+    const shellFileC = path.join(dir, "shell-c.html");
+    writeFileSync(shellFileB, "<html>build-shell-b</html>");
+    writeFileSync(shellFileC, "<html>build-shell-c</html>");
+    try {
+      const calls: any[] = [];
+      const readKeys: string[] = [];
+      const storedByKey = new Map<string, any>([
+        [
+          "/prefix/b/[two]",
+          {
+            lastModified: Date.now(),
+            value: {
+              kind: "APP_PAGE",
+              html: "<html>revalidated-shell-b</html>",
+              postponed: "regen-token-b",
+              headers: {},
+              status: 200,
+            },
+          },
+        ],
+      ]);
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/prefix/[one]/[two]", vi.fn(), "APP_PAGE"),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        outputIds: ["/prefix/[one]/[two]"],
+        pprRoutes: {
+          "/prefix/b/[two]": {
+            postponedState: "build-token-b",
+            fallbackFilePath: shellFileB,
+            tags: ["_N_T_/prefix/b/[two]"],
+            allowQuery: ["nxtPone"],
+          },
+          "/prefix/c/[two]": {
+            postponedState: "build-token-c",
+            fallbackFilePath: shellFileC,
+            tags: ["_N_T_/prefix/c/[two]"],
+            allowQuery: ["nxtPone"],
+          },
+        },
+        incrementalCacheShared: true,
+        partialPrefetching: false,
+        checkShellStale: async (tags) => tags.includes("_N_T_/prefix/b/foo"),
+        platformCache: {
+          read: async () => null,
+          readStored: async (key: string) => {
+            readKeys.push(key);
+            return storedByKey.get(key) ?? null;
+          },
+        },
+        localHandlerInvoker: (async (args: any) => {
+          calls.push(args);
+        }) as any,
+      });
+
+      // Both /prefix/b/foo and /prefix/b/bar receive the revalidated /prefix/b/[two] shell.
+      for (const sibling of ["foo", "bar"]) {
+        const req = mockReq(`/prefix/b/${sibling}`);
+        await dispatcher.dispatch(
+          req,
+          mockRes(),
+          routeResolution({
+            matchedPathname: "/prefix/b/[two]",
+            routeMatches: { one: "b", two: sibling },
+          }),
+        );
+        const last = calls.at(-1);
+        expect(last.minimalMode).toBe(true);
+        expect(last.responsePrefix?.content?.toString()).toBe("<html>revalidated-shell-b</html>");
+        expect((req as any)[Symbol.for("NextInternalRequestMeta")]?.postponed).toBe(
+          "regen-token-b",
+        );
+      }
+
+      // /prefix/c/foo matches /prefix/c/[two] and never reads or receives /prefix/b/[two].
+      readKeys.length = 0;
+      const reqC = mockReq("/prefix/c/foo");
+      await dispatcher.dispatch(
+        reqC,
+        mockRes(),
+        routeResolution({
+          matchedPathname: "/prefix/c/[two]",
+          routeMatches: { one: "c", two: "foo" },
+        }),
+      );
+      expect(readKeys).toEqual(["/prefix/c/foo", "/prefix/c/[two]"]);
+      expect(calls.at(-1).minimalMode).toBe(true);
+      expect(calls.at(-1).responsePrefix?.filePath).toBe(shellFileC);
+      expect((reqC as any)[Symbol.for("NextInternalRequestMeta")]?.postponed).toBe("build-token-c");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("dynamic template handler resolution for concrete segment prefetches", () => {
+  it("resolves dynamic template handler for .segments/...segment.rsc and invokes Next under partialPrefetching", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-static-to-partial-"));
+    const segFile = path.join(dir, "_tree.segment.rsc");
+    writeFileSync(segFile, "stale-disk-segment");
+    try {
+      const calls: any[] = [];
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/static-to-partial-rsc/[kind]", vi.fn(), "APP_PAGE"),
+        outputIds: ["/static-to-partial-rsc/[kind]"],
+        poolName: "ssr",
+        buildId: "test123",
+        rscConfig: {
+          header: "rsc",
+          suffix: ".rsc",
+          prefetchSegmentHeader: "next-router-segment-prefetch",
+          prefetchSegmentDirSuffix: ".segments",
+          prefetchSegmentSuffix: ".segment.rsc",
+        },
+        staticAssets: [
+          {
+            pathname: "/static-to-partial-rsc/runtime-prefetch.segments/_tree.segment.rsc",
+            filePath: segFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            prerender: true,
+            ppr: false,
+            revalidate: false,
+          },
+        ],
+        incrementalCacheShared: true,
+        partialPrefetching: true,
+        localHandlerInvoker: (async (args: any) => {
+          calls.push(args);
+        }) as any,
+      });
+
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/static-to-partial-rsc/runtime-prefetch", {
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/_tree",
+        }),
+        res,
+        routeResolution({
+          matchedPathname: "/static-to-partial-rsc/runtime-prefetch.segments/_tree.segment.rsc",
+        }),
+      );
+
+      // Must resolve to the owning dynamic template handler and invoke Next rather than serving
+      // the stale handlerless disk segment.
+      expect(calls).toHaveLength(1);
+      expect(calls[0].matchedPathname).toBe("/static-to-partial-rsc/[kind]");
+      expect(res._body).not.toBe("stale-disk-segment");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -617,12 +617,14 @@ export async function stageMonorepoNodeModules(
   repoRoot: string,
   absSharedStageDir: string,
   sharedNodeModulesDest: string,
+  allowedSourceRoots?: readonly string[],
 ): Promise<void> {
   const realProjectDir = await realpath(projectDir).catch(() => path.resolve(projectDir));
   const realStageDir = path.join(realProjectDir, absSharedStageDir);
   const approvedRoots = await resolveCanonicalRoots([
     realProjectDir,
     repoRoot,
+    ...(allowedSourceRoots ?? []),
     ADAPTER_PACKAGE_ROOT,
     ...parseEnvAllowedAssetRoots(),
   ]);

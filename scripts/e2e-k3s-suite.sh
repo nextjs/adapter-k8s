@@ -79,6 +79,8 @@ if [[ -n $(find "$NEXTJS_DIR/test" -name '*.results.json' -newer "$K3S_SUITE_DIR
   echo "Unexpected future-dated results in the Next checkout" >&2
   exit 1
 fi
+compgen -e | sort > "$K3S_SUITE_DIR/.env-baseline"
+export ADAPTER_K8S_E2E_ENV_SNAPSHOT="$K3S_SUITE_DIR/.env-baseline"
 cd "$root"
 bash "$here/e2e-local.sh" "$pattern" v16.5.1 >"$K3S_SUITE_DIR/runner.log" 2>&1 &
 runner=$!

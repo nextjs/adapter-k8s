@@ -211,6 +211,16 @@
         "otel-middleware-trace - middleware (edge runtime) traces /rewrite with an incoming traceparent",
         "otel-middleware-trace - middleware (edge runtime) traces instrumentation registration in the triggering request"
       ]
+    },
+    "test/e2e/app-dir/actions-allowed-origins/app-action-allowed-origins.test.ts": {
+      "_reason": [
+        "Upstream `NextDeployInstance.deployUsingCustomScript()` drops `forcedPort: 'random'` from",
+        "`scriptEnv`, while both custom deploy scripts (`scripts/e2e-deploy.sh` and",
+        "`scripts/e2e-k3s-deploy.sh`) bind ephemeral ports dynamically. Consequently the fixture's",
+        "`next.config.js` bakes `allowedOrigins: ['localhost:undefined']` at build time and rejects",
+        "the spoofed `x-forwarded-host` POST."
+      ],
+      "failed": ["app-dir action allowed origins should pass if localhost is set as a safe origin"]
     }
   },
   "rules": {

@@ -1101,12 +1101,13 @@ export function extractRouteParams(
   for (const match of matchedPathname.matchAll(/\[\[?\.\.\.([^\]]+)\]\]?|\[([^\]]+)\]/g)) {
     const name = match[1] ?? match[2];
     if (!name) continue;
-    const value = routeMatches?.[name] ?? routeMatches?.[`nxtP${name}`];
+    const value =
+      routeMatches?.[name] ?? routeMatches?.[`nxtP${name}`] ?? routeMatches?.[`nxtI${name}`];
     // `x-route-matches` is JSON from the trusted routing tier, not a runtime-enforced TypeScript
     // value. A buggy or skewed tier can therefore send an array/object here. Never coerce it
     // into a handler param, and never let a catch-all call `.split()` on it: an invalid routing
     // hint is a bounded missing param, not a reason for the pool to answer 500.
-    if (typeof value !== "string" || value.startsWith("$nxtP")) continue;
+    if (typeof value !== "string" || /^\$nxt[PI]/.test(value)) continue;
     if (match[1]) {
       const segments = value.split("/");
       // With `trailingSlash: true`, @next/routing can preserve the terminal slash in a

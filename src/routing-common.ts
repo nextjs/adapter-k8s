@@ -1619,16 +1619,47 @@ export function middlewareMayCoverPath(
 // @next/routing compares URL.pathname verbatim, including afterFiles destinations.
 // Keep the URL representation through invocation, but select pools and outputs
 // with the exact manifest identity. Literal %20 and a space must stay distinct.
-export function routingPathnames(pathnames: string[]) {
+export function routingPathnames(pathnames: string[], trailingSlash = false) {
   const outputs = new Map<string, string>();
-  const paths = pathnames.map((pathname) => {
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const encoded: Array<{ pathname: string; wire: string }> = [];
+  for (const pathname of pathnames) {
     const wire = encodeURI(pathname)
       .replace(/%5B/gi, "[")
       .replace(/%5D/gi, "]")
       .replace(/%25(2f|23|3f|5c)/gi, "%$1");
     if (wire !== pathname) outputs.set(wire, pathname);
-    return wire;
-  });
+    if (!seen.has(wire)) {
+      seen.add(wire);
+      paths.push(wire);
+    }
+    encoded.push({ pathname, wire });
+  }
+  if (trailingSlash) {
+    for (const { pathname, wire } of encoded) {
+      // With trailingSlash: true, @next/routing's exact-match `matchesPathname`
+      // sees slash-terminated request pathnames (e.g. "/parallel-scroll/nav/").
+      // Register a trailing-slash alias mapped back to the canonical manifest
+      // pathname so static routes still hit `routes.onMatch` (e.g. emitting
+      // `x-nextjs-deployment-id`). Skip internal `/_next/` paths and file
+      // extensions (.rsc, .json, .ico, ...) while keeping interception markers
+      // such as `/(.)modal`.
+      if (
+        wire !== "/" &&
+        !wire.endsWith("/") &&
+        !wire.startsWith("/_next/") &&
+        !/\.[a-z][a-z0-9]*$/i.test(wire)
+      ) {
+        const withSlash = `${wire}/`;
+        if (!seen.has(withSlash)) {
+          seen.add(withSlash);
+          paths.push(withSlash);
+          if (!outputs.has(withSlash)) outputs.set(withSlash, pathname);
+        }
+      }
+    }
+  }
   return {
     paths,
     output(pathname: string | undefined) {
@@ -2505,19 +2536,19 @@ export function resolveRscOutput(
 // (URLSearchParams.set collapse restoration, nxtP/_rsc filtering, sentinel
 // handling) are documented on each function.
 
-/** Drop @next/routing internal capture params (dynamic-route captures nxtP*, the
- * RSC union query _rsc) so they don't leak into handler URLs or client-facing
- * rewrite headers. */
+/** Drop @next/routing internal capture params (dynamic-route captures nxtP*,
+ * interception captures nxtI*, and the RSC union query _rsc) so they don't leak
+ * into handler URLs or client-facing rewrite headers. */
 export function filterInternalQuery(
   query: Record<string, string | string[]> | undefined,
 ): Record<string, string | string[]> | undefined {
   if (!query) return undefined;
   const out: Record<string, string | string[]> = Object.create(null);
   for (const [k, v] of Object.entries(query)) {
-    if (k.startsWith("nxtP") || k === "_rsc") continue;
+    if (k.startsWith("nxtP") || k.startsWith("nxtI") || k === "_rsc") continue;
     const values = Array.isArray(v) ? v : [v];
     // oxlint-disable-next-line unicorn/prefer-string-starts-ends-with
-    if (values.some((value) => /^\$nxtP/.test(value))) continue;
+    if (values.some((value) => /^\$nxt[PI]/.test(value))) continue;
     out[k] = v;
   }
   return out;
@@ -2552,7 +2583,7 @@ export function sanitizeRouteMatches(
   const unresolvedValues = new Set(
     // RegExp.test retains the previous coercion behaviour at this trust boundary.
     // oxlint-disable-next-line unicorn/prefer-string-starts-ends-with
-    Object.values(matches).filter((value) => /^\$nxtP/.test(value)),
+    Object.values(matches).filter((value) => /^\$nxt[PI]/.test(value)),
   );
   const sanitized: Record<string, string> = Object.create(null);
   let count = 0;
@@ -2800,10 +2831,10 @@ export function computeRewriteInvocation(args: {
   // /one/two leaves BOTH paths matching /[locale]/[...pages] with different params.
   const targetPathRaw =
     args.invocationTarget?.pathname ?? (args.isRscRequest ? undefined : args.resolvedPathname);
-  // An unmatched optional catch-all is represented internally as `/$nxtP<param>`.
+  // An unmatched optional catch-all is represented internally as `/$nxtP<param>` (or `$nxtI<param>`).
   // It is a routing sentinel, never a handler URL.
   const hasUnresolvedDynamicSentinel =
-    targetPathRaw?.includes("$nxtP") || /%24nxtP/i.test(targetPathRaw ?? "");
+    /\$nxt[PI]/.test(targetPathRaw ?? "") || /%24nxt[PI]/i.test(targetPathRaw ?? "");
   if (targetPathRaw && !hasUnresolvedDynamicSentinel && !args.isDataRequest) {
     const targetPath = stripAddedLocale(targetPathRaw, args.addedLocale);
     if (args.isRscRequest) {
@@ -2882,7 +2913,7 @@ export function computeRewriteSignalHeaders(args: {
   // router a pathname whose segment count does not match the route tree, which is exactly the
   // failure `client/route-params.ts` documents ("could happen if the x-nextjs-rewritten-path
   // header is incorrectly set").
-  if (targetPathname.includes("$nxtP") || /%24nxtP/i.test(targetPathname)) return {};
+  if (/\$nxt[PI]/.test(targetPathname) || /%24nxt[PI]/i.test(targetPathname)) return {};
 
   const rewrittenPath = stripAddedLocale(targetPathname, args.addedLocale);
   const rewrittenSearch = buildQueryString(args.invocationQuery);

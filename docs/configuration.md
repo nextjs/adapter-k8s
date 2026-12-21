@@ -86,7 +86,7 @@ cache: {
 },
 ```
 
-- Managed Memorystore instances are created with AUTH + TLS by default; pods connect over `rediss://` with credentials injected from a cluster Secret. Treat one instance as one tenant—the per-build key namespace is not a security boundary. See [SECURITY.md](../SECURITY.md#cache-security) for the `auth` tri-state and why the default is what it is.
+- Managed Memorystore instances are created with AUTH + TLS by default; pods connect over `rediss://` with credentials injected from a cluster Secret. Use a dedicated instance per tenant. Key prefixes provide no access control. See [SECURITY.md](../SECURITY.md#cache-security) for the `auth` tri-state and why the default is what it is.
 - Never put a literal `cache.password` in `adapter.config.mjs` (it's typically committed); inject it from the environment.
 - Cross-replica PPR-shell and ISR revalidation requires Node middleware (`proxy.ts`, Next 16.2's replacement for edge `middleware.ts`). Apps still on edge middleware keep cross-replica `use cache` but fall back to per-replica shell/ISR revalidation.
 - Cache reads degrade to a miss on store failure—a cache outage slows the site; it does not take it down.
@@ -99,9 +99,34 @@ An existing instance is reused only when its size, tier, canonical VPC project/n
 
 Changing the managed-cache project or region in place is rejected because the current lifecycle records one paid instance and cannot yet replace it without orphaning the old one. Destroy and recreate intentionally for those coordinate changes.
 
-### Dragonfly (verified)
+### Cache tags across deployments
 
-[Dragonfly](https://www.dragonflydb.io/) works as the `valkey`/`redis` provider endpoint: **fully compatible, verified live on v1.40.1** across the handler's entire wire surface — GET/SET EX/SET NX EX (the revalidation lock), hashes, MULTI/EXEC transactional entry writes, binary payloads up to the handlers' 16 MiB cap, the tag-manifest Lua script (including its server-`TIME` clock rebasing and `cjson`), 1-year TTLs, and AUTH via `requirepass`. Cross-pod ISR, `revalidatePath`, and `revalidateTag` all behaved identically to Valkey in a live multi-pod app.
+Pool pods share tag invalidations across builds that use the same Kubernetes namespace,
+Helm release name and Valkey database. Cached page bodies and `use cache` values stay
+private to each build. For example, if the active build expires a product tag, rolling
+back to the previous build requires that build to regenerate the tagged page. A mutation
+handled by a retained build also invalidates the active build's tag. Use consistent tags
+for shared data across versions.
+
+The handlers use a release-wide counter to order writes and invalidations even when
+they share a millisecond. If the counter changes during a prepared pool request, the
+request can still return its result, but Valkey rejects its late cache writes. This
+can also cause a cache miss when the changed tag was unrelated to the request.
+
+Both builds must run the updated cache handlers and chart. The first upgrade starts with
+cold runtime entries. An older rollback image still uses its own tag history. Changing
+the cache endpoint or the release identity also separates invalidations. Independent
+clusters sharing a database should use distinct namespace and release combinations.
+
+The shared tag history uses a 30-day retention window. After that window or cache loss,
+do not rely on an invalidation to suppress an old baked page. Within the window a
+matching event can also suppress a newer build's baked page, since the build machine
+and Valkey clocks may differ. Runtime entries use Valkey time. The expiry index requires
+`ZADD`, `ZRANGEBYSCORE`, `ZREM` and `HDEL` in the tag update script.
+
+### Dragonfly
+
+[Dragonfly](https://www.dragonflydb.io/) v1.40.1 was verified live as a `valkey`/`redis` endpoint before the release-wide expiry index was added. The run covered GET/SET EX/SET NX EX (the revalidation lock), hashes, MULTI/EXEC transactional entry writes, binary payloads up to the handlers' 16 MiB cap, the tag-manifest Lua script (including its server-`TIME` clock rebasing and `cjson`), 1-year TTLs, and AUTH via `requirepass`. Cross-pod ISR, `revalidatePath`, and `revalidateTag` all behaved identically to Valkey in a live multi-pod app.
 
 Operational caveats:
 

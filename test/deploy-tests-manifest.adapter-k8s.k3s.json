@@ -1,0 +1,89 @@
+{
+  "_doc": [
+    "K3s Helm suite overlay merged by scripts/e2e-local.sh ONLY when K3S_TEST_FIXTURE=helm and",
+    "K3S_SUITE_DIR is set (`scripts/e2e-k3s-suite.sh`).",
+    "Covers (1) K3s `kubectl port-forward` loopback self-fetch limitations where a pod cannot",
+    "reach the test runner's ephemeral `http://localhost:<port>` forward, and (2) the documented",
+    "production middleware CDN security invariant (`Cache-Control: no-cache` on middleware-covered",
+    "routes; see docs/verification.md)."
+  ],
+  "version": 2,
+  "suites": {
+    "test/e2e/app-dir/actions-streaming/actions-streaming.test.ts": {
+      "_reason": [
+        "K3s `kubectl port-forward` loopback limitation: the fixture self-fetches via the host",
+        "`http://localhost:<port>` deploy URL from inside the cluster pod, which is unreachable",
+        "over pod loopback."
+      ],
+      "failed": [
+        "actions-streaming actions returning a ReadableStream should properly stream the response without buffering"
+      ]
+    },
+    "test/e2e/app-dir/front-redirect-issue/front-redirect-issue.test.ts": {
+      "_reason": [
+        "K3s `kubectl port-forward` loopback limitation: the fixture self-fetches via the host",
+        "`http://localhost:<port>` deploy URL from inside the cluster pod, which is unreachable",
+        "over pod loopback."
+      ],
+      "failed": ["app dir - front redirect issue should redirect"]
+    },
+    "test/e2e/proxy-request-with-middleware/test/index.test.ts": {
+      "_reason": [
+        "K3s `kubectl port-forward` loopback limitation: the fixture proxies/self-fetches to a",
+        "host loopback port from inside the cluster pod, which is unreachable over pod loopback."
+      ],
+      "failed": [
+        "Requests not effected when middleware used should proxy GET request ",
+        "Requests not effected when middleware used should proxy POST request with body"
+      ]
+    },
+    "test/e2e/relay-graphql-swc-single-project/relay-graphql-swc-single-project.test.ts": {
+      "_reason": [
+        "K3s `kubectl port-forward` loopback limitation: the fixture fetches its own GraphQL",
+        "endpoint via the host `http://localhost:<port>` deploy URL from inside the cluster pod,",
+        "which is unreachable over pod loopback."
+      ],
+      "failed": [
+        "Relay Compiler Transform - Single Project Config should resolve index page correctly"
+      ]
+    },
+    "test/e2e/relay-graphql-swc-multi-project/relay-graphql-swc-multi-project.test.ts": {
+      "_reason": [
+        "K3s `kubectl port-forward` loopback limitation: both sub-projects fetch their own",
+        "GraphQL endpoint via `http://${req.headers.host}/api/query` (`http://localhost:<port>`)",
+        "from inside the cluster pod, which is unreachable over pod loopback (same limitation as",
+        "relay-graphql-swc-single-project; deploys cleanly and passes in pool-local)."
+      ],
+      "failed": [
+        "Relay Compiler Transform - Multi Project Config project-a should resolve index page correctly",
+        "Relay Compiler Transform - Multi Project Config project-b should resolve index page correctly"
+      ]
+    },
+    "test/e2e/app-dir/next-after-app-deploy/index.test.ts": {
+      "_reason": [
+        "K3s `kubectl port-forward` loopback limitation: the middleware `after()` callback",
+        "triggers revalidation by fetching `req.nextUrl.origin` (`http://localhost:<port>`)",
+        "from inside the routing-service pod, which cannot reach the host port-forward.",
+        "The six page, server-action, and route-handler `after()` cases remain enabled."
+      ],
+      "failed": [
+        "after() in nodejs runtime triggers revalidate from middleware",
+        "after() in edge runtime triggers revalidate from middleware"
+      ]
+    },
+    "test/e2e/app-dir/no-duplicate-headers-middleware/no-duplicate-headers-middleware.test.ts": {
+      "_reason": [
+        "Documented production middleware CDN security invariant (docs/verification.md): the",
+        "adapter sends `Cache-Control: no-cache` on middleware-covered responses so a CDN cannot",
+        "cache middleware-protected routes and bypass middleware on subsequent requests."
+      ],
+      "failed": [
+        "no-duplicate-headers-next-config should prioritise headers in middleware for static assets"
+      ]
+    }
+  },
+  "rules": {
+    "include": [],
+    "exclude": []
+  }
+}

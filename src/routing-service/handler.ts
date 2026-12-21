@@ -1,5 +1,5 @@
 import { resolveRoutes, responseToMiddlewareResult } from "@next/routing";
-import { BUILD_ID_RE } from "../emit/templates/utils.js";
+import { BUILD_ID_RE, RESERVED_PROBE_PATHS } from "../emit/templates/utils.js";
 import { readBoundedUtf8, createRetentionReader } from "../retention.js";
 import type { RoutingManifest } from "../types.js";
 import { invokeNodeMiddleware } from "../next-runtime/middleware-entrypoint.js";
@@ -411,7 +411,7 @@ export function createRequestHandler(
     releaseManagedByServer?: boolean;
   },
 ) {
-  const routePaths = routingPathnames(manifest.pathnames);
+  const routePaths = routingPathnames(manifest.pathnames, manifest.trailingSlash);
   const resolveRequest = routingPhases(manifest.routeGraph, resolveRoutes);
   // Shared secret authenticating the internal dispatch headers to the pool. Present in GKE
   // (injected from a Secret); absent in emulate/tests, where the pool trusts nothing over the
@@ -592,6 +592,16 @@ export function createRequestHandler(
       // A malformed authority is the client's own protocol error, not a 500. Matches the
       // pool's 400 for the same input (pool-server/index.ts).
       return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
+    }
+
+    // Platform liveness/readiness probes (/healthz, /readyz) are reserved by the adapter
+    // (assertProbePathsUnowned forbids apps from owning them) and intercepted by
+    // pool-server/server.ts before routing or middleware runs. Pass exact-pathname initial
+    // requests straight through while stripping EDGE_STRIPPED_REQUEST_HEADERS (no dispatch
+    // proof), so ext_proc never answers gateway-routed probes with 308 (trailingSlash: true)
+    // or 307/401 (catch-all middleware).
+    if (!retry && (RESERVED_PROBE_PATHS as readonly string[]).includes(url.pathname)) {
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
     // Ingress hygiene: a client can send any x-* header, and the egress mutations

@@ -1,8 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, expect } from "vitest";
+import { verifyTraffic } from "../scripts/k3s/stats.cjs";
 
 it.each([[], ["other", "--full"], ["k3s-lab"], ["k3s-lab", "--full", "5"]])(
   "rejects an implicit or incorrect cluster or unsafe worker count %#",
@@ -66,6 +75,7 @@ echo http://localhost:31966
       "repo/scripts/e2e-local.sh",
       `set -euo pipefail
 [[ -z $1 && $2 == v16.5.1 && $NEXT_TEST_CONCURRENCY == 2 && -z \${NEXT_TEST_DEPLOY_URL:-} ]]
+[[ -s "\${ADAPTER_K8S_E2E_ENV_SNAPSHOT:-}" ]]
 export ADAPTER_DIR=$PWD
 cd "$TMPDIR"
 echo '{"numTotalTests":1,"numPassedTests":1}' > "$NEXTJS_DIR/test/new.results.json"
@@ -154,3 +164,105 @@ for _ in {1..35}; do sleep .1; done
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("tags zero-message, zero-error checks with NO_TRAFFIC while rejecting failures and TLS errors strictly", () => {
+  const ready = { messages: 2, failures: 0, gzip: 0, handshakes: 1, tlsErrors: 0 };
+  let err: (Error & { code?: string }) | undefined;
+  try {
+    verifyTraffic(ready, ready, "helm");
+  } catch (e) {
+    err = e as Error & { code?: string };
+  }
+  expect(err?.message).toMatch(/ext_proc/);
+  expect(err?.code).toBe("NO_TRAFFIC");
+
+  for (const bad of [
+    { ...ready, failures: 1 },
+    { ...ready, handshakes: 0 },
+    { ...ready, tlsErrors: 1 },
+    { ...ready, messages: 5, failures: 1 },
+    { ...ready, messages: 5, handshakes: 0 },
+    { ...ready, messages: 5, tlsErrors: 1 },
+  ]) {
+    let badErr: (Error & { code?: string }) | undefined;
+    try {
+      verifyTraffic(ready, bad, "helm");
+    } catch (e) {
+      badErr = e as Error & { code?: string };
+    }
+    expect(badErr).toBeInstanceOf(Error);
+    expect(badErr?.code).toBeUndefined();
+  }
+});
+
+it.each([
+  ["already-verified", 0, 1, 0, true, false],
+  ["setup-only-nudged", 3, 0, 0, true, true],
+  ["setup-only-curl-failed", 3, 1, 0, false, true],
+  ["setup-only-still-zero", 3, 0, 3, false, true],
+  ["hard-stats-failure", 1, 0, 0, false, false],
+])(
+  "handles cleanup traffic verification for %s",
+  (_label, firstRc, curlRc, secondRc, shouldPass, expectCurl) => {
+    const dir = mkdtempSync(join(tmpdir(), "k3s-cleanup-"));
+    const runId = "b".repeat(32);
+    const ns = "adapter-e2e-" + runId + "-abcde";
+    try {
+      mkdirSync(join(dir, "live"));
+      mkdirSync(join(dir, "bin"));
+      writeFileSync(join(dir, "live", ns), dir + "\n");
+      writeFileSync(join(dir, ".adapter-k3s-" + runId), ns + "\n");
+      writeFileSync(
+        join(dir, "bin/curl"),
+        `#!/bin/bash
+echo "$*" >> "$CURL_CALLS"
+exit ${curlRc}
+`,
+        { mode: 0o700 },
+      );
+      writeFileSync(
+        join(dir, "bin/kubectl"),
+        `#!/bin/bash
+case "$*" in
+  *"exec pool"*)
+    count=0
+    if [[ -f "$EXEC_COUNT" ]]; then count=$(cat "$EXEC_COUNT"); fi
+    count=$((count + 1))
+    echo "$count" > "$EXEC_COUNT"
+    if [[ $count -eq 1 ]]; then exit ${firstRc}; else exit ${secondRc}; fi
+    ;;
+  *"delete namespace"*) exit 0;;
+esac
+`,
+        { mode: 0o700 },
+      );
+      const result = spawnSync(
+        "bash",
+        [join(process.cwd(), "scripts/k3s/suite-fixture.sh"), "cleanup"],
+        {
+          cwd: dir,
+          encoding: "utf8",
+          timeout: 5000,
+          env: {
+            ...process.env,
+            PATH: join(dir, "bin") + ":" + process.env.PATH,
+            KUBECTL: join(dir, "bin/kubectl"),
+            CURL_CALLS: join(dir, "curl-calls"),
+            EXEC_COUNT: join(dir, "exec-count"),
+            K3S_TEST_CONTEXT: "k3s-lab",
+            K3S_TEST_FIXTURE: "helm",
+            K3S_SUITE_RUN: runId,
+            K3S_SUITE_DIR: dir,
+            NEXT_TEST_DEPLOY_URL: "http://localhost:31966",
+          },
+        },
+      );
+      expect(result.status, result.stderr).toBe(shouldPass ? 0 : 1);
+      expect(existsSync(join(dir, "curl-calls"))).toBe(expectCurl);
+      expect(existsSync(join(dir, "verified"))).toBe(shouldPass);
+      expect(existsSync(join(dir, "failed"))).toBe(!shouldPass);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

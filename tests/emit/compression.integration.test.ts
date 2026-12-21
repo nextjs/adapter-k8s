@@ -23,6 +23,7 @@ import {
   dispatchProofInputsFromRequest,
   verifyDispatchProof,
 } from "../../src/routing-common.js";
+import { staticAssetEtag } from "../../src/pool-server/http-cache.js";
 
 // Linux host networking keeps every socket on loopback. Opt into Podman with the same
 // container CLI override used by deploy/emulate; ordinary unit runs skip without a runtime.
@@ -41,6 +42,11 @@ try {
   /* Docker-gated */
 }
 const body = Buffer.from("<p>Next.js response compression and streaming.</p>".repeat(512));
+const jsBody = Buffer.from("// service worker payload line\n".repeat(64));
+const jsEtag = staticAssetEtag(jsBody);
+const smallStreamChunk = Buffer.from(
+  '0:["$","div",null,{"children":"small streaming RSC chunk payload around 100 bytes"}]\n',
+);
 const secret = "compression-test-secret";
 const proofHeaderNames = ["accept-encoding", "cookie", "x-request-id"];
 const decompress = { br: brotliDecompressSync, gzip: gunzipSync, zstd: zstdDecompressSync };
@@ -121,8 +127,21 @@ describe.skipIf(!available)("response compression (real Envoy)", () => {
         res.end();
         return;
       }
+      if (req.url === "/sw.js") {
+        res.setHeader("content-type", "application/javascript; charset=utf-8");
+        res.setHeader("cache-control", "public, max-age=0, must-revalidate");
+        res.setHeader("etag", jsEtag);
+        res.setHeader("content-length", jsBody.length);
+        res.end(jsBody);
+        return;
+      }
       if (req.url === "/stream") {
         res.write(body);
+        finishStream = () => res.end("tail");
+        return;
+      }
+      if (req.url === "/stream-small") {
+        res.write(smallStreamChunk);
         finishStream = () => res.end("tail");
         return;
       }
@@ -252,6 +271,19 @@ describe.skipIf(!available)("response compression (real Envoy)", () => {
     expect(head.body.length).toBe(0);
   });
 
+  it.each(["br", "zstd", "gzip"] as const)(
+    "retains weak staticAssetEtag on compressed %s JS responses (>= 1024B)",
+    async (encoding) => {
+      expect(jsBody.length).toBeGreaterThanOrEqual(1024);
+      expect(jsEtag).toMatch(/^W\/"[^"]+"$/);
+      const response = await get("/sw.js", { "accept-encoding": encoding });
+      expect(response.status).toBe(200);
+      expect(response.headers["content-encoding"]).toBe(encoding);
+      expect(response.headers["etag"]).toBe(jsEtag);
+      expect(decompress[encoding](response.body)).toEqual(jsBody);
+    },
+  );
+
   it("preserves signed authority, raw target, forwarded headers and Accept-Encoding", async () => {
     const url = "/proof/a%2Fb//c?q=a%20b&q=a+b";
     const headers = {
@@ -373,6 +405,51 @@ describe.skipIf(!available)("response compression (real Envoy)", () => {
           );
           req.on("error", reject);
           req.setTimeout(2000, () => req.destroy(new Error("compressor buffered the stream")));
+          req.end();
+        });
+      } finally {
+        finishStream?.();
+        finishStream = undefined;
+      }
+    },
+  );
+
+  it.each(["br", "zstd", "gzip"] as const)(
+    "flushes small (~100B) %s RSC chunks before the origin ends",
+    async (encoding) => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const req = request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              path: "/stream-small",
+              headers: { "accept-encoding": encoding },
+            },
+            (res) => {
+              expect(res.headers["content-encoding"]).toBe(
+                encoding === "zstd" ? undefined : encoding,
+              );
+              const decoder = encoding === "zstd" ? new PassThrough() : decoders[encoding]();
+              const chunks: Buffer[] = [];
+              decoder.once("data", () => finishStream?.());
+              decoder.on("data", (chunk) => chunks.push(chunk));
+              decoder.on("error", reject);
+              decoder.on("end", () => {
+                try {
+                  expect(Buffer.concat(chunks)).toEqual(
+                    Buffer.concat([smallStreamChunk, Buffer.from("tail")]),
+                  );
+                  resolve();
+                } catch (error) {
+                  reject(error);
+                }
+              });
+              res.pipe(decoder);
+            },
+          );
+          req.on("error", reject);
+          req.setTimeout(2000, () => req.destroy(new Error("compressor buffered the small chunk")));
           req.end();
         });
       } finally {

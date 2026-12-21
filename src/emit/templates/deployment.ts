@@ -515,6 +515,10 @@ ${pullSecretsBlock}${nodeSelector}      securityContext:
               value: production
             - name: NEXT_BUILD_ID
               value: "${buildId}"
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: POOL_NAME
               value: "${poolName}"
             # The pool server derives cross-pool proxy target names from

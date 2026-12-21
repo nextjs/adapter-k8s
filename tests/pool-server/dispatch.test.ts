@@ -1062,7 +1062,7 @@ describe("createDispatcher", () => {
       await dispatcher.dispatch(mockReq(resolution.matchedPathname), first, resolution);
 
       expect(first._status).toBe(200);
-      expect(first._headers.etag).toMatch(/^".+"$/);
+      expect(first._headers.etag).toMatch(/^W\/".+"$/);
       expect(first._body).toContain("addEventListener");
 
       const revalidated = mockRes();

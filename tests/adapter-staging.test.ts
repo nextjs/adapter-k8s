@@ -211,6 +211,34 @@ describe("prerenderSiblingFiles", () => {
     ).toEqual([".next/server/pages/blog/post.meta"]);
   });
 
+  it("returns the .meta sibling for Next 16.5+ server/route-cache html prerenders", () => {
+    const hash = "a".repeat(64);
+    expect(
+      prerenderSiblingFiles({
+        filePath: `.next/server/route-cache/APP_PAGE/${hash}/$/static.html`,
+        prerender: true,
+      }),
+    ).toEqual([`.next/server/route-cache/APP_PAGE/${hash}/$/static.meta`]);
+    expect(
+      prerenderSiblingFiles({
+        filePath: `.next/server/route-cache/APP_PAGE/${hash}/$/[slug]/early-span.html`,
+        prerender: true,
+      }),
+    ).toEqual([`.next/server/route-cache/APP_PAGE/${hash}/$/[slug]/early-span.meta`]);
+    expect(
+      prerenderSiblingFiles({
+        filePath: `.next/server/route-cache/APP_PAGE/${hash}/$/static.html`,
+        prerender: false,
+      }),
+    ).toEqual([]);
+    expect(
+      prerenderSiblingFiles({
+        filePath: `.next/server/route-cache/APP_PAGE/${hash}/$/static.rsc`,
+        prerender: true,
+      }),
+    ).toEqual([]);
+  });
+
   it("returns nothing for non-prerenders, non-html assets, and public files", () => {
     expect(
       prerenderSiblingFiles({ filePath: ".next/server/app/index.html", prerender: false }),

@@ -677,7 +677,8 @@ describe("HTTP/1.1 GET vs HEAD parity and conditional requests", () => {
     const base = await sendHttp({ port, method: "GET", path: "/static/hello.txt" });
     expect(base.status).toBe(200);
     const realEtag = base.headers.etag!;
-    expect(realEtag).toMatch(/^"[^"]+"$/);
+    expect(realEtag).toMatch(/^W\/"[^"]+"$/);
+    const strongEtag = realEtag.replace(/^W\//, "");
 
     const etagBody = fc
       .array(fc.constantFrom("a", "b", "0", "1", ",", " ", "*", "W", "/", "-"), {
@@ -720,11 +721,11 @@ describe("HTTP/1.1 GET vs HEAD parity and conditional requests", () => {
               expect304 = true;
               break;
             case "weak":
-              inm = `W/${realEtag}`;
+              inm = strongEtag;
               expect304 = true;
               break;
             case "list-with-comma-tag":
-              inm = `"${p1},${p2}", W/${realEtag}`;
+              inm = `"${p1},${p2}", ${realEtag}`;
               expect304 = true;
               break;
             case "wildcard":

@@ -3041,3 +3041,158 @@ describe("PR 0b: CDN alternate headers, empty middleware request headers, and //
     ).toBe(false);
   });
 });
+
+describe("reserved platform probe pass-through (/healthz, /readyz)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each(["/healthz", "/healthz?x=1", "/readyz", "/readyz?probe=1"])(
+    "passes %s through with stripped internal headers despite trailingSlash and catch-all middleware",
+    async (probePath) => {
+      const middlewareFn = vi.fn(async () => ({
+        response: new Response("unauthorized", {
+          status: 401,
+          headers: { location: "https://app.example.com/login" },
+        }),
+        waitUntil: Promise.resolve(),
+      }));
+      const middlewareModule = { default: middlewareFn, middleware: middlewareFn };
+      vi.mocked(resolveRoutes).mockResolvedValue({
+        redirect: { url: new URL(`https://app.example.com${probePath}/`), status: 308 },
+      } as any);
+
+      const manifest = makeManifest({
+        trailingSlash: true,
+        middleware: {
+          filePath: "/app/middleware.js",
+          matchers: [{ regexp: "^/.*$" }],
+        },
+      });
+      const handler = createRequestHandler(manifest, middlewareModule);
+
+      const res = await handler([
+        ...makeHeaders(probePath),
+        { key: "x-output-id", value: "/admin" },
+        { key: INTERNAL_DISPATCH_PROOF_HEADER, value: "forged-proof" },
+        { key: "x-mw-evaluated", value: "ran" },
+      ]);
+
+      expect(res.immediateResponse).toBeUndefined();
+      const mutation = res.requestHeaders!.response!.headerMutation!;
+      expect(mutation.setHeaders ?? []).toHaveLength(0);
+      for (const stripped of EDGE_STRIPPED_REQUEST_HEADERS) {
+        expect(mutation.removeHeaders).toContain(stripped);
+      }
+      expect(mutation.removeHeaders).toContain("x-output-id");
+      expect(mutation.removeHeaders).toContain(INTERNAL_DISPATCH_PROOF_HEADER);
+      expect(mutation.removeHeaders).toContain("x-mw-evaluated");
+      expect(resolveRoutes).not.toHaveBeenCalled();
+      expect(middlewareFn).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not run throwing catch-all middleware on /healthz or /readyz", async () => {
+    const throwingMiddleware = vi.fn(async () => {
+      throw new Error("auth middleware boom");
+    });
+    const middlewareModule = { default: throwingMiddleware, middleware: throwingMiddleware };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return {
+        resolvedPathname: "/about",
+        invocationTarget: { pathname: "/about", query: {} },
+      } as any;
+    });
+
+    const manifest = makeManifest({
+      middleware: {
+        filePath: "/app/middleware.js",
+        matchers: [{ regexp: "^/.*$" }],
+      },
+    });
+    const handler = createRequestHandler(manifest, middlewareModule);
+
+    for (const probePath of ["/healthz", "/readyz"]) {
+      const res = await handler(makeHeaders(probePath));
+      expect(res.immediateResponse).toBeUndefined();
+      const mutation = res.requestHeaders!.response!.headerMutation!;
+      expect(mutation.setHeaders ?? []).toHaveLength(0);
+      for (const stripped of EDGE_STRIPPED_REQUEST_HEADERS) {
+        expect(mutation.removeHeaders).toContain(stripped);
+      }
+    }
+    expect(resolveRoutes).not.toHaveBeenCalled();
+    expect(throwingMiddleware).not.toHaveBeenCalled();
+  });
+
+  it("routes non-probe lookalikes (//healthz, /healthz/, /%68ealthz, /base/healthz) normally", async () => {
+    const middlewareFn = vi.fn(async () => ({
+      response: new Response(null, {
+        status: 307,
+        headers: { location: "https://app.example.com/login" },
+      }),
+      waitUntil: Promise.resolve(),
+    }));
+    const middlewareModule = { default: middlewareFn, middleware: middlewareFn };
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({
+      redirect: { url: new URL("https://app.example.com/login"), status: 307 },
+    } as any);
+
+    const manifest = makeManifest({
+      middleware: {
+        filePath: "/app/middleware.js",
+        matchers: [{ regexp: "^/.*$" }],
+      },
+    });
+    const handler = createRequestHandler(manifest, middlewareModule);
+
+    // `//healthz` hits prepareRequest's repeated-slash 308 redirect (not probe pass-through).
+    const doubleSlash = await handler(makeHeaders("//healthz"));
+    expect(doubleSlash.immediateResponse?.status?.code).toBe(308);
+
+    // `/healthz/`, `/%68ealthz`, and `/base/healthz` all reach resolveRoutes + middleware.
+    for (const nonProbe of ["/healthz/", "/%68ealthz", "/base/healthz"]) {
+      vi.clearAllMocks();
+      const res = await handler(makeHeaders(nonProbe));
+      expect(resolveRoutes).toHaveBeenCalledTimes(1);
+      expect(middlewareFn).toHaveBeenCalledTimes(1);
+      expect(res.immediateResponse?.status?.code).toBe(307);
+    }
+  });
+
+  it("registers trailing-slash pathnames for resolveRoutes when manifest.trailingSlash is true and maps back to canonical output", async () => {
+    let seenPathnames: string[] = [];
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      seenPathnames = params.pathnames;
+      return {
+        resolvedPathname: "/about/",
+        invocationTarget: { pathname: "/about/", query: {} },
+        resolvedHeaders: new Headers({ "x-nextjs-deployment-id": "dpl_1" }),
+      } as any;
+    });
+    const manifest = makeManifest({ trailingSlash: true });
+    const handler = createRequestHandler(manifest, null);
+    const res = await handler(makeHeaders("/about/"));
+
+    expect(seenPathnames).toContain("/about/");
+    const setHeaders = res.requestHeaders!.response!.headerMutation!.setHeaders!;
+    const byKey = Object.fromEntries(setHeaders.map(({ header }) => [header.key, header.value]));
+    expect(byKey["x-output-id"]).toBe("/about");
+    expect(byKey["x-matched-pathname"]).toBe("/about");
+    expect(byKey["x-resolved-headers"]).toBeDefined();
+    expect(JSON.parse(byKey["x-resolved-headers"]!)["x-nextjs-deployment-id"]).toBe("dpl_1");
+  });
+});

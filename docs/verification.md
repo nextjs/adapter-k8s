@@ -342,6 +342,41 @@ None ran only at the pool or twice within one tier. The counter adds a network
 round trip per execution. These counts describe one K3s rollout and do not
 estimate the frequency on GKE.
 
+#### Valkey freshness on promotion and rollback
+
+Use the same K3s lifecycle setup and run these modes one at a time.
+
+```bash
+npm run test:e2e:k3s:lifecycle -- k3s-lab cache
+npm run test:e2e:k3s:lifecycle -- k3s-lab cache-standby
+```
+
+Both modes create an isolated Valkey pod and use a shared product revision in the
+counter pod. The dynamic product route caches a revision and a random identifier
+with Next's `unstable_cache`. Reads through the Gateway must return the intended
+build and revision on the first attempt. A second read must reuse the identifier
+to rule out a pass caused by skipping the cache entirely.
+
+The `cache` mode parks blue at zero replicas. Green increments the revision and
+expires the product tag before rollback. The `cache-standby` mode keeps one blue
+replica and first mutates the record through a POST directly to that pod. Green
+must observe the change. The test warms blue again before the green mutation
+and verifies the first blue read after rollback. Direct standby requests exercise
+the retained runtime independently of browser Server Action routing. Neither mode
+tests CDN purges or migration from old images.
+
+Both modes also hold a second green read open across the mutation. That request
+must return the older revision it captured. The next two reads of the same key
+must show the new revision and reuse the same identifier.
+
+On 2026-12-20 the standby run verified revision 2 on green after the blue
+mutation and revision 3 on blue after rollback. The scale-to-zero run also
+exercised the held read. It returned revision 1, then both subsequent reads
+and the first read after rollback returned revision 2. The standby run preceded
+the addition of the held read.
+
+#### Origin routing
+
 To test the same application with routing in the origin, run
 `npm run test:e2e:k3s:lifecycle -- k3s-lab portable`. This mode uses
 `portableRouting()` with the same Gateway, TLS, two-replica pool, proxy
@@ -849,6 +884,7 @@ E2E_CONTINUITY_A=http://127.0.0.1:3001 E2E_CONTINUITY_B=http://127.0.0.1:3002 \
 
 ## See also
 
+- [Reviewed failures](./reviewed-failures.md) — testing two inverted encoded-slash assertions separately
 - [Targets](./targets.md) — the topologies these layers verify
 - [Lifecycle](./lifecycle.md) — the cutover and rollback mechanics under test
 - [CI/CD](./ci-cd.md) — running deploys from your own pipeline

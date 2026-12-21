@@ -11,10 +11,23 @@
 //   #29 silent skips of the adapter bundles      #20 non-reproducible chart/metadata
 //   #34 node-runtime middleware.ts               (+ the unified pool-manifest shape)
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  lstatSync,
+  readlinkSync,
+  realpathSync,
+  symlinkSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createK8sAdapter } from "../src/adapter.js";
+import { BuildStager, createK8sAdapter, resolveAndCopyExternals } from "../src/adapter.js";
+import { formatRuntimePackageJson } from "../src/build/contexts.js";
+import { resolveTurbopackAdditionalRoots } from "../src/build/staging.js";
 import {
   mockOutputs,
   mockAppPage,
@@ -426,10 +439,58 @@ describe("pool build context staging", () => {
     expect(existsSync(poolContext("node_modules/next/package.json"))).toBe(true);
     expect(existsSync(poolContext("node_modules/@next/routing/package.json"))).toBe(true);
     expect(readFileSync(poolContext("pool-server.cjs"), "utf-8")).toBe("// pool server");
-    // The CJS pin — the staged `<dist>/server/**/*.js` are CommonJS.
+    // The CJS pin — the staged `<dist>/server/**/*.js` are CommonJS, while preserving app metadata.
     expect(JSON.parse(readFileSync(poolContext("package.json"), "utf-8"))).toEqual({
+      name: "app",
       type: "commonjs",
     });
+  });
+
+  it("preserves app package.json dependencies and name while pinning type: commonjs in pool and routing-service contexts", async () => {
+    seedProject();
+    writeFile(
+      "package.json",
+      JSON.stringify({
+        name: "my-esm-app",
+        version: "1.2.3",
+        type: "module",
+        dependencies: { next: "16.5.1", react: "19.1.0" },
+      }),
+    );
+    const mwFile = writeFile(".next/server/middleware.js", "module.exports={}");
+    await build({
+      middleware: {
+        id: "middleware",
+        filePath: mwFile,
+        pathname: "/_middleware",
+        type: 8,
+        runtime: "nodejs",
+        assets: {},
+        config: { matchers: [] },
+      },
+    });
+
+    const expectedPkg = {
+      name: "my-esm-app",
+      version: "1.2.3",
+      type: "commonjs",
+      dependencies: { next: "16.5.1", react: "19.1.0" },
+    };
+    expect(JSON.parse(readFileSync(poolContext("package.json"), "utf-8"))).toEqual(expectedPkg);
+    expect(
+      JSON.parse(
+        readFileSync(
+          path.join(projectDir, ".k8s-adapter/output/routing-service/context/package.json"),
+          "utf-8",
+        ),
+      ),
+    ).toEqual(expectedPkg);
+
+    // Gracefully defaults to { type: "commonjs" } when package.json is absent or non-object.
+    rmSync(path.join(projectDir, "package.json"));
+    expect(JSON.parse(formatRuntimePackageJson(projectDir))).toEqual({ type: "commonjs" });
+    writeFile("package.json", JSON.stringify(["not-an-object"]));
+    expect(JSON.parse(formatRuntimePackageJson(projectDir))).toEqual({ type: "commonjs" });
   });
 
   it("drops traced Sharp packages for other platforms but retains the selected Linux pair", async () => {
@@ -810,5 +871,286 @@ describe("cache handler registration vs middleware runtime (#34)", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("Next 16.5+ experimental.turbopackAdditionalRoots and synthetic symlinks", () => {
+  it("resolveTurbopackAdditionalRoots resolves string/object entries, deduplicates, skips missing/non-dir, and blocks .k8s-adapter", () => {
+    const extRootA = mkdtempSync(path.join(os.tmpdir(), "turbo-root-a-"));
+    const extRootB = mkdtempSync(path.join(os.tmpdir(), "turbo-root-b-"));
+    try {
+      const relRoot = path.join(projectDir, "extra-root");
+      mkdirSync(relRoot, { recursive: true });
+      const fileNotDir = writeFile("not-a-dir.txt", "hello");
+      const k8sAdapterDir = path.join(projectDir, ".k8s-adapter", "secret-root");
+      mkdirSync(k8sAdapterDir, { recursive: true });
+
+      const resolved = resolveTurbopackAdditionalRoots(
+        {
+          experimental: {
+            turbopackAdditionalRoots: {
+              "@abs": extRootA,
+              "@obj": { path: extRootB, ignoreIfMissing: true },
+              "@dup": extRootA,
+              "@rel": "./extra-root",
+              "@missing": path.join(extRootA, "does-not-exist"),
+              "@file": fileNotDir,
+              "@blocked": ".k8s-adapter/secret-root",
+              "@empty": "   ",
+            },
+          },
+        },
+        projectDir,
+      );
+
+      expect(resolved).toEqual([
+        realpathSync(extRootA),
+        realpathSync(extRootB),
+        realpathSync(relRoot),
+      ]);
+      expect(resolveTurbopackAdditionalRoots({}, projectDir)).toEqual([]);
+      expect(resolveTurbopackAdditionalRoots(null, projectDir)).toEqual([]);
+    } finally {
+      rmSync(extRootA, { recursive: true, force: true });
+      rmSync(extRootB, { recursive: true, force: true });
+    }
+  });
+
+  it("stages additional-root assets, externals, and relocatable synthetic symlinks in traced-assets while rejecting escapes and outside paths", async () => {
+    const extRoot = mkdtempSync(path.join(os.tmpdir(), "turbo-ext-root-"));
+    const unapprovedRoot = mkdtempSync(path.join(os.tmpdir(), "turbo-unapproved-"));
+    try {
+      seedProject();
+      const siblingDir = path.join(extRoot, "node_modules", "sibling");
+      mkdirSync(siblingDir, { recursive: true });
+      const siblingIndex = path.join(siblingDir, "index.js");
+      writeFileSync(siblingIndex, "module.exports = 'linked-sibling';");
+      writeFileSync(
+        path.join(siblingDir, "package.json"),
+        JSON.stringify({ name: "sibling", main: "index.js" }),
+      );
+
+      // Synthetic symlink emitted by Next 16.5+ under .next/adapter/synthetic_symlinks/<hash>.
+      // Its target is relative to the STAGED destination (.next/node_modules/sibling-abc123)
+      // so it is intentionally dangling on the build host.
+      const synthDir = path.join(projectDir, ".next/adapter/synthetic_symlinks");
+      mkdirSync(synthDir, { recursive: true });
+      const synthLink = path.join(synthDir, "0123456789abcdef0123456789abcdef");
+      symlinkSync("../../next_additional_roots/@linkedPackages/node_modules/sibling", synthLink);
+
+      // Also place a real Turbopack external symlink in .next/node_modules pointing into extRoot.
+      const nextNmDir = path.join(projectDir, ".next/node_modules");
+      mkdirSync(nextNmDir, { recursive: true });
+      symlinkSync(siblingDir, path.join(nextNmDir, "sibling-ext"));
+
+      await build({
+        config: {
+          experimental: {
+            turbopackAdditionalRoots: {
+              "@linkedPackages": { path: extRoot },
+            },
+          },
+        },
+        handlerAssets: {
+          "next_additional_roots/@linkedPackages/node_modules/sibling/index.js": siblingIndex,
+          "custom/links/sibling-link": synthLink,
+        },
+      });
+
+      // Synthetic symlink staged via output.assets is preserved as a relative symlink at its
+      // repo-relative destination (not under .next/adapter/synthetic_symlinks).
+      expect(lstatSync(poolContext("custom/links/sibling-link")).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(poolContext("custom/links/sibling-link"))).toBe(
+        "../../next_additional_roots/@linkedPackages/node_modules/sibling",
+      );
+
+      // Additional-root file was staged into the pool context.
+      expect(
+        readFileSync(
+          poolContext("next_additional_roots/@linkedPackages/node_modules/sibling/index.js"),
+          "utf-8",
+        ),
+      ).toBe("module.exports = 'linked-sibling';");
+
+      // Turbopack external symlink pointing into the additional root was copied into .next/node_modules.
+      expect(readFileSync(poolContext(".next/node_modules/sibling-ext/index.js"), "utf-8")).toBe(
+        "module.exports = 'linked-sibling';",
+      );
+
+      // Direct unit check on BuildStager: synthetic symlink recreated cleanly at dest (even overwriting prior file)
+      const stager = new BuildStager({
+        repoRoot: projectDir,
+        allowedSourceRoots: [projectDir, extRoot],
+        distDir: path.join(projectDir, ".next"),
+      });
+      const stageDir = mkdtempSync(path.join(os.tmpdir(), "synth-stage-"));
+      try {
+        // Prior file at dest gets replaced cleanly.
+        const priorDest = path.join(stageDir, ".next/node_modules/sibling-abc123");
+        mkdirSync(path.dirname(priorDest), { recursive: true });
+        writeFileSync(priorDest, "stale");
+        await stager.stageFile(
+          projectDir,
+          synthLink,
+          ".next/node_modules/sibling-abc123",
+          "ssr",
+          false,
+          stageDir,
+        );
+        stager.assertNoStagingFailures();
+        expect(lstatSync(priorDest).isSymbolicLink()).toBe(true);
+        expect(readlinkSync(priorDest)).toBe(
+          "../../next_additional_roots/@linkedPackages/node_modules/sibling",
+        );
+
+        // Escaping synthetic symlink target is rejected (fail closed).
+        const escapeLink = path.join(synthDir, "escape-link");
+        symlinkSync("../../../../etc/passwd", escapeLink);
+        await expect(
+          stager.stageFile(
+            projectDir,
+            escapeLink,
+            ".next/node_modules/escape",
+            "ssr",
+            false,
+            stageDir,
+          ),
+        ).rejects.toThrow(/outside the Docker build context/);
+
+        // Absolute synthetic symlink target is rejected.
+        const absLink = path.join(synthDir, "abs-link");
+        symlinkSync("/etc/passwd", absLink);
+        await expect(
+          stager.stageFile(projectDir, absLink, ".next/node_modules/abs", "ssr", false, stageDir),
+        ).rejects.toThrow(/relative path/);
+
+        // Synthetic symlink targeting .k8s-adapter is rejected.
+        const secretLink = path.join(synthDir, "secret-link");
+        symlinkSync("../../.k8s-adapter/internal-secret.key", secretLink);
+        await expect(
+          stager.stageFile(
+            projectDir,
+            secretLink,
+            ".next/node_modules/secret",
+            "ssr",
+            false,
+            stageDir,
+          ),
+        ).rejects.toThrow(/operator state/);
+
+        // Arbitrary outside path NOT in turbopackAdditionalRoots is still rejected.
+        const outsideFile = path.join(unapprovedRoot, "secret.txt");
+        writeFileSync(outsideFile, "nope");
+        await expect(
+          stager.stageFile(projectDir, outsideFile, "outside.txt", "ssr", false, stageDir),
+        ).rejects.toThrow(/outside the approved project and tracing roots/);
+
+        // .k8s-adapter/ files remain rejected even when inside an additional root.
+        const secretInAdditionalRoot = path.join(extRoot, ".k8s-adapter", "internal-secret.key");
+        mkdirSync(path.dirname(secretInAdditionalRoot), { recursive: true });
+        writeFileSync(secretInAdditionalRoot, "top-secret");
+        await expect(
+          stager.stageFile(
+            projectDir,
+            secretInAdditionalRoot,
+            "leaked.key",
+            "ssr",
+            false,
+            stageDir,
+          ),
+        ).rejects.toThrow(/operator state or secret/);
+
+        // resolveAndCopyExternals accepts targets in additionalRoot and rejects unapprovedRoot.
+        const extDest = path.join(stageDir, "externals-out");
+        await resolveAndCopyExternals(nextNmDir, extDest, {
+          projectDir,
+          repoRoot: projectDir,
+          allowedSourceRoots: [projectDir, extRoot],
+        });
+        expect(readFileSync(path.join(extDest, "sibling-ext/index.js"), "utf-8")).toBe(
+          "module.exports = 'linked-sibling';",
+        );
+      } finally {
+        rmSync(stageDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(extRoot, { recursive: true, force: true });
+      rmSync(unapprovedRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("shared-image skips dangling <distDir>/adapter/synthetic_symlinks while permitting additional-root externals", async () => {
+    const extRoot = mkdtempSync(path.join(os.tmpdir(), "turbo-shared-ext-"));
+    try {
+      seedProject();
+      const siblingDir = path.join(extRoot, "node_modules", "sibling");
+      mkdirSync(siblingDir, { recursive: true });
+      writeFileSync(path.join(siblingDir, "index.js"), "module.exports = 'shared-sibling';");
+      writeFileSync(
+        path.join(siblingDir, "package.json"),
+        JSON.stringify({ name: "sibling", main: "index.js" }),
+      );
+
+      // Dangling build-host synthetic symlink inside .next/adapter/synthetic_symlinks/
+      const synthDir = path.join(projectDir, ".next/adapter/synthetic_symlinks");
+      mkdirSync(synthDir, { recursive: true });
+      symlinkSync(
+        "../../next_additional_roots/@linkedPackages/node_modules/sibling",
+        path.join(synthDir, "fedcba9876543210fedcba9876543210"),
+      );
+
+      // Real symlink inside .next/node_modules pointing to extRoot
+      const nextNmDir = path.join(projectDir, ".next/node_modules");
+      mkdirSync(nextNmDir, { recursive: true });
+      symlinkSync(siblingDir, path.join(nextNmDir, "sibling-shared"));
+
+      await build(
+        {
+          config: {
+            experimental: {
+              turbopackAdditionalRoots: {
+                "@linkedPackages": extRoot,
+              },
+            },
+          },
+        },
+        { ...validConfig, containerStrategy: "shared-image" },
+      );
+
+      expect(existsSync(sharedContext(".next/adapter/synthetic_symlinks"))).toBe(false);
+      expect(
+        readFileSync(sharedContext(".next/node_modules/sibling-shared/index.js"), "utf-8"),
+      ).toBe("module.exports = 'shared-sibling';");
+    } finally {
+      rmSync(extRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("stages Next 16.5+ generic source shells under <distDir>/server/route-cache/ even when omitted from outputs.prerenders", async () => {
+    seedProject();
+    const ownerHash = "a".repeat(64);
+    const genericHtmlRel = `.next/server/route-cache/APP_PAGE/${ownerHash}/$/short-stale/[scenario].html`;
+    const genericMetaRel = `.next/server/route-cache/APP_PAGE/${ownerHash}/$/short-stale/[scenario].meta`;
+    writeFile(
+      genericHtmlRel,
+      "<html><body><!--$?--><template id='B:0'></template><!--/$--></body></html>",
+    );
+    writeFile(
+      genericMetaRel,
+      JSON.stringify({
+        status: 200,
+        postponed: '{"prelude":"shell"}',
+        routeCache: {
+          key: `/route-cache/APP_PAGE/${ownerHash}/$/short-stale/[scenario]`,
+          isFallback: true,
+        },
+      }),
+    );
+
+    // Build with empty outputs.prerenders (simulating fallback === null generic source shell).
+    await build();
+
+    expect(existsSync(poolContext(genericHtmlRel))).toBe(true);
+    expect(existsSync(poolContext(genericMetaRel))).toBe(true);
   });
 });

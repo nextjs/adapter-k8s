@@ -112,7 +112,7 @@ The adapter therefore creates instances **with AUTH + TLS** (`SERVER_AUTHENTICAT
 Two rules regardless of provider:
 
 - **Never commit a cache password.** `adapter.config.mjs` is typically in git; a literal `cache.password` leaks the AUTH string into repo history. Use the managed path or `password: process.env.VALKEY_PASSWORD`. Generated secrets under `.k8s-adapter/` are git-ignored and written `0600`; the config file itself is the exposure.
-- **One instance, one tenant.** Cache keys are namespaced by build id, but that namespace is not a security boundary. Don't point two unrelated applications at the same instance.
+- **One instance, one tenant.** Rendered entries are scoped by build. Tag invalidations span builds of one release in a namespace. Neither prefix provides access control. Don't point two unrelated applications at the same instance.
 
 ## Cloud IAM: two identities, split by pod-assumability
 

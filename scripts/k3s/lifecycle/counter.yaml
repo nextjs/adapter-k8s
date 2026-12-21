@@ -38,7 +38,30 @@ spec:
         - -e
         - |
           // One durable log stream survives replacement of either set of app pods.
+          let revision = 1;
+          let pending;
+          let released = false;
           require("node:http").createServer((req,res)=>{
+            // Hold one read after taking its snapshot. Release it only after the
+            // app has acknowledged the mutation and a fresh read confirms it.
+            if (req.url === "/hold" && !released) {
+              if (pending) return res.writeHead(409).end();
+              const previous = String(revision);
+              pending = () => res.end(previous);
+              return;
+            }
+            if (req.url === "/pending") return res.end(String(!!pending));
+            if (req.url === "/release" && req.method === "POST" && pending) {
+              released = true;
+              pending();
+              pending = undefined;
+              return res.writeHead(204).end();
+            }
+            if (req.url === "/hold" && released) return res.end(String(revision));
+            if (req.url === "/product" && ["GET","POST"].includes(req.method)) {
+              if (req.method === "POST") revision++;
+              return res.end(String(revision));
+            }
             const match = /^\/([a-f0-9-]{36})\/(edge|pool)$/.exec(req.url);
             if (req.method !== "POST" || !match) return res.writeHead(400).end();
             console.log(match[1], match[2]);

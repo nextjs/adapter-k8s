@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseAllDocuments, stringify } from "yaml";
 import { expect, it } from "vitest";
 import { gatewayConfig, prepareDeployment } from "../scripts/k3s/helm.mjs";
 
@@ -135,4 +140,67 @@ it("budgets for the staged routing application alongside runtime storage", () =>
     requests: { "ephemeral-storage": "64Mi" },
     limits: { "ephemeral-storage": "1152Mi", memory: "512Mi" },
   });
+});
+
+it("renders the isolated NetworkPolicy with same-namespace, DNS, and public-only TCP 80/443 egress", () => {
+  const dir = mkdtempSync(join(tmpdir(), "k3s-helm-policy-"));
+  try {
+    const caPath = join(dir, "ca.crt");
+    writeFileSync(caPath, "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n");
+    const input = routes()
+      .map((obj) => stringify(obj))
+      .join("---\n");
+    const rendered = spawnSync(process.execPath, ["scripts/k3s/helm.mjs"], {
+      input,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        K3S_TEST_NAMESPACE: "adapter-e2e-abcde",
+        K3S_TEST_CA: caPath,
+      },
+    });
+    expect(rendered.status, rendered.stderr).toBe(0);
+    const docs = parseAllDocuments(rendered.stdout).map((doc) => doc.toJS());
+    const policy = docs.find(
+      (doc: { kind?: string; metadata?: { name?: string } }) =>
+        doc.kind === "NetworkPolicy" && doc.metadata?.name === "isolated",
+    );
+    expect(policy).toBeDefined();
+    expect(policy.spec.ingress).toEqual([{ from: [{ podSelector: {} }] }]);
+    expect(policy.spec.egress).toEqual([
+      { to: [{ podSelector: {} }] },
+      {
+        to: [
+          { namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } } },
+        ],
+        ports: [
+          { protocol: "UDP", port: 53 },
+          { protocol: "TCP", port: 53 },
+        ],
+      },
+      {
+        to: [
+          {
+            ipBlock: {
+              cidr: "0.0.0.0/0",
+              except: [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+              ],
+            },
+          },
+        ],
+        ports: [
+          { protocol: "TCP", port: 443 },
+          { protocol: "TCP", port: 80 },
+        ],
+      },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

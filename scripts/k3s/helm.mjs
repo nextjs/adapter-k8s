@@ -182,6 +182,30 @@ function render() {
         { protocol: "TCP", port: 53 },
       ],
     },
+    // Permit public-internet-only HTTP/HTTPS egress for fixtures that fetch
+    // external origins while blocking cluster, LAN, link-local, CGNAT, and
+    // loopback ranges to keep namespace/cluster/metadata isolation intact.
+    {
+      to: [
+        {
+          ipBlock: {
+            cidr: "0.0.0.0/0",
+            except: [
+              "10.0.0.0/8",
+              "172.16.0.0/12",
+              "192.168.0.0/16",
+              "169.254.0.0/16",
+              "100.64.0.0/10",
+              "127.0.0.0/8",
+            ],
+          },
+        },
+      ],
+      ports: [
+        { protocol: "TCP", port: 443 },
+        { protocol: "TCP", port: 80 },
+      ],
+    },
   ];
   pod.metadata.labels = { role: "gateway" };
   pod.spec.terminationGracePeriodSeconds = 5;

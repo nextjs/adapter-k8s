@@ -35,13 +35,14 @@ it.prop([fc.uint8Array({ maxLength: 64 }), opaqueTagBody, opaqueTagBody], {
   "If-None-Match does not match commas or wildcards embedded inside another quoted ETag",
   (bytes, prefix, suffix) => {
     const etag = staticAssetEtag(Buffer.from(bytes));
+    const strongEtag = etag.replace(/^W\//, "");
     const singleWildcardContainer = `"${prefix},*,${suffix}"`;
     expect(ifNoneMatchMatches(singleWildcardContainer, etag)).toBe(false);
     // Weak wildcard `W/*` is invalid per RFC 9110 §13.1.2 and must not match.
     expect(ifNoneMatchMatches("W/*", etag)).toBe(false);
-    // Exact ETag still matches alongside a quoted ETag containing commas.
+    // Exact (weak) and strong ETag forms still match alongside a quoted ETag containing commas.
     expect(ifNoneMatchMatches(`"${prefix},${suffix}", ${etag}`, etag)).toBe(true);
-    expect(ifNoneMatchMatches(`"${prefix},${suffix}", W/${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchMatches(`"${prefix},${suffix}", ${strongEtag}`, etag)).toBe(true);
   },
 );
 

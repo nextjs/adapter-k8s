@@ -69,6 +69,39 @@ function writeStagedDir(): { dir: string; configDir: string } {
      }
     `,
   );
+  // Handler that emits Next's full dynamic Cache-Control plus alternate CDN cache headers and
+  // a cache-tag (e.g. dynamic not-found under middleware): forceWriteHead must preserve the
+  // stricter non-shared-cacheable Cache-Control verbatim while stripping cache-tag and
+  // alternate shared-cache headers.
+  writeFileSync(
+    path.join(dir, "handlers", "mw-private-nostore.mjs"),
+    `export function handler(req, res) {
+       res.setHeader("cache-control", "private, no-cache, no-store, max-age=0, must-revalidate");
+       res.writeHead(200, {
+         "content-type": "text/plain",
+         "cache-tag": "handler-tag",
+         expires: "Wed, 21 Oct 2035 07:28:00 GMT",
+         "cdn-cache-control": "public, max-age=600",
+         "surrogate-control": "max-age=600",
+       });
+       res.end("private-nostore");
+     }
+    `,
+  );
+  // Handler that emits a shared-cacheable Cache-Control (`public, max-age=60`) — must still
+  // be overridden to `no-cache` under middleware.
+  writeFileSync(
+    path.join(dir, "handlers", "mw-public-short.mjs"),
+    `export function handler(req, res) {
+       res.writeHead(200, {
+         "cache-control": "public, max-age=60",
+         "cache-tag": "handler-tag",
+         "content-type": "text/plain",
+       });
+       res.end("public-short");
+     }
+    `,
+  );
 
   // Echoes the rewrite-invocation request meta the dispatcher supplies, so tests can
   // assert that trusted x-invoke-path/x-invoke-query reach the handler.
@@ -104,6 +137,18 @@ function writeStagedDir(): { dir: string; configDir: string } {
           pathname: "/mw-nostore",
           type: "PAGES",
         },
+        "/mw-private-nostore": {
+          id: "/mw-private-nostore",
+          filePath: "handlers/mw-private-nostore.mjs",
+          pathname: "/mw-private-nostore",
+          type: "PAGES",
+        },
+        "/mw-public-short": {
+          id: "/mw-public-short",
+          filePath: "handlers/mw-public-short.mjs",
+          pathname: "/mw-public-short",
+          type: "PAGES",
+        },
         "/echo-target": {
           id: "/echo-target",
           filePath: "handlers/echo.mjs",
@@ -135,7 +180,13 @@ function writeStagedDir(): { dir: string; configDir: string } {
         shouldNormalizeNextData: true,
         rsc: { header: "rsc", suffix: ".rsc" },
       },
-      pathnames: ["/mw-covered", "/mw-nostore", "/echo-target"],
+      pathnames: [
+        "/mw-covered",
+        "/mw-nostore",
+        "/mw-private-nostore",
+        "/mw-public-short",
+        "/echo-target",
+      ],
       i18n: null,
       buildId: BUILD_ID,
       basePath: "",
@@ -151,6 +202,8 @@ function writeStagedDir(): { dir: string; configDir: string } {
       poolAssignments: {
         "/mw-covered": "main",
         "/mw-nostore": "main",
+        "/mw-private-nostore": "main",
+        "/mw-public-short": "main",
         "/echo-target": "main",
       },
       pprRoutes: {},
@@ -353,12 +406,12 @@ describe("pool-server response cache-control precedence", () => {
     const get = await fetch(url);
     expect(Buffer.from(await get.arrayBuffer()).equals(Buffer.alloc(512 * 1024 + 1, 7))).toBe(true);
     const etag = get.headers.get("etag");
-    expect(etag).toBeTruthy();
+    expect(etag).toMatch(/^W\/"[^"]+"$/);
     const warm = await fetch(url, { method: "HEAD" });
     expect(warm.headers.get("etag")).toBe(etag);
     const conditional = await fetch(url, {
       method: "HEAD",
-      headers: { "if-none-match": `W/${etag}` },
+      headers: { "if-none-match": etag!.replace(/^W\//, "") },
     });
     expect(conditional.status).toBe(304);
   });
@@ -598,8 +651,8 @@ describe("pool-server response cache-control precedence", () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("mw stale body");
     // Local resolution owns the whole verdict after any member is rejected. The stale upstream
-    // value must not displace the middleware-covered response's local no-cache policy.
-    expect(res.headers.get("cache-control")).toBe("no-cache");
+    // `no-store` must not displace the disk fallback's own non-shared-cacheable policy.
+    expect(res.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
   });
 
   it("re-resolves a trusted verdict whose route-matches payload has the wrong shape", async () => {
@@ -751,6 +804,53 @@ describe("pool-server response cache-control precedence", () => {
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("public, max-age=0");
+    expect(res.headers.get("expires")).toBeNull();
+    expect(res.headers.get("cdn-cache-control")).toBeNull();
+    expect(res.headers.get("surrogate-control")).toBeNull();
+  });
+
+  it("middleware-covered handler: preserves stricter non-shared-cacheable Cache-Control verbatim while stripping cache-tag and alternate CDN headers", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/mw-private-nostore`, {
+      headers: {
+        "x-output-id": "/mw-private-nostore",
+        "x-mw-evaluated": "ran",
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("private-nostore");
+    expect(res.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    expect(res.headers.get("cache-tag")).toBeNull();
+    expect(res.headers.get("expires")).toBeNull();
+    expect(res.headers.get("cdn-cache-control")).toBeNull();
+    expect(res.headers.get("surrogate-control")).toBeNull();
+  });
+
+  it("middleware-covered handler: still overrides shared-cacheable public, max-age=60 to no-cache", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/mw-public-short`, {
+      headers: {
+        "x-output-id": "/mw-public-short",
+        "x-mw-evaluated": "ran",
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("public-short");
+    expect(res.headers.get("cache-control")).toBe("no-cache");
+    expect(res.headers.get("cache-tag")).toBeNull();
+  });
+
+  it("strict forced no-store (PPR) still overrides handler's own Cache-Control to no-store", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/mw-private-nostore`, {
+      headers: {
+        "x-nextjs-ppr": "1",
+        "x-output-id": "/mw-private-nostore",
+        "x-mw-evaluated": "ran",
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("cache-tag")).toBeNull();
     expect(res.headers.get("expires")).toBeNull();
     expect(res.headers.get("cdn-cache-control")).toBeNull();
     expect(res.headers.get("surrogate-control")).toBeNull();

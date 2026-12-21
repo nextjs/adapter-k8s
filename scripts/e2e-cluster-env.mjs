@@ -26,6 +26,8 @@ const DENY_EXACT = new Set([
   "BUILD_MAX_OLD_SPACE_MB",
   "NODE_OPTIONS",
   "PORT",
+  "HELM_KUBECONTEXT",
+  "NEXTJS_DIR",
 ]);
 
 /**
@@ -55,7 +57,9 @@ const DENY_RUNNER = new Set([
   "_",
 ]);
 
-const DENY_PREFIX = ["NEXT_TEST_", "ADAPTER_K8S_", "__NEXT_", "npm_", "JEST_"];
+const ALLOW_EXACT = new Set(["NEXT_TEST_CACHE_TAG_PREFIX"]);
+
+const DENY_PREFIX = ["NEXT_TEST_", "ADAPTER_K8S_", "__NEXT_", "npm_", "JEST_", "K3S_"];
 
 /**
  * Names the adapter itself emits into every pool container. Forwarding one would be rejected
@@ -96,8 +100,10 @@ export function harnessInjectedEnv(current, baseline) {
   const skipped = [];
   for (const [name, value] of Object.entries(current)) {
     if (before.has(name) || value === undefined) continue;
-    if (DENY_EXACT.has(name) || DENY_RUNNER.has(name)) continue;
-    if (DENY_PREFIX.some((p) => name.startsWith(p))) continue;
+    if (!ALLOW_EXACT.has(name)) {
+      if (DENY_EXACT.has(name) || DENY_RUNNER.has(name)) continue;
+      if (DENY_PREFIX.some((p) => name.startsWith(p))) continue;
+    }
     if (!VALID_NAME.test(name)) {
       skipped.push(`${name} (invalid name)`);
       continue;

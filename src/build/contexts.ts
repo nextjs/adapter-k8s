@@ -1,5 +1,5 @@
 // src/build/contexts.ts
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, readFileSync } from "node:fs";
 import { cp, readdir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -28,7 +28,7 @@ import type {
   RoutingManifest,
   StaticAssetEntry,
 } from "../types.js";
-import { OUTPUT_DIR, readAdapterBundle, readJsonFile, writeOutputFile } from "./config-loader.js";
+import { OUTPUT_DIR, readAdapterBundle, writeOutputFile } from "./config-loader.js";
 import {
   ADAPTER_PACKAGE_ROOT,
   assertCanonicalSourceAllowed,
@@ -95,9 +95,32 @@ export function formatPoolManifestJson(
   );
 }
 
+/**
+ * Emit the runtime container's `package.json`: preserve the app's manifest fields (name,
+ * dependencies, etc.) while pinning `"type": "commonjs"`. The image executes compiled
+ * `<dist>/server/**\/*.js` (CommonJS) plus `pool-server.cjs` / `routing-service.cjs` — under
+ * `"type": "module"`, Node would load those `.js` outputs as ESM and fail to require handlers.
+ */
+export function formatRuntimePackageJson(projectDir: string): string {
+  const appPkgPath = path.join(projectDir, "package.json");
+  let appPkg: Record<string, unknown> = {};
+  if (existsSync(appPkgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(appPkgPath, "utf-8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        appPkg = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Malformed or unreadable package.json — fall back to a minimal CJS manifest.
+    }
+  }
+  return JSON.stringify({ ...appPkg, type: "commonjs" }, null, 2);
+}
+
 export interface StagePoolContextsOptions {
   projectDir: string;
   repoRoot: string;
+  allowedSourceRoots?: readonly string[];
   distDir: string;
   distDirRel: string;
   absOutputDir: string;
@@ -124,6 +147,7 @@ export async function stagePoolContexts(
   const {
     projectDir,
     repoRoot,
+    allowedSourceRoots,
     distDir,
     distDirRel,
     absOutputDir,
@@ -144,6 +168,7 @@ export async function stagePoolContexts(
     stageStaticRuntimeFiles,
   } = options;
 
+  const effectiveAllowedSourceRoots = allowedSourceRoots ?? [projectDir, repoRoot];
   let poolImageLayout: PoolImageLayout | undefined;
   let prunedSharpPackages = 0;
   let prunedSharpBytes = 0;
@@ -266,11 +291,14 @@ export async function stagePoolContexts(
     const approvedRoots = await resolveCanonicalRoots([
       realProjectDir,
       repoRoot,
+      ...effectiveAllowedSourceRoots,
       ADAPTER_PACKAGE_ROOT,
       ...parseEnvAllowedAssetRoots(),
     ]);
     const realDistDir = await realpath(distDir).catch(() => path.resolve(distDir));
     const realDistCacheDir = path.join(realDistDir, "cache");
+    const distSyntheticSymlinksDir = path.join(distDir, "adapter", "synthetic_symlinks");
+    const realDistSyntheticSymlinksDir = path.join(realDistDir, "adapter", "synthetic_symlinks");
     assertCanonicalSourceAllowed(distDir, realDistDir, realProjectDir, approvedRoots);
     await assertSafeDirectoryTree(
       realDistDir,
@@ -281,13 +309,20 @@ export async function stagePoolContexts(
       new Set(),
       new Set(),
       (entryPath) =>
-        entryPath === realDistCacheDir || entryPath.startsWith(realDistCacheDir + path.sep),
+        entryPath === realDistCacheDir ||
+        entryPath.startsWith(realDistCacheDir + path.sep) ||
+        entryPath === realDistSyntheticSymlinksDir ||
+        entryPath.startsWith(realDistSyntheticSymlinksDir + path.sep),
     );
     await cp(distDir, path.join(absSharedStageDirFull, distDirRel), {
       recursive: true,
       dereference: true,
       mode: constants.COPYFILE_FICLONE,
-      filter: (src) => src !== distCacheDir && !src.startsWith(distCacheDir + path.sep),
+      filter: (src) =>
+        src !== distCacheDir &&
+        !src.startsWith(distCacheDir + path.sep) &&
+        src !== distSyntheticSymlinksDir &&
+        !src.startsWith(distSyntheticSymlinksDir + path.sep),
     });
     const sharedFetchCacheDir = path.join(distCacheDir, "fetch-cache");
     if (existsSync(sharedFetchCacheDir)) {
@@ -315,7 +350,13 @@ export async function stagePoolContexts(
 
     // Copy runtime node_modules (preserving two-level monorepo resolution when applicable).
     const sharedNodeModulesDest = path.join(absSharedStageDirFull, "node_modules");
-    await stageMonorepoNodeModules(projectDir, repoRoot, absSharedStageDir, sharedNodeModulesDest);
+    await stageMonorepoNodeModules(
+      projectDir,
+      repoRoot,
+      absSharedStageDir,
+      sharedNodeModulesDest,
+      effectiveAllowedSourceRoots,
+    );
 
     const sharedNextDir = path.join(sharedNodeModulesDest, "next");
     if (!existsSync(sharedNextDir)) {
@@ -338,18 +379,11 @@ export async function stagePoolContexts(
       prunedNextFiles += prunedNext.files;
       prunedNextBytes += prunedNext.bytes;
     }
-    // The app's package.json, with `type` forced to commonjs. The image executes only
-    // BUILD OUTPUT (`<dist>/server/**/*.js`, which Turbopack emits as CJS) plus
-    // pool-server.cjs — under a `"type": "module"` package.json Node would load those
-    // `.js` files as ESM and the pool could not require a single handler. The
-    // traced-assets context has always pinned `{"type":"commonjs"}` for exactly this
-    // reason (N50, review #30: shared-image copied the app's file verbatim instead).
-    const appPkgPath = path.join(projectDir, "package.json");
-    const appPkg = existsSync(appPkgPath) ? readJsonFile(appPkgPath, "package.json") : {};
+    // The app's package.json, with `type` forced to commonjs (see formatRuntimePackageJson).
     await writeOutputFile(
       projectDir,
       "package.json",
-      JSON.stringify({ ...appPkg, type: "commonjs" }, null, 2),
+      formatRuntimePackageJson(projectDir),
       absSharedStageDir,
     );
 
@@ -518,7 +552,7 @@ export async function stagePoolContexts(
           repoRoot,
           contextDir: path.join(projectDir, poolStageDir),
           projectDir,
-          allowedSourceRoots: [projectDir, repoRoot],
+          allowedSourceRoots: effectiveAllowedSourceRoots,
         });
         // …and each external's OWN dependency tree from the app's node_modules — the
         // copies still resolve bare specifiers at runtime (see stageExternalsDependencies).
@@ -562,7 +596,7 @@ export async function stagePoolContexts(
       await writeOutputFile(
         projectDir,
         "package.json",
-        JSON.stringify({ type: "commonjs" }),
+        formatRuntimePackageJson(projectDir),
         poolStageDir,
       );
       await writeOutputFile(
@@ -625,9 +659,45 @@ export async function stagePoolContexts(
       );
     }
 
+    // Stage <distDir>/server/route-cache/ alongside staticManifest files. Next 16.5+
+    // (`useScopedBuildArtifacts`) writes build prerenders AND generic source shells
+    // (`fallback: null` under `partialPrefetching`) under `server/route-cache/`; because
+    // `build-complete.ts` omits `fallback.filePath` when `fallback === null`, `staticManifest`
+    // does not carry generic source shells, yet `app-page-runtime.js` reads them on disk
+    // during fallback prerender upgrades (otherwise falling through to `doRender` with opaque
+    // fallback params and throwing `NEXT_STATIC_GEN_BAILOUT`). Skip `server/route-cache/` in
+    // `stageStaticRuntimeFiles` when the directory is staged wholesale so files are not copied
+    // twice.
+    const routeCacheDir = path.join(distDir, "server", "route-cache");
+    const routeCacheRel = path.join(distDirRel, "server", "route-cache");
+    const routeCachePrefix = routeCacheRel + path.sep;
+    const hasRouteCacheDir = existsSync(routeCacheDir);
+    const stagePoolStaticCorpus = async (
+      targetPoolName: string,
+      stageDirOverride?: string,
+    ): Promise<void> => {
+      if (hasRouteCacheDir) {
+        await stageFile(
+          projectDir,
+          routeCacheDir,
+          routeCacheRel,
+          targetPoolName,
+          false,
+          stageDirOverride,
+        );
+      }
+      await stageStaticRuntimeFiles(
+        targetPoolName,
+        stageDirOverride,
+        hasRouteCacheDir
+          ? (filePath) => !path.normalize(filePath).startsWith(routeCachePrefix)
+          : undefined,
+      );
+    };
+
     if (pools.size === 1) {
       const poolName = pools.keys().next().value as string;
-      await stageStaticRuntimeFiles(poolName);
+      await stagePoolStaticCorpus(poolName);
     } else if (pools.size > 1) {
       const sharpDecisions = new Set(
         poolSharpStaging.map((staging) =>
@@ -639,7 +709,7 @@ export async function stagePoolContexts(
         ),
       );
       if (sharpDecisions.size > 1) {
-        for (const poolName of pools.keys()) await stageStaticRuntimeFiles(poolName);
+        for (const poolName of pools.keys()) await stagePoolStaticCorpus(poolName);
         console.warn(
           `[adapter-k8s] Pool staging produced different sharp requirements ` +
             `(${[...sharpDecisions].join(", ")}); keeping standalone pool images so each ` +
@@ -657,7 +727,7 @@ export async function stagePoolContexts(
         const baseContext = path.join(projectDir, poolBaseDir);
         const shared = await factorSharedPoolFiles(poolContexts, baseContext);
         const sharedContentContext = path.join(baseContext, "content");
-        await stageStaticRuntimeFiles("pool-base", sharedContentContext);
+        await stagePoolStaticCorpus("pool-base", sharedContentContext);
         await writeOutputFile(projectDir, ".dockerignore", generateDockerignore(), poolBaseDir);
         await writeOutputFile(
           projectDir,
@@ -709,6 +779,7 @@ export async function stagePoolContexts(
 export interface StageRoutingServiceContextOptions {
   projectDir: string;
   repoRoot?: string;
+  allowedSourceRoots?: readonly string[];
   distDir: string;
   distDirRel: string;
   buildId: string;
@@ -725,6 +796,7 @@ export async function stageRoutingServiceContext(
   const {
     projectDir,
     repoRoot = projectDir,
+    allowedSourceRoots,
     distDir,
     distDirRel,
     buildId,
@@ -734,6 +806,7 @@ export async function stageRoutingServiceContext(
     stageFile,
     stageOutputAssets,
   } = options;
+  const effectiveAllowedSourceRoots = allowedSourceRoots ?? [projectDir, repoRoot];
 
   const routingServiceDir = path.join(OUTPUT_DIR(), "routing-service");
 
@@ -834,7 +907,7 @@ export async function stageRoutingServiceContext(
         repoRoot,
         contextDir: routingServiceContextRoot,
         projectDir,
-        allowedSourceRoots: [projectDir, repoRoot],
+        allowedSourceRoots: effectiveAllowedSourceRoots,
       });
       // Same externals-dependency rule as the pool contexts (node middleware may pull
       // in instrumentation-adjacent externals through its bundle).
@@ -871,7 +944,7 @@ export async function stageRoutingServiceContext(
   await writeOutputFile(
     projectDir,
     "package.json",
-    JSON.stringify({ type: "commonjs" }),
+    formatRuntimePackageJson(projectDir),
     routingServiceContextDir,
   );
   await writeOutputFile(

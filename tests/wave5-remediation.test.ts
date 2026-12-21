@@ -377,6 +377,7 @@ describe("Wave 5: adapter.ts cleanup, ensureConfig, shared-image, and routing-se
 
     const routingCtx = path.join(projectDir, ".k8s-adapter/output/routing-service/context");
     expect(JSON.parse(readFileSync(path.join(routingCtx, "package.json"), "utf8"))).toEqual({
+      name: "app",
       type: "commonjs",
     });
     expect(readFileSync(path.join(routingCtx, "routing-service.cjs"), "utf8")).toBe(

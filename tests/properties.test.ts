@@ -170,10 +170,14 @@ it.prop([
   // RFC 9110 §8.8.3: opaque-tag allows visible ASCII except DQUOTE (%x22) — including `,` and `\`.
   fc.stringMatching(/^[\x21\x23-\x7e]{0,24}$/),
 ])(
-  "strong static ETags match weak If-None-Match validators and exact alternatives",
+  "weak static ETags match both weak and strong If-None-Match validators and exact alternatives",
   (bytes, other) => {
     const etag = staticAssetEtag(Buffer.from(bytes));
-    expect(ifNoneMatchMatches(`W/${etag}`, etag)).toBe(true);
-    expect(ifNoneMatchMatches(`"${other}", W/${etag}`, etag)).toBe(true);
+    const strong = etag.replace(/^W\//, "");
+    expect(etag).toMatch(/^W\/"[^"]+"$/);
+    expect(ifNoneMatchMatches(etag, etag)).toBe(true);
+    expect(ifNoneMatchMatches(strong, etag)).toBe(true);
+    expect(ifNoneMatchMatches(`"${other}", ${etag}`, etag)).toBe(true);
+    expect(ifNoneMatchMatches(`"${other}", ${strong}`, etag)).toBe(true);
   },
 );

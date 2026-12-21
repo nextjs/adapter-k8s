@@ -207,6 +207,10 @@ POOL_LOCAL_MANIFEST="${ADAPTER_DIR}/test/deploy-tests-manifest.adapter-k8s.pool-
 if [[ "$NEXT_TEST_DEPLOY_SCRIPT_PATH" == "$ADAPTER_DIR/scripts/e2e-deploy.sh" ]] && [ -f "$POOL_LOCAL_MANIFEST" ]; then
   NEXT_TEST_FILTERS="${NEXT_TEST_FILTERS},${POOL_LOCAL_MANIFEST}"
 fi
+K3S_MANIFEST="${ADAPTER_DIR}/test/deploy-tests-manifest.adapter-k8s.k3s.json"
+if [[ "${K3S_TEST_FIXTURE:-}" == "helm" && -n "${K3S_SUITE_DIR:-}" ]] && [ -f "$K3S_MANIFEST" ]; then
+  NEXT_TEST_FILTERS="${NEXT_TEST_FILTERS},${K3S_MANIFEST}"
+fi
 export NEXT_EXTERNAL_TESTS_FILTERS="$NEXT_TEST_FILTERS"
 # Next 16.5.1+ captures deploy-script stderr directly into `_cliOutput` (next-deploy.ts
 # `throwDeploymentError`). Only dump `.adapter-deploy.log` to stdout on failure for older

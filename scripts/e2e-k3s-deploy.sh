@@ -4,7 +4,11 @@ set -euo pipefail
 function in_pod_namespace() {
   "${KUBECTL:-kubectl}" --context="$K3S_TEST_CONTEXT" --namespace="$K3S_TEST_NAMESPACE" "$@"
 }
-cat > adapter.config.mjs <<'CONFIG'
+SUITE_ENV_JSON='{}'
+if [ -n "${ADAPTER_K8S_E2E_ENV_SNAPSHOT:-}" ] && [ -f "${ADAPTER_K8S_E2E_ENV_SNAPSHOT}" ]; then
+  SUITE_ENV_JSON="$(node "$ADAPTER_DIR/scripts/e2e-cluster-env.mjs" "${ADAPTER_K8S_E2E_ENV_SNAPSHOT}")"
+fi
+cat > adapter.config.mjs <<CONFIG
 import {createK8sAdapter, defineTarget, kubernetesCluster, gatewayApiExposure, envoyNativeRouting} from "@next-community/adapter-k8s";
 export default createK8sAdapter({
   pools: {default: {
@@ -12,6 +16,7 @@ export default createK8sAdapter({
     scaling: {min: 1, max: 1, targetCPU: 70},
   }},
   cache: {enabled: true, url: process.env.K3S_TEST_FIXTURE === "helm" ? "redis://fixture-cache:6379" : "redis://127.0.0.1:6379"},
+  env: ${SUITE_ENV_JSON},
   // The suite gateway deliberately requires closed ext_proc even for fixtures
   // without middleware. Their production "auto" policy would otherwise be open.
   ...(process.env.K3S_SUITE_RUN ? { routingService: { failureMode: "closed" } } : {}),
@@ -29,11 +34,33 @@ export default createK8sAdapter({
   }),
 });
 CONFIG
+# Monorepo fixtures build Next.js inside a workspace subproject (e.g. apps/web,
+# project-a) identified by vercel.json's outputDirectory. Copy adapter.config.mjs
+# there so config-loader.ts finds it when next build runs inside the subproject.
+if [ -f vercel.json ]; then
+  SUBPROJECT_DIR="$(node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const cfg = JSON.parse(fs.readFileSync("vercel.json", "utf8"));
+    if (typeof cfg?.outputDirectory !== "string" || !cfg.outputDirectory) process.exit(0);
+    const dir = path.dirname(cfg.outputDirectory);
+    if (!dir || dir === ".") process.exit(0);
+    const root = fs.realpathSync(process.cwd());
+    const resolved = path.resolve(root, dir);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) process.exit(0);
+    const rel = path.relative(root, fs.realpathSync(resolved));
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) process.exit(0);
+    process.stdout.write(rel);
+  ' 2>/dev/null || true)"
+  if [ -n "$SUBPROJECT_DIR" ]; then
+    cp adapter.config.mjs "${SUBPROJECT_DIR}/adapter.config.mjs"
+  fi
+fi
 export ADAPTER_K8S_SKIP_STAGING=0
 source "$ADAPTER_DIR/scripts/e2e-setup-common.sh"
 
 assets="$ADAPTER_DIR/scripts/k3s"
-stage=.k8s-adapter/output
+stage="${APP_PROJECT_DIR:-.}/.k8s-adapter/output"
 [[ -f "$stage/pools/default/context/pool-server.cjs" && -f "$stage/routing-service/context/routing-service.cjs" ]]
 if [[ "${K3S_TEST_FIXTURE:-}" == helm ]]; then
   source "$assets/deploy-helm.sh"

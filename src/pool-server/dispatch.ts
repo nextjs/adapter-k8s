@@ -130,16 +130,17 @@ export interface PprInvocationDecisionInput {
   platformFullyKeyed: boolean;
   shellInjected: boolean;
   staleStoredEntry: boolean;
+  requiresBlockingMetadata?: boolean;
 }
 
 /**
  * Decide which side of the adapter boundary owns a PPR request.
  *
  * A minimal document either already has an injected build shell or must opt into the runtime
- * capture-and-resume path. Requests that cannot be resumed here, root-param shells, and the
- * partial-prefetch contract stay with Next's non-minimal path. Keep this pure: every input is
- * covered by the table test, while concrete prerenders and non-PPR static generation remain
- * separate dispatch rungs.
+ * capture-and-resume path. Requests that cannot be resumed here, root-param shells, blocking
+ * metadata renders for HTML-limited bots, and fully-keyed shared-cache entries stay with Next's
+ * non-minimal path. Keep this pure: every input is covered by the table test, while concrete
+ * prerenders and non-PPR static generation remain separate dispatch rungs.
  */
 export function decidePprInvocation({
   routeKind,
@@ -150,6 +151,7 @@ export function decidePprInvocation({
   platformFullyKeyed,
   shellInjected,
   staleStoredEntry,
+  requiresBlockingMetadata = false,
 }: PprInvocationDecisionInput): {
   forceNonMinimal: boolean;
   capturePostponedState: boolean;
@@ -158,9 +160,15 @@ export function decidePprInvocation({
     requestKind === "capturable-document" || requestKind === "noncapturable-document";
   const capturableDocument = requestKind === "capturable-document";
   const needsNextShellOwner = routeKind === "build-shell" || routeKind === "root-params";
+  const blockingMetadataOnPpr = requiresBlockingMetadata && routeKind !== "none";
   const forceNonMinimal =
+    blockingMetadataOnPpr ||
     (routeKind === "runtime-capture" && !capturableDocument) ||
-    (partialPrefetching && sharedCache && routeKind === "runtime-capture" && platformFullyKeyed) ||
+    // With `sharedCache` enabled (even when `partialPrefetching` is false), running a fully-keyed
+    // `runtime-capture` route (e.g. `ensureStatic = "navigation"`) in minimal mode skips
+    // `incrementalCache.get`/`set`, causing concrete paths to re-render on every HTML request
+    // instead of persisting and hitting Valkey.
+    (sharedCache && routeKind === "runtime-capture" && platformFullyKeyed) ||
     (needsNextShellOwner &&
       (entrypointOwnsPprShell ||
         partialPrefetching ||
@@ -295,16 +303,30 @@ export function guardStreamErrors(stream: IncomingMessage | ServerResponse): voi
 
 /**
  * Headers persisted on a platform-cache entry include Next's internal cache-transport
- * headers (`x-next-cache-tags` — route/tag structure `next start` strips before the public
+ * header (`x-next-cache-tags` — route/tag structure `next start` strips before the public
  * response). The stored-entry DIRECT serves bypass the loopback pipe that normally strips
- * them, so every direct `writeHead` from a cache entry must go through this.
+ * it, so every direct `writeHead` and shell prefix from a cache/build entry must go through
+ * this. Preserve `x-next-prelude-metadata` on non-bot document responses to match `next start`
+ * (`metadata-streaming-cache-components-default-bots`).
  */
-function sanitizeStoredEntryHeaders(
-  headers: Record<string, string> | undefined,
-): Record<string, string> {
-  const out: Record<string, string> = { ...headers };
+function sanitizeStoredEntryHeaders<T extends Record<string, string | string[]>>(
+  headers: T | undefined,
+): T {
+  const out = { ...headers } as T;
   deleteHeaderCaseInsensitive(out, "x-next-cache-tags");
   return out;
+}
+
+function hasDeferredPreludeMetadata(
+  headers: Record<string, string | string[] | undefined> | undefined,
+): boolean {
+  if (!headers) return false;
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "x-next-prelude-metadata") continue;
+    if (Array.isArray(value)) return value.some((v) => v.trim() === "0");
+    return typeof value === "string" && value.trim() === "0";
+  }
+  return false;
 }
 
 // Valkey owns regeneration. An origin s-maxage on a completed document would
@@ -360,6 +382,45 @@ function sendDirectBody(
 // internal file path; the upstream prerender-crawler E2E locks behavior across canary updates.
 const FALLBACK_BLOCKING_BOT_UA_RE =
   /Googlebot(?!-)|Googlebot$|[\w-]+-Google|Google-[\w-]+|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight/i;
+
+// Mirrors upstream next/src/shared/lib/router/utils/html-bots.ts (`HTML_LIMITED_BOT_UA_RE`).
+// Deliberately excludes headless-browser Googlebot (`Googlebot(?!-)|Googlebot$`), which executes
+// JS and receives streaming metadata, while matching HTML-limited Google crawlers
+// (`Mediapartners-Google`, `AdsBot-Google`, `Google-InspectionTool`) and social/preview bots.
+const HTML_LIMITED_BOT_UA_RE =
+  /[\w-]-Google|Google-[\w-]|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight/i;
+
+// Matches upstream MAX_USER_AGENT_LENGTH (packages/next/src/shared/lib/router/utils/is-bot.ts):
+// no real UA string exceeds this bound, so skip bot regex evaluation on oversized inputs.
+const MAX_USER_AGENT_LENGTH = 1024;
+
+function compileHtmlLimitedBotsRegex(htmlLimitedBots?: string): RegExp {
+  if (!htmlLimitedBots) return HTML_LIMITED_BOT_UA_RE;
+  try {
+    return new RegExp(htmlLimitedBots, "i");
+  } catch {
+    return FALLBACK_BLOCKING_BOT_UA_RE;
+  }
+}
+
+/**
+ * Mirrors upstream `shouldServeStreamingMetadata` (`packages/next/src/server/lib/streaming-metadata.ts`).
+ * Returns `false` for HTML-limited bots that require blocking metadata in the initial `<head>`,
+ * and `true` for normal browsers, headless-browser crawlers (Googlebot), absent UAs, or oversized UAs.
+ */
+export function shouldServeStreamingMetadata(
+  userAgent: string | undefined,
+  htmlLimitedBots?: string | RegExp,
+): boolean {
+  if (!userAgent || userAgent.length > MAX_USER_AGENT_LENGTH) {
+    return true;
+  }
+  const re =
+    htmlLimitedBots instanceof RegExp
+      ? htmlLimitedBots
+      : compileHtmlLimitedBotsRegex(htmlLimitedBots);
+  return !re.test(userAgent);
+}
 
 // Merge the resolved routing verdict (next.config headers() + middleware response
 // headers) into the headers argument a serve site passed to writeHead. Node accepts
@@ -1232,6 +1293,11 @@ export interface DispatcherOptions {
   distDir?: string;
   /** Configured Pages Router locales, used to keep locale protocol prefixes out of route params. */
   i18nLocales?: string[];
+  /**
+   * Regex source string from `next.config.htmlLimitedBots` (compiled case-insensitively once per
+   * dispatcher). Absent uses Next's built-in `HTML_LIMITED_BOT_UA_RE`.
+   */
+  htmlLimitedBots?: string | undefined;
 }
 
 export function createDispatcher(options: DispatcherOptions) {
@@ -1266,12 +1332,14 @@ export function createDispatcher(options: DispatcherOptions) {
     basePath = "",
     distDir = path.join(process.cwd(), ".next"),
     i18nLocales = [],
+    htmlLimitedBots,
     builtAt,
     proxyTimeoutMs = PROXY_TIMEOUT_MS,
     handlerTimeoutMs = HANDLER_TIMEOUT_MS,
     routeExecutionTimeouts = {},
     poolResponseHeadTimeouts = {},
   } = options;
+  const htmlLimitedBotsRe = compileHtmlLimitedBotsRegex(htmlLimitedBots);
   const staticAssetIndex = options.staticAssetIndex ?? createStaticAssetIndex(staticAssets);
 
   // Anchor the ISR seed-freshness window to BUILD time, not pod start: a pod
@@ -1662,12 +1730,19 @@ export function createDispatcher(options: DispatcherOptions) {
       // rsc request headers.
       let handlerPathname = resolution.kind === "route" ? resolution.matchedPathname : "";
       if (resolution.kind === "route" && !handlerLoader.has(handlerPathname)) {
+        const rscParents = rscParentCandidates(handlerPathname, rscConfig);
         const candidates = [
           ...(basePath && handlerPathname === basePath ? [`${basePath}/index`] : []),
           // Pages Router's root function output is keyed as `/index`, while
           // public requests and prerenders use `/`.
           ...(handlerPathname === "/" ? ["/index"] : []),
-          ...rscParentCandidates(handlerPathname, rscConfig),
+          ...rscParents,
+          // Concrete prerendered RSC/segment paths (e.g.
+          // "/static-to-partial-rsc/runtime-prefetch.segments/_tree.segment.rsc")
+          // map back via their parent page to the dynamic-route template handler
+          // ("/static-to-partial-rsc/[kind]") so partialPrefetching / revalidation
+          // recognizes the owning handler instead of serving stale disk segments.
+          ...rscParents.flatMap((parent) => templateOutputCandidates(parent, outputIds)),
           // Concrete prerender paths (e.g. "/blog/hello") map back to their
           // dynamic-route template handler ("/blog/[slug]") — ISR regeneration
           // and server actions on prerendered dynamic routes need the function.
@@ -1755,6 +1830,9 @@ export function createDispatcher(options: DispatcherOptions) {
         const mp = resolution.matchedPathname;
         routedPathnameCandidates = manifestPathnameCandidates(mp);
         const isRSC = req.headers[rscConfig?.header ?? "rsc"] === "1";
+        const rawUserAgent = req.headers["user-agent"];
+        const userAgent = Array.isArray(rawUserAgent) ? rawUserAgent[0] : rawUserAgent;
+        const isHtmlLimitedBot = !shouldServeStreamingMetadata(userAgent, htmlLimitedBotsRe);
         const staticAsset = staticAssetIndex.findRoute(routedPathnameCandidates, basePath, isRSC);
         dispatchStaticAsset = staticAsset;
         const isReadMethod = req.method === "GET" || req.method === "HEAD";
@@ -1803,6 +1881,12 @@ export function createDispatcher(options: DispatcherOptions) {
           seedWithinRevalidateWindow &&
           !seedTagsStale &&
           !staticAsset.ppr &&
+          !(
+            isHtmlLimitedBot &&
+            !isRSC &&
+            hasHandler &&
+            hasDeferredPreludeMetadata(staticAsset.headers)
+          ) &&
           // In NEXT_ENABLE_ADAPTER's no-Valkey harness, let the generated entrypoint load this
           // build seed into Next's filesystem incremental cache. That supported cache owns later
           // revalidatePath/updateTag transitions and reports the real x-nextjs-cache status. The
@@ -1964,10 +2048,14 @@ export function createDispatcher(options: DispatcherOptions) {
           const sv = stored?.value as
             | { kind?: string; html?: unknown; headers?: Record<string, string>; status?: number }
             | undefined;
-          if (stored?.isStale === true && !serveHandlerlessPrerender) {
-            // Stale stored entry with a live handler: bypass direct-serve + seed so Next's
-            // handler runs SWR regeneration. Handlerless prerenders have no handler and keep
-            // serving the stored entry.
+          if (
+            (stored?.isStale === true && !serveHandlerlessPrerender) ||
+            (isHtmlLimitedBot && hasHandler && hasDeferredPreludeMetadata(sv?.headers))
+          ) {
+            // Stale stored entry (or one with deferred streaming metadata requested by an
+            // HTML-limited bot) with a live handler: bypass direct-serve + seed so Next's
+            // handler runs SWR regeneration / blocking metadata render. Handlerless prerenders
+            // have no handler and keep serving the stored entry.
             bypassSeedForStaleRegen = true;
           } else if (
             (sv?.kind === "PAGES" || sv?.kind === "APP_PAGE") &&
@@ -1998,6 +2086,7 @@ export function createDispatcher(options: DispatcherOptions) {
         // with regenerated documents. Missing/absent stored entry (or a stored entry
         // without this segment) falls through to the seeded file unchanged.
         if (
+          !nextOwnsVariant &&
           serveRscPrerenderVariant &&
           staticAsset &&
           incrementalCacheShared &&
@@ -2036,6 +2125,10 @@ export function createDispatcher(options: DispatcherOptions) {
                   // Omitting it makes a valid `/_tree` payload look like legacy Flight data, so
                   // the client rejects the tree and never requests its child segments.
                   "x-nextjs-postponed": "2",
+                  "x-nextjs-prerender": "1",
+                  ...(process.env.NEXT_DEPLOYMENT_ID
+                    ? { "x-nextjs-deployment-id": process.env.NEXT_DEPLOYMENT_ID }
+                    : {}),
                 },
                 body,
               );
@@ -2203,6 +2296,11 @@ export function createDispatcher(options: DispatcherOptions) {
             // `Cache-Tag`) — a literal lowercase delete leaks the internal header to
             // clients whenever the build cased it differently.
             deleteHeaderCaseInsensitive(headers, "x-next-cache-tags");
+            const segmentPrefetchHeaderName =
+              rscConfig?.prefetchSegmentHeader ?? "next-router-segment-prefetch";
+            if (serveRscPrerenderVariant || Boolean(req.headers[segmentPrefetchHeaderName])) {
+              deleteHeaderCaseInsensitive(headers, "x-next-prelude-metadata");
+            }
             // Stamp the CDN cache tag from the EFFECTIVE cache-control (reconciled with
             // resolvedHeaders for static files, or PRERENDER_DEPLOY_CACHE_CONTROL for prerenders),
             // and apply it last so it can't itself be overridden.
@@ -2743,6 +2841,16 @@ export function createDispatcher(options: DispatcherOptions) {
           });
           const isPprDocumentRequest =
             pprRequestKind === "capturable-document" || pprRequestKind === "noncapturable-document";
+          const rawPprUserAgent = req.headers["user-agent"];
+          const pprUserAgent = Array.isArray(rawPprUserAgent)
+            ? rawPprUserAgent[0]
+            : rawPprUserAgent;
+          // Document requests from HTML-limited bots cannot stream metadata after the static
+          // prelude's `<head>` closes (app-page-runtime.ts:598-613). Never gate RSC or segment
+          // prefetch requests here — even with `htmlLimitedBots: /.*/`, segment prefetches still
+          // serve from cache.
+          const requiresBlockingMetadata =
+            isPprDocumentRequest && !shouldServeStreamingMetadata(pprUserAgent, htmlLimitedBotsRe);
           // Platform cache key for the seen-key registry. First
           // candidate with a build-declared allowQuery wins; params resolve from the
           // routing verdict. Recorded on FIRST sight (a failed render then reports HIT on
@@ -2782,6 +2890,7 @@ export function createDispatcher(options: DispatcherOptions) {
             emulatePlatformCache &&
             isPprDocumentRequest &&
             !bypassPlatformCache &&
+            !requiresBlockingMetadata &&
             !nextOwnsClosedShell;
           for (const candidate of pprCapableCandidates) {
             const capableAq = (
@@ -2869,6 +2978,7 @@ export function createDispatcher(options: DispatcherOptions) {
             pprInfo?.postponedState &&
             !entrypointOwnsPprShell &&
             !handlerPprRootParams &&
+            !requiresBlockingMetadata &&
             // partialFallback builds keep Next's own serving path — see the option doc.
             !partialPrefetching
           ) {
@@ -2879,15 +2989,47 @@ export function createDispatcher(options: DispatcherOptions) {
             // the action. Server actions carry the `next-action` header (or that length header).
             const isServerAction =
               !!req.headers["next-action"] || !!req.headers["x-next-resume-state-length"];
+            // Concrete key = what Next WRITES under: the resolved invocation pathname (the
+            // rewrite destination when a rewrite fired — requestMeta.resolvedPathname uses
+            // the same derivation), never the public URL. `/alias -> /posts/1` writes
+            // /posts/1; reading /alias would miss forever and double-schedule regens.
+            const concreteReadPath = manifestPathname(
+              requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
+            );
+            const platformKey = concreteReadPath === "/" ? "/index" : concreteReadPath;
+            const templateKey =
+              routedPathnameCandidates.at(-1) === "/"
+                ? "/index"
+                : (routedPathnameCandidates.at(-1) ?? resolution.matchedPathname);
+            // A shared terminal shell (e.g. `/prefix/b/[two]` matched for `/prefix/b/foo` where
+            // `!platformFullyKeyed`) keeps `[two]` deferred in Next's `shellCacheKey`. Require
+            // either a specialized shell (`handlerPprPathname !== handlerPathname`) or an explicit
+            // build `allowQuery` declaration so legacy/unannotated dynamic templates keep their
+            // sibling-sharing guard and never read stored entries under the template key.
+            // Including the concrete path's implicit tag lets `revalidatePath('/prefix/b/foo')`
+            // mark the build shell stale and regenerate the shared entry at `handlerPprPathname`.
+            const isSharedTerminalShell =
+              !platformFullyKeyed &&
+              !!handlerPprPathname &&
+              handlerPprPathname !== concreteReadPath &&
+              (handlerPprPathname !== handlerPathname || pprInfo.allowQuery !== undefined);
             // Without a classic handler owning the shell, still honor cross-replica revalidation:
             // if a tag baked into the shell has been revalidated since deploy (checked live against
             // the shared Valkey manifest), withhold the stale build-time token so the handler does a
             // fresh blocking render. Absent a shared cache, checkShellStale is undefined → inject.
             const pprTags = pprInfo.tags;
+            const concreteImplicitTag = `_N_T_${stripBasePath(concreteReadPath, basePath)}`;
+            const shellCheckTags = isSharedTerminalShell
+              ? pprTags && pprTags.length > 0
+                ? pprTags.includes(concreteImplicitTag)
+                  ? pprTags
+                  : [...pprTags, concreteImplicitTag]
+                : [concreteImplicitTag]
+              : pprTags;
             let shellStale = false;
-            if (checkShellStale && pprTags && pprTags.length > 0) {
+            if (checkShellStale && shellCheckTags && shellCheckTags.length > 0) {
               await prepareUseCacheOnce();
-              shellStale = await checkShellStale(pprTags);
+              shellStale = await checkShellStale(shellCheckTags);
             }
             // Time-based revalidate window, same anchor as the concrete-seed path: a shell
             // with `revalidate: <seconds>` stops being injected once the window since BUILD
@@ -2908,22 +3050,8 @@ export function createDispatcher(options: DispatcherOptions) {
             // segmentData reflect the CURRENT content, which is how `next start` keeps
             // segment prefetches consistent with regenerated documents.
             // Read ladder: the CONCRETE request path first (a materialized per-URL entry
-            // wins), then the ROUTE TEMPLATE — route-keyed fallback shells live under the
-            // template in the fs-mirror seed, and reading only the concrete path missed
-            // every one of them (cache-components-prerender-matrix 3/60 -> 13/60, wrong
-            // layout-region values from the generic disk shell).
-            // Concrete key = what Next WRITES under: the resolved invocation pathname (the
-            // rewrite destination when a rewrite fired — requestMeta.resolvedPathname uses
-            // the same derivation), never the public URL. `/alias -> /posts/1` writes
-            // /posts/1; reading /alias would miss forever and double-schedule regens.
-            const concreteReadPath = manifestPathname(
-              requestTargetPathname(resolution.invokePath ?? req.url ?? "/"),
-            );
-            const platformKey = concreteReadPath === "/" ? "/index" : concreteReadPath;
-            const templateKey =
-              routedPathnameCandidates.at(-1) === "/"
-                ? "/index"
-                : (routedPathnameCandidates.at(-1) ?? resolution.matchedPathname);
+            // wins), then — for a shared terminal shell only — the exact matched
+            // `handlerPprPathname` stored entry, then the ROUTE TEMPLATE seed.
             let platformEntry: {
               lastModified?: number | undefined;
               value: unknown;
@@ -2931,15 +3059,22 @@ export function createDispatcher(options: DispatcherOptions) {
             } | null = null;
             const isPprReadMethod = req.method === "GET" || req.method === "HEAD";
             if (platformCache && !isServerAction && isPprReadMethod) {
-              // STORED entries first, CONCRETE key only, regardless of SEED staleness: a
-              // revalidation's output supersedes the build seed. Stored entries are written
-              // under concrete request paths — a stored entry under the TEMPLATE key must
-              // never serve (cross-sibling poisoning: /es/2 receiving /es/1's layout).
+              // STORED entries first, CONCRETE key first, regardless of SEED staleness: a
+              // revalidation's output supersedes the build seed. Never read a wider template
+              // key from stored entries — only the exact matched shared terminal shell
+              // `handlerPprPathname` when `!platformFullyKeyed` (e.g. `/prefix/b/[two]`,
+              // where Next's `shellCacheKey` deliberately keeps `[two]` deferred).
               if (platformCache.readStored) {
                 platformEntry = await readStoredForRoute(concreteReadPath, {
                   kind: "APP_PAGE",
                   ...(pprTags?.length ? { softTags: pprTags } : {}),
                 }).catch(() => null);
+                if (!platformEntry && incrementalCacheShared && isSharedTerminalShell) {
+                  platformEntry = await readStoredForRoute(handlerPprPathname, {
+                    kind: "APP_PAGE",
+                    ...(shellCheckTags?.length ? { softTags: shellCheckTags } : {}),
+                  }).catch(() => null);
+                }
               }
               if (!platformEntry && shellUsable) {
                 // Both seeds are pathname-keyed. A stored-first fallback here could
@@ -3035,6 +3170,10 @@ export function createDispatcher(options: DispatcherOptions) {
                   "cache-control": "no-store",
                   vary: RSC_VARY_HEADER,
                   "x-nextjs-postponed": "2",
+                  "x-nextjs-prerender": "1",
+                  ...(process.env.NEXT_DEPLOYMENT_ID
+                    ? { "x-nextjs-deployment-id": process.env.NEXT_DEPLOYMENT_ID }
+                    : {}),
                 },
                 Buffer.isBuffer(seg) ? seg : Buffer.from(String(seg)),
               );
@@ -3051,7 +3190,9 @@ export function createDispatcher(options: DispatcherOptions) {
                   ? entryValue.html
                   : Buffer.from(String(entryValue.html))
                 : undefined;
-            stalePlatformEntry = platformEntry?.isStale === true;
+            stalePlatformEntry =
+              platformEntry?.isStale === true ||
+              (incrementalCacheShared && isSharedTerminalShell && shellStale && !platformEntry);
             // A document-only client must still drive Next's response-cache regeneration.
             // Replaying a soft-stale materialized page here bypasses the only valid cache read
             // that can consume the stale signal, so a fetch-tag invalidation never completes.
@@ -3126,7 +3267,9 @@ export function createDispatcher(options: DispatcherOptions) {
                         ...(entryValue?.status ? { status: entryValue.status } : {}),
                       }
                     : {
-                        ...(pprInfo.initialHeaders ? { headers: pprInfo.initialHeaders } : {}),
+                        ...(pprInfo.initialHeaders
+                          ? { headers: sanitizeStoredEntryHeaders(pprInfo.initialHeaders) }
+                          : {}),
                         ...(pprInfo.initialStatus ? { status: pprInfo.initialStatus } : {}),
                       }),
                 };
@@ -3176,6 +3319,7 @@ export function createDispatcher(options: DispatcherOptions) {
             platformFullyKeyed,
             shellInjected: pprShellInjected,
             staleStoredEntry: stalePlatformEntry,
+            requiresBlockingMetadata,
           });
 
           // First serve of a fully-keyed platform entry — record it so later
@@ -3305,6 +3449,8 @@ export function createDispatcher(options: DispatcherOptions) {
               // rungs because they are not PPR ownership decisions.
               minimalMode: !(
                 pprDecision.forceNonMinimal ||
+                (requiresBlockingMetadata &&
+                  hasDeferredPreludeMetadata(dispatchStaticAsset?.headers)) ||
                 (nextOwnsClosedShell && !pprShellInjected) ||
                 // Without partial prefetching, Next persists the generated prefix
                 // and resumes the open tail separately for each request.

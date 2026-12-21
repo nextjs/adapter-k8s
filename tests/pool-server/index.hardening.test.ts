@@ -1135,7 +1135,7 @@ describe("CWE-400: /_next/data SSG fast path streams large artifacts and skips b
       expect(getRes.status).toBe(200);
       expect(getRes.headers.get("content-length")).toBe(String(Buffer.byteLength(expectedPayload)));
       const etag = getRes.headers.get("etag");
-      expect(etag).toMatch(/^"[A-Za-z0-9_-]+"$/);
+      expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
       expect(await getRes.text()).toBe(expectedPayload);
 
       // 3. Conditional revalidation returns 304 without sending the body.

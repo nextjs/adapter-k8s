@@ -159,3 +159,65 @@ it.each([
   expect(result.status).toBe(1);
   expect(readFileSync(join(dir, ".adapter-deploy.log"), "utf8")).toContain(message);
 });
+
+it("copies adapter.config.mjs with forwarded suite env into a monorepo subproject and stages from APP_PROJECT_DIR", () => {
+  mkdirSync(join(dir, "scripts/k3s"), { recursive: true });
+  mkdirSync(join(dir, "apps/web/.k8s-adapter/output/pools/default/context"), { recursive: true });
+  mkdirSync(join(dir, "apps/web/.k8s-adapter/output/routing-service/context"), { recursive: true });
+  write("vercel.json", JSON.stringify({ outputDirectory: "apps/web/.next" }));
+  write(
+    "scripts/e2e-cluster-env.mjs",
+    readFileSync(resolve("scripts/e2e-cluster-env.mjs"), "utf8"),
+  );
+  write(
+    "scripts/e2e-setup-common.sh",
+    `DEPLOY_LOG=.adapter-deploy.log\nAPP_PROJECT_DIR="$PWD/apps/web"\n`,
+  );
+  write("scripts/k3s/deploy-helm.sh", `printf '%s' "$stage" > stage-path.txt\n`);
+  write("apps/web/.k8s-adapter/output/pools/default/context/pool-server.cjs", "fixture");
+  write("apps/web/.k8s-adapter/output/routing-service/context/routing-service.cjs", "fixture");
+  const baseline = join(dir, "env-baseline");
+  writeFileSync(
+    baseline,
+    Object.keys(process.env)
+      .concat([
+        "DEPLOY",
+        "KUBECTL",
+        "ADAPTER_DIR",
+        "K3S_TEST_CONTEXT",
+        "K3S_TEST_NAMESPACE",
+        "K3S_TEST_FIXTURE",
+        "K3S_SUITE_RUN",
+      ])
+      .join("\n") + "\n",
+  );
+  write("curl", "#!/bin/bash\necho 200");
+  write("sleep", "#!/bin/bash\n/bin/sleep .005");
+  const kubectl = write(
+    "kubectl",
+    `#!/bin/bash
+if [[ $* == *port-forward* ]]; then
+  echo 'Forwarding from 127.0.0.1:12345 -> 8080'
+  exec /bin/sleep 3
+fi
+exit 0`,
+  );
+  const result = bash('bash "$DEPLOY"', {
+    DEPLOY: resolve("scripts/e2e-k3s-deploy.sh"),
+    KUBECTL: kubectl,
+    K3S_TEST_CONTEXT: "k3s-lab",
+    K3S_TEST_NAMESPACE: "test",
+    K3S_TEST_FIXTURE: "helm",
+    K3S_SUITE_RUN: "",
+    ADAPTER_DIR: dir,
+    ADAPTER_K8S_E2E_ENV_SNAPSHOT: baseline,
+    MIDDLEWARE_TEST: "from-suite",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe("http://localhost:12345");
+  const subConfig = readFileSync(join(dir, "apps/web/adapter.config.mjs"), "utf8");
+  expect(subConfig).toContain('env: {"MIDDLEWARE_TEST":"from-suite"}');
+  expect(readFileSync(join(dir, "stage-path.txt"), "utf8")).toBe(
+    join(dir, "apps/web/.k8s-adapter/output"),
+  );
+});
