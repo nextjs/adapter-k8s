@@ -1,6 +1,24 @@
 # Kubernetes targets
 
-`defineTarget` composes four independent layers into a single deployment target. Each layer is a component with a typed `build()` hook. The compiler turns the composition into one versioned plan that every lifecycle command consumes. Deploy, rollback, doctor, describe, and destroy read the same cluster identity, API requirements, readiness checks, diagnostics, and cleanup ownership.
+`defineTarget` composes four independent layers into a single deployment target. Each layer provides a typed `build()` hook, and the target compiler turns the composition into a versioned plan consumed by `deploy`, `rollback`, `doctor`, `describe`, and `destroy`. All lifecycle commands share the same cluster identity, API requirements, readiness checks, diagnostics, and cleanup ownership.
+
+```mermaid
+flowchart LR
+  subgraph layers["defineTarget(...)"]
+    c["Cluster (access, identity, registry, CIDRs)"]
+    e["Exposure (Gateway, HTTPRoute, Ingress, manual)"]
+    r["Routing (portable, Envoy ext_proc, GKE ext_proc)"]
+    res["Resources (optional K8s objects / cache)"]
+  end
+
+  c --> comp["Target Compiler (next build)"]
+  e --> comp
+  r --> comp
+  res --> comp
+
+  comp --> plan["Versioned Composition Plan + Helm Chart"]
+  plan --> cli["deploy / rollback / doctor / describe / destroy / emit"]
+```
 
 | Layer     | Built-ins                                                                      | Extension hook            |
 | --------- | ------------------------------------------------------------------------------ | ------------------------- |
@@ -9,16 +27,16 @@
 | routing   | `portableRouting`, `envoyNativeRouting`, `gkeNativeRouting`                    | `defineRoutingComponent`  |
 | resources | none required                                                                  | `defineResourceComponent` |
 
-- **cluster** — how the CLI reaches the cluster (kubeconfig context or `gcloud get-credentials`), how it verifies it's the _right_ cluster, how images are pushed and digests resolved, and where the NetworkPolicy CIDRs come from.
-- **exposure** — how traffic enters: an HTTPRoute attached to an existing shared Gateway, a Gateway API Gateway + HTTPRoute the release owns, an Ingress, or nothing (you own the exposure).
-- **routing** — where `@next/routing` executes: in the application origin (portable, the default), or at the data plane as an ext_proc callout (Envoy Gateway in-cluster, or a GKE traffic extension).
-- **resources** — additional typed Kubernetes objects deployed and cleaned up with the release.
+- **cluster:** How the CLI connects (kubeconfig context or `gcloud get-credentials`), verifies cluster identity, pushes images and resolves digests, and discovers NetworkPolicy CIDRs.
+- **exposure:** How traffic enters the cluster (an `HTTPRoute` attached to a shared Gateway, a release-owned Gateway + `HTTPRoute`, an `Ingress`, or operator-managed `manualExposure`).
+- **routing:** Where `@next/routing` runs (in the origin pool with `portableRouting()`, or as an `ext_proc` callout via Envoy Gateway or a GKE traffic extension).
+- **resources:** Additional typed Kubernetes objects deployed and cleaned up with the release.
 
-Routing defaults to `portableRouting()` when omitted. See [Choosing a routing mode](routing.md) for a side-by-side comparison and examples of request flow during cutover.
+Omitting `routing` defaults to `portableRouting()`. See [Choosing a routing mode](routing.md) for request flow and rollout comparisons.
 
 ## Portable Gateway API or Ingress
 
-Gateway API and Ingress are exposure choices, not providers. With the default portable routing, Next.js routing executes in the application origin and no Envoy CRD is emitted. The generated objects use the selected standard API; controller-specific TLS, streaming, and policy behavior still belongs to the operator's verification matrix:
+With portable routing, Next.js routing executes in the origin pool and no Envoy or cloud CRDs are emitted. The adapter generates standard Kubernetes resources for your selected exposure; validating controller-specific TLS, streaming, and NetworkPolicy enforcement remains your responsibility.
 
 ```js
 import {
@@ -62,32 +80,23 @@ export default createK8sAdapter({
 });
 ```
 
-Use `gatewayApiExposure` instead for a GatewayClass whose controller behavior you have verified.
+Use `gatewayApiExposure` instead for a Gateway API controller.
 
-**One requirement on whatever terminates TLS.** The pool's own socket is always plaintext, so
-`x-forwarded-proto` is its only witness of the client-facing scheme: it decides middleware's
-request URL, whether a middleware redirect `Location` is same-origin, and the origin a WebSocket
-handshake's `Origin` header is compared against. **It must reach the pool single-valued, written by
-the hop that terminated TLS.** Envoy — and Envoy Gateway, with the default zero trusted hops —
-overwrites it from the downstream connection's TLS state, so both emitted topologies satisfy this
-with no configuration. Two ways operator-supplied ingress can break it:
+### TLS termination and `x-forwarded-proto`
 
-- **Forwarding a client-supplied value unchanged.** Then an https app evaluates its own routing
-  against a scheme the client chose. Overwrite it at the edge.
-- **An appending intermediary between the TLS terminator and the pool.** Append conventions are
-  client-first (the `X-Forwarded-For` ordering, standardized in RFC 7239), so a second hop turns
-  the header into `https,http` — its own plaintext observation on the right. The adapter reads the
-  **leftmost** element, so it still derives `https`, but Next's own `x-forwarded-proto` handling
-  treats only the exact single value `https` as secure and will read `http` from that chain
-  regardless. Anything the app derives itself (absolute URLs, its own redirects) is then wrong even
-  though adapter-level routing is right. Configure the inner hop to overwrite, not append.
+Because pool sockets are plaintext, `x-forwarded-proto` is the pool's witness of the client-facing scheme (used for middleware request URLs, same-origin redirect checks, and WebSocket `Origin` validation). **It must arrive single-valued, written by the hop that terminated TLS.** Envoy Gateway (with default zero trusted hops) overwrites it automatically from downstream TLS state.
+
+Avoid two misconfigurations on operator-supplied ingress:
+
+- **Forwarding a client-supplied value unchanged:** lets clients spoof the scheme seen by middleware. Overwrite `x-forwarded-proto` at the TLS-terminating edge.
+- **Appending at an inner proxy:** produces `https,http`. Although the adapter reads the leftmost entry (`https`), Next.js treats only exact `"https"` as secure and will interpret the chain as `http` when generating URLs or redirects. Configure intermediate proxies to overwrite rather than append.
 
 ### TLS for dedicated exposures (cert-manager)
 
-A dedicated Gateway or Ingress terminates TLS from a Secret **in the app's namespace** — Gateway `certificateRefs` and Ingress `spec.tls` are namespace-local. Wildcard-cert fleets typically keep their certificate in the gateway owner's namespace (e.g. `network`), so no such Secret exists per app namespace. Both dedicated exposures accept `certManager` to emit a `cert-manager.io/v1` Certificate that issues it in place:
+A dedicated Gateway or Ingress reads its TLS Secret from the application namespace. Both `gatewayApiExposure` and `ingressExposure` accept `certManager` to emit a `cert-manager.io/v1` `Certificate` in that namespace:
 
 ```js
-exposure: gatewayApiExposure({          // or ingressExposure({ className: "nginx", ...
+exposure: gatewayApiExposure({ // or ingressExposure({ className: "nginx", ...
   className: "eg",
   hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
   ingressSources: envoyGatewayIngressSources({
@@ -100,16 +109,37 @@ exposure: gatewayApiExposure({          // or ingressExposure({ className: "ngin
 }),
 ```
 
-- **Secret naming.** `tlsSecretName` becomes the Certificate's `secretName` when both are set; without it the Secret derives as `<release>-tls`. The Certificate object shares the Secret's name (cert-manager's own convention), so re-emits are idempotent and GitOps diffs stay stable.
-- **`dnsNames`** covers every `tls.enabled` host in the exposure.
-- **Preflight** checks the `cert-manager.io/v1` `certificates` API exists (same mechanism as the Gateway API CRD checks) and **readiness** gates on the Certificate's `Ready` condition alongside the exposure's own readiness — a deploy will not cut traffic to a listener whose certificate never issued.
-- **Validation**: `certManager` with no `tls.enabled` host is a config error (nothing would reference the cert), as is combining it with `controllerManagedTls` (two certificate managers for one listener). `issuerRef.name` must name the existing issuer exactly and is asserted K8s-safe, never sanitized.
-- **Why a Certificate object rather than the `cert-manager.io/cluster-issuer` annotation on Ingress**: the emitted Certificate is adapter-owned (visible in the bundle diff, cleaned up with the release), its `Ready` condition is checkable by a name known at render time, the CRD requirement is preflight-checked, and `issuerRef` can express namespaced `Issuer`s and external issuer groups — the ingress-shim annotation can do none of that, and the Certificate it creates behind the scenes is invisible to readiness. If you want the annotation path anyway it needs no adapter surface: pass it via `annotations` with a `tlsSecretName`, and ingress-shim owns issuance (no readiness gate).
-- **Wildcard-cert fleets**: if the cluster already runs shared Gateways with fleet-managed TLS, prefer [`httpRouteExposure`](#shared-gateways-recommended-for-clusters-with-existing-gateways) — the route inherits the parent Gateway's termination and needs no per-namespace Secret, no Certificate, and none of this section.
+- **Secret naming:** Uses `tlsSecretName` if set, otherwise `<release>-tls`. The `Certificate` object uses the same name so re-emits stay idempotent.
+- **`dnsNames`:** Includes every host with `tls.enabled: true`.
+- **Preflight and readiness:** Verifies the `cert-manager.io/v1` `certificates` API exists before apply and gates cutover on the Certificate's `Ready` condition.
+- **Validation:** Setting `certManager` with no `tls.enabled` host or combining it with `controllerManagedTls` is a build error. `issuerRef.name` must match the existing issuer verbatim.
+- **Annotation alternative:** Using a `Certificate` resource gives adapter-managed cleanup, CRD preflight checks, readiness gating, and support for namespaced `Issuer`s and external issuer groups. If you prefer the `cert-manager.io/cluster-issuer` Ingress annotation instead, pass it via `annotations` with `tlsSecretName` (note that issuance will not be gated by readiness).
+- **Shared wildcard-cert Gateways:** Use [`httpRouteExposure`](#shared-gateways-recommended-for-clusters-with-existing-gateways) so the parent Gateway owns TLS.
 
 ## Shared Gateways (recommended for clusters with existing Gateways)
 
-Most fleets already run shared Gateways — a home-ops cluster typically has `envoy-external` and `envoy-internal` in a `network` namespace, with TLS, DNS, cert-manager, and tunnel ingress solved once for every app. `httpRouteExposure` is the exposure for that pattern: it emits **exactly one HTTPRoute** in the app's namespace, attached to the named parent Gateway(s) via `spec.parentRefs`, and nothing else — no per-app Gateway (which would spawn a whole proxy deployment and LoadBalancer IP), no Certificate, no traffic policies. TLS terminates at the parent; certificates and DNS remain the gateway owner's job, where the fleet already solves them.
+Many clusters run fleet-wide shared Gateways (for example, `envoy-external` in a `network` namespace) where TLS, DNS, and cert-manager are managed once. `httpRouteExposure` emits only an `HTTPRoute` in the application namespace attached via `spec.parentRefs`, without creating a per-app Gateway, Certificate, or ClientTrafficPolicy.
+
+```mermaid
+flowchart LR
+  subgraph net["Shared Namespace (e.g. network)"]
+    gw["Shared Gateway (envoy-external) + TLS Secret"]
+    proxy["Envoy Data-Plane Proxy Pods"]
+    gw --- proxy
+  end
+
+  subgraph app["App Namespace (e.g. apps)"]
+    route["HTTPRoute (parentRefs: network/envoy-external)"]
+    ext["EnvoyExtensionPolicy (optional, targets HTTPRoute)"]
+    rs["Routing Service :8443 (if envoyNativeRouting)"]
+    pools["App Pools :3000"]
+  end
+
+  proxy -->|"NetworkPolicy allows ingressSources"| pools
+  proxy <-->|"ext_proc (h2c), NetworkPolicy allowed"| rs
+  route -.->|"attaches to"| gw
+  ext -.->|"attaches to"| route
+```
 
 ```js
 import {
@@ -126,7 +156,7 @@ export default createK8sAdapter({
   },
   target: defineTarget({
     cluster: kubernetesCluster({
-      access: { kind: "kubeconfig-context", context: "home-ops" },
+      access: { kind: "kubeconfig-context", context: "production" },
       identity: {
         kind: "kubernetes-namespace-uid",
         namespace: "kube-system",
@@ -134,7 +164,7 @@ export default createK8sAdapter({
       },
     }),
     exposure: httpRouteExposure({
-      className: "envoy", // the shared GatewayClass
+      className: "envoy",
       parentRefs: [{ name: "envoy-external", namespace: "network", sectionName: "https" }],
       hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
       ingressSources: envoyGatewayIngressSources({
@@ -146,44 +176,26 @@ export default createK8sAdapter({
 });
 ```
 
-Notes on this journey:
+Key details:
 
-- **parentRefs are verbatim.** Each `name` must match an existing Gateway exactly; `namespace` defaults to the release namespace (per Gateway API); `sectionName` picks a listener (e.g. `"https"`). The parent Gateway's `allowedRoutes` must admit the app's namespace — deploy surfaces `Accepted=False` / `NotAllowedByListeners` in-band if it doesn't, and `NoMatchingListenerHostname` when the hostnames don't intersect the listener.
-- **Readiness** gates on the emitted HTTPRoute reporting `Accepted=True` and `ResolvedRefs=True` from **every** named parent, and on every named parent having reported at all — a parentRef naming a nonexistent Gateway produces no status entry, which would otherwise pass silently. Failure output includes each parent Gateway's programmed address.
-- **`host.tls.enabled`** only informs post-deploy verification (which scheme to probe); it has no structural effect — termination is the parent's.
-- **No HTTP→HTTPS redirect route is emitted.** On a typical fleet the shared gateway's http listener already carries a fleet-wide redirect; a per-app redirect would require the owner to permit a second attach on the http listener and buys nothing there.
-- **Escaped slashes**: `gatewayApiExposure` + `envoyNativeRouting` normally emits a `ClientTrafficPolicy` (`escapedSlashesAction: KeepUnchanged`) for `next start` parity on paths like `/a%2Fb`. A ClientTrafficPolicy is Gateway-scoped and namespace-local, so it **cannot** reach a shared Gateway in another namespace — and Envoy Gateway rejects a second conflicting CTP per listener anyway. With a cross-namespace parent, the policy is suppressed automatically and an explicit `escapedSlashes: "policy"` is a build error. Escaped-slash parity becomes a documented requirement on the shared gateway's owner (a CTP or EnvoyPatchPolicy in the gateway's namespace).
-- **Envoy Gateway version floor** for `envoyNativeRouting` on this exposure: the EnvoyExtensionPolicy attaches to the app's HTTPRoute by name (route-scoped ext_proc — the callout fires only for this app's route, not every app on the shared gateway). Route-targeted ext_proc requires **Envoy Gateway ≥ 1.1.0**; the adapter's live-verified range is **>=1.5.4 <1.9** (see [Envoy Gateway native routing](#envoy-gateway-native-routing)).
+- **`parentRefs` are verbatim:** Each `name` must match an existing Gateway; `namespace` defaults to the release namespace; `sectionName` selects a listener (such as `"https"`). The parent Gateway's `allowedRoutes` must permit the app namespace (otherwise `deploy` surfaces `NotAllowedByListeners` or `NoMatchingListenerHostname`).
+- **Readiness:** Requires every named parent to report both `Accepted=True` and `ResolvedRefs=True` on the emitted `HTTPRoute`. Missing parent status entries fail readiness.
+- **`host.tls.enabled`:** Only controls which scheme post-deploy checks probe; TLS termination belongs to the parent Gateway.
+- **No HTTP-to-HTTPS redirect route:** Shared Gateways typically handle HTTP redirects fleet-wide.
+- **Escaped slashes:** `gatewayApiExposure` + `envoyNativeRouting` normally emits a Gateway-scoped `ClientTrafficPolicy` (`escapedSlashesAction: KeepUnchanged`) for `next start` parity on paths like `/a%2Fb`. Because `ClientTrafficPolicy` is namespace-local and cannot attach across namespaces, it is omitted for cross-namespace parents (and `escapedSlashes: "policy"` is rejected). Configure escaped-slash passthrough on the shared Gateway if your app needs it.
+- **Envoy Gateway version:** With `envoyNativeRouting()`, the `EnvoyExtensionPolicy` attaches to the app's `HTTPRoute` rather than the shared Gateway. Route-targeted `ext_proc` requires Envoy Gateway >= 1.1.0 (live-verified on >= 1.5.4 < 1.9; see [Envoy Gateway native routing](#envoy-gateway-native-routing)).
 
 ### Streaming and request timeouts
 
-Both `gatewayApiExposure` and `httpRouteExposure` accept `requestTimeout`, a
-[Gateway API duration](https://gateway-api.sigs.k8s.io/guides/user-guides/http-timeouts/).
-For streamed responses, set `requestTimeout: "0s"` in the exposure options to request
-no whole-response deadline. Envoy disables it; controllers unable to disable it may
-use their longest supported deadline. Use a finite value such as `"30s"` when the application
-needs a total response limit. Omitting the option leaves the controller's default in
-place. This applies to both `portableRouting()` and `envoyNativeRouting()`.
+Both `gatewayApiExposure` and `httpRouteExposure` accept `requestTimeout` using [Gateway API duration syntax](https://gateway-api.sigs.k8s.io/guides/user-guides/http-timeouts/). Set `requestTimeout: "0s"` for streamed responses to disable the whole-response deadline (Envoy disables it; controllers that cannot disable it may apply their maximum timeout). Set a finite duration such as `"30s"` to enforce a total response limit, or omit it to keep the controller default. Applies to both `portableRouting()` and `envoyNativeRouting()`.
 
-[Envoy Gateway defaults to 15 seconds](https://gateway.envoyproxy.io/docs/tasks/traffic/http-timeouts/),
-which can truncate an active Route Handler stream, RSC response or SSE connection.
-The option emits `spec.rules[].timeouts.request` on the application HTTPRoute only.
-It requires a controller supporting Gateway API request timeouts, an extended feature
-in the standard API since v1.2. Check the controller's support before using it.
-Pool response-header deadlines and configured route `maxDuration` still apply.
-Configure the controller's stream-idle timeout separately to close stalled streams.
-[Envoy Gateway 1.9.1 derives an idle timeout from the request timeout](https://github.com/envoyproxy/gateway/blob/v1.9.1/internal/xds/translator/route.go#L422)
-when neither a route `BackendTrafficPolicy` nor the gateway's `ClientTrafficPolicy`
-sets `timeout.http.streamIdleTimeout`. In that case, `requestTimeout: "0s"` disables
-both default deadlines. Set an explicit `streamIdleTimeout` in the appropriate
-operator-owned policy if idle streams must expire. SSE applications should send
-heartbeats within that limit. This option does not configure nginx Ingress.
+[Envoy Gateway defaults to 15 seconds](https://gateway.envoyproxy.io/docs/tasks/traffic/http-timeouts/), which can cut off active Route Handler streams, RSC streams, and SSE connections. `requestTimeout` emits `spec.rules[].timeouts.request` on the application `HTTPRoute` only (an extended Gateway API feature since v1.2) and does not apply to nginx Ingress. Pool header budgets and route `maxDuration` still apply.
+
+Configure the controller's stream-idle timeout separately if stalled streams must close. In [Envoy Gateway 1.9.1](https://github.com/envoyproxy/gateway/blob/v1.9.1/internal/xds/translator/route.go#L422), when neither `BackendTrafficPolicy` nor `ClientTrafficPolicy` sets `timeout.http.streamIdleTimeout`, `requestTimeout: "0s"` disables both default deadlines. Set an explicit `streamIdleTimeout` policy if idle streams must expire, and send SSE heartbeats within that limit.
 
 ### NetworkPolicy under `strict` with a shared gateway
 
-The shared gateway's proxy pods live in the **parent's** namespace, not the app's. `ingressSources` is the strict allowlist admitting traffic to the pools (`:3000`) and the routing tier (`:8443`) — and because the routing tier authenticates no callers, reachability to `:8443` is what decides who can obtain a pool-trusted routing verdict. External exposure constructors reject an omitted or empty source set; `manualExposure` is the only built-in that may deliberately leave it empty.
-
-The selector values are static strings (the parent's namespace is known at config time):
+A shared Gateway's proxy pods run in the parent's namespace, not the app's. `ingressSources` defines the strict NetworkPolicy allowlist for pool traffic (`:3000`) and routing-service callouts (`:8443`). Because the routing service does not authenticate callers, reachability to `:8443` controls who can obtain signed routing verdicts. External exposure constructors require a non-empty `ingressSources`; only `manualExposure` may omit it.
 
 ```js
 exposure: httpRouteExposure({
@@ -191,53 +203,36 @@ exposure: httpRouteExposure({
   parentRefs: [{ name: "envoy-external", namespace: "network", sectionName: "https" }],
   hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
   ingressSources: envoyGatewayIngressSources({
-    // The data-plane proxy namespace, not the controller namespace unless they coincide.
+    // Data-plane proxy namespace (not necessarily the controller namespace).
     namespace: "network",
     gateways: [{ name: "envoy-external", namespace: "network" }],
   }),
 }),
 ```
 
-The helper emits the proxy labels Envoy Gateway owns: `app.kubernetes.io/name: envoy` plus the `owning-gateway-{name,namespace}` pair. For an `EnvoyProxy` with `mergeGateways: true`, pass `gatewayClasses: ["envoy"]` instead; merged proxies carry `owning-gatewayclass`, not the per-Gateway pair. The controller Deployment does not serve application traffic and must not be selected.
+`envoyGatewayIngressSources` emits Envoy Gateway's data-plane labels (`app.kubernetes.io/name: envoy` plus `owning-gateway-name` and `owning-gateway-namespace`). For an `EnvoyProxy` with `mergeGateways: true`, pass `gatewayClasses: ["envoy"]` instead, since merged proxies carry `owning-gatewayclass`. Do not select the Envoy Gateway controller Deployment.
 
-ingress-nginx has no universal preset because operators choose its Helm release name. Use the exact data-plane instance selector. In the referenced home-cluster manifests both controllers run in `network`: `app.kubernetes.io/instance: external-ingress-nginx` and `app.kubernetes.io/instance: internal-ingress-nginx`. Choose the one named by the IngressClass; do not admit both by habit.
+For `ingress-nginx`, specify the exact data-plane Helm instance label (for example `app.kubernetes.io/instance: external-ingress-nginx` in its namespace). When multiple `ingress-nginx` instances share a namespace, select only the instance backing your IngressClass.
 
-Notes on this journey:
+Additional notes for non-GKE targets:
 
-- **Cluster access and identity.** Pinning `access` to a named kubeconfig context and `identity` to the cluster's `kube-system` namespace UID makes a deploy refuse to run against the wrong cluster. If either is left at its default (`kubeconfig-current-context`, `unverified`), the CLI requires explicit confirmation of the current context before mutating anything (`--yes` in CI).
-- **Registry.** The CLI reads `containerRegistry` from `.k8s-adapter/infrastructure.json`—create it by hand for an existing cluster (see the README quick start). Digest lookup uses the OCI distribution API by default; authentication uses your ambient credentials.
-- **TLS** terminates from a Kubernetes Secret; `tls.enabled` without a TLS source (`tlsSecretName` or [`certManager`](#tls-for-dedicated-exposures-cert-manager)) is a config error.
-- **CDN**: put any CDN in front of the exposure. The routing tier always runs post-cache (see the architecture note in the README).
-- **Cache**: bring your own Valkey/Redis via `cache.url`. Enabling the cache without a URL is a managed-cache request and fails unless a target component contributes a concrete provisioning operation. `kubernetesCluster()` deliberately contributes none. Disabling the cache makes ISR/PPR revalidation per-replica. See [configuration](./configuration.md#distributed-cache-cache-components--ppr).
+- **Cluster access and identity:** Pinning `access` (kubeconfig context) and `identity` (`kube-system` namespace UID) prevents deploying to the wrong cluster. Leaving either default causes `deploy` and `rollback` to prompt for confirmation (`--yes` in CI).
+- **Registry:** Set `containerRegistry` in `.k8s-adapter/infrastructure.json`. Digest lookup uses the OCI distribution API with ambient credentials by default.
+- **TLS:** Dedicated exposures require `tlsSecretName` or [`certManager`](#tls-for-dedicated-exposures-cert-manager) whenever any host sets `tls.enabled: true`.
+- **CDN:** Point external CDNs at the Gateway or Ingress and follow [Adding a CDN](routing.md#adding-a-cdn).
+- **Cache:** Supply an operator-managed Valkey/Redis endpoint via `cache.url`. Enabling `cache` without `cache.url` requests managed provisioning, which fails unless a target component contributes one (`kubernetesCluster()` does not). See [Distributed cache](./configuration.md#distributed-cache-cache-components--ppr).
 
 ## Envoy Gateway native routing
 
-Add `envoyNativeRouting()` only when the selected GatewayClass is managed by Envoy Gateway and ext_proc routing is desired: middleware, rewrites, and redirects then execute at the gateway, before a request reaches any pool.
+Add `envoyNativeRouting()` when your GatewayClass is managed by Envoy Gateway and you want middleware, rewrites, and redirects executed via `ext_proc` before requests hit a pool.
 
-With `gatewayApiExposure` or `httpRouteExposure`, `deploy` can send resolved requests directly
-to the owning pool's active Service. It enables this only when the committed predecessor has
-the same pools and default pool, and every selected stable Service already has ready endpoints
-for its own predecessor pool. All generated rules share the same routing policy; the receiving
-pool still verifies the dispatch proof before trusting the decision.
+With `gatewayApiExposure` or `httpRouteExposure`, `deploy` can route resolved requests directly to the owning pool's active Service when the committed predecessor has the same pools and default pool and every stable Service already has ready endpoints for its predecessor pool. Receiving pools still verify the dispatch proof before trusting it.
 
-First installs, topology changes, missing or unverified endpoints, and offline `emit` bundles
-keep the origin route. GitOps uses this fallback in both `none` and `job` cutover modes, including
-same-build re-emits. A previous bundle is not proof that its Services are currently serving.
-Native middleware still runs at the gateway, but requests for another pool then pass through
-the origin's authenticated proxy. A later CLI deployment with verified unchanged topology can
-enable direct routing. This trades one forwarding hop for avoiding a new pool's empty
-previous-build Service during chart sync.
+First installs, topology changes, unverified endpoints, and offline `emit` bundles route through the origin Service (including GitOps `none` and `job` cutover modes and same-build re-emits). Native middleware still runs at the gateway; cross-pool requests take one extra hop through the origin's authenticated proxy until a subsequent CLI deploy enables direct routing.
 
-`deploy` reports the choice and its reason. The live HTTPRoute annotation
-`adapter-k8s.dev/native-pool-routing` records `origin` or `owning`. The chart defaults to `origin`;
-do not manually enable its deployment optimization value or carry a CLI values override into
-GitOps. These checks prevent publishing the new-pool backend from an unverified topology. They
-do not make Gateway or EndpointSlice reconciliation instantaneous.
+`deploy` logs the chosen mode and records `origin` or `owning` in the `HTTPRoute` annotation `adapter-k8s.dev/native-pool-routing`. Leave the chart's default `origin` value alone and do not carry CLI overrides into GitOps bundles.
 
-The origin Service remains the fallback when the routing tier defers to local resolution,
-including body requests covered by middleware and requests whose dispatch metadata would exceed
-the header limit. Gateway API allows 16 rules per HTTPRoute, so the adapter adds direct rules for
-up to 15 non-default pools, sorted by name. Additional pools use the origin's cross-pool proxy.
+The origin Service also serves as the fallback when the routing tier defers to local resolution (such as middleware-covered requests with bodies, or oversized dispatch metadata). Because Gateway API limits `HTTPRoute` to 16 rules, direct rules cover up to 15 non-default pools (sorted by name); additional pools route via the origin proxy.
 
 ```js
 target: defineTarget({
@@ -255,25 +250,27 @@ target: defineTarget({
 }),
 ```
 
-```
-   Internet --> [your CDN, optional] --> Envoy Gateway (in-cluster)
-                                                |
-                                         EnvoyExtensionPolicy
-                                                | ext_proc (h2c)
-                                    +-----------v------------+
-                                    |    Routing Service     |
-                                    |      @next/routing     |
-                                    +-----------+------------+
-                                                | sets x-upstream-pool
-                                          HTTPRoute --> Pools
+```mermaid
+flowchart LR
+  client["Internet"] --> cdn["CDN (optional)"]
+  cdn --> eg["Envoy Gateway (in-cluster)"]
+
+  subgraph policy["NetworkPolicy Boundary (enforced CNI required)"]
+    rs["Routing Service (@next/routing)"]
+    poolA["Pool A"]
+    poolB["Pool B"]
+    poolA -.->|"cross-pool proxy"| poolB
+  end
+
+  eg <-->|"EnvoyExtensionPolicy: ext_proc (h2c :8443)"| rs
+  eg -->|"HTTPRoute (x-upstream-pool or origin :3000)"| poolA
+  eg -->|"HTTPRoute (x-upstream-pool :3000)"| poolB
 ```
 
-- **Gateway class** must be managed by Envoy Gateway. For a custom Envoy controller, set `envoyNativeRouting({ gatewayClassName: "lab", controllerName: "example.org/lab-gateway" })` using the class name and its exact `spec.controllerName`. The default controller is `gateway.envoyproxy.io/gatewayclass-controller`. Before cutover, deploy waits for that controller to report `Accepted=True` on the extension policy and any generated client traffic policy. A mismatched controller name causes readiness to time out.
-- **Verified Envoy Gateway range: >=1.5.4 <1.9.** The adapter's full surface (ext_proc, ClientTrafficPolicy, deploy gates, cutover, rollback) is live-verified on Envoy Gateway v1.5.4, v1.5.5, and v1.8.3 — identical manifests Accepted on all, no adapter-visible behavior change between 1.5.5 and 1.8.3 (1.6/1.7 are untested but inside the range). `deploy` and `doctor` print a soft warning (never a failure) when the detected controller image is outside this range.
-- **Streaming timeout:** set `requestTimeout: "0s"` on the exposure for long streams.
-  Without it, the controller's default whole-response deadline applies even while
-  data is flowing. See [streaming and request timeouts](#streaming-and-request-timeouts).
-- **Upgrading Envoy Gateway 1.5.x → 1.8.x in place: apply the CRDs first.** `helm upgrade` never touches the chart's `crds/` subchart, and Envoy Gateway ≥ 1.8 unconditionally watches `ListenerSet` — so an in-place upgrade crashloops the new controller with `no matches for kind "ListenerSet" in version "gateway.networking.k8s.io/v1"`. Server-side-apply the chart's CRD bundle **before** upgrading the controller (verified live: applied over live CRDs with no data loss, traffic served throughout):
+- **GatewayClass and controller:** Must be managed by Envoy Gateway. For a custom controller name, pass `envoyNativeRouting({ gatewayClassName: "lab", controllerName: "example.org/lab-gateway" })` matching the GatewayClass's `spec.controllerName` (default `gateway.envoyproxy.io/gatewayclass-controller`). A mismatched controller name causes readiness to time out.
+- **Verified Envoy Gateway versions:** Live-verified on v1.5.4, v1.5.5, and v1.8.3 (1.6/1.7 are untested within the `>=1.5.4 <1.9` range). `deploy` and `doctor` warn (without failing) outside this range.
+- **Streaming timeout:** Set `requestTimeout: "0s"` on the exposure for long streams. See [Streaming and request timeouts](#streaming-and-request-timeouts).
+- **Upgrading Envoy Gateway 1.5.x to 1.8.x:** Apply the chart's CRDs before running `helm upgrade`. `helm upgrade` skips `crds/`, and Envoy Gateway >= 1.8 crashloops without the `ListenerSet` CRD:
 
   ```bash
   helm pull oci://docker.io/envoyproxy/gateway-helm --version v1.8.3 --untar
@@ -281,65 +278,56 @@ target: defineTarget({
   kubectl apply --server-side --force-conflicts -f gateway-helm/charts/crds/crds/generated/
   ```
 
-  `doctor` reports the ListenerSet CRD's presence as an informational line when the controller is ≥ 1.8.
+  `doctor` checks for the `ListenerSet` CRD when the controller is >= 1.8.
 
-- **`ingressSources` has no implicit controller guess.** Use `envoyGatewayIngressSources` with exact `gateways` for ordinary proxy Deployments, or `gatewayClasses` only when the EnvoyProxy sets `mergeGateways: true`. Non-merged proxy pods carry the per-Gateway labels, never the class label. Choosing the wrong mode blocks Envoy→ext_proc under strict NetworkPolicy; with middleware the result is fail-closed (`ext_proc_error_gRPC_error_14`).
-- **NetworkPolicy** is what isolates the routing tier in-cluster, so your CNI must enforce it (verified on Cilium). The in-cluster callout is plain h2c and the routing service authenticates no callers, so reachability to it is enough to have a crafted request resolved and signed — the dispatch credential is no longer readable off the wire, but the policy is still a required boundary rather than defense-in-depth. See [SECURITY.md](../SECURITY.md#generic-clusters-envoy-gateway).
-- **Node CIDRs.** Left unconfigured, `deploy` discovers the node addresses and allows exactly those—correct, but a snapshot: a node added afterwards can't probe the pods it hosts, so they never become ready. On any cluster that autoscales or replaces nodes, pin the node subnet with a static CIDR source on the cluster component (or `nodeCidrs` in the legacy `provider.generic` block).
-- **Failure mode** follows the routing-service policy: fail-closed when the app has middleware, fail-open otherwise. See [routing service tuning](./configuration.md#routing-service-tuning).
+- **`ingressSources`:** Use `envoyGatewayIngressSources` with `gateways` for standard proxies, or `gatewayClasses` only when `EnvoyProxy` sets `mergeGateways: true`. Selecting the wrong label mode blocks Envoy-to-`ext_proc` under strict NetworkPolicy, causing fail-closed 500s (`ext_proc_error_gRPC_error_14`).
+- **NetworkPolicy:** Your CNI must enforce NetworkPolicies (verified on Cilium) because the in-cluster callout is unauthenticated plaintext `h2c`. See [SECURITY.md](../SECURITY.md#generic-clusters-envoy-gateway).
+- **Node CIDRs:** Unconfigured, `deploy` snapshots current node IPs for kubelet probes. On clusters that autoscale or replace nodes, configure a static node subnet CIDR on the cluster component (or `nodeCidrs` in legacy `provider.generic`) so new nodes can probe pods.
+- **Failure mode:** Fails closed when the app has middleware, fails open otherwise. See [Routing service tuning](./configuration.md#routing-service-tuning).
 
 ## Managed GKE
 
-The GKE journey provisions its own infrastructure. `init` idempotently creates the cluster, static IP, Artifact Registry repo, GCS bucket, IAM service accounts, and managed TLS certificate, then scaffolds `adapter.config.mjs` and `.k8s-adapter/infrastructure.json`:
+`init` idempotently provisions the GKE cluster, static IP, Artifact Registry repository, GCS bucket, IAM service accounts, and managed TLS certificate, then scaffolds `adapter.config.mjs` and `.k8s-adapter/infrastructure.json`:
 
 ```bash
 npx adapter-k8s init --project-id my-project --host app.example.com
 ```
 
-Certificate Manager resource names include a hash of the hostname. This keeps names distinct
-for hosts such as `a.b.example.com` and `a-b.example.com`.
+Certificate Manager resource names include a hash of the hostname, keeping names distinct for hosts such as `a.b.example.com` and `a-b.example.com`.
 
-The GKE target composes `gkeCluster()` + `gatewayApiExposure` (controller-managed TLS via Certificate Manager, `gkeIngressSources()`, and `gkeHealthCheckPolicy()`) + `gkeNativeRouting()`, which hosts the ext_proc callout on the Google load balancer as a traffic extension. Backend health is an exposure capability, not a routing side effect: it emits one HealthCheckPolicy for the stable origin Service and none for per-pool Services.
+The GKE target composes `gkeCluster()`, `gatewayApiExposure` (with controller-managed TLS via Certificate Manager, `gkeIngressSources()`, and `gkeHealthCheckPolicy()`), and `gkeNativeRouting()`. `gkeHealthCheckPolicy()` emits one `HealthCheckPolicy` for the stable origin Service.
 
-When composing this target by hand, give `gatewayApiExposure` exactly one
-`{ type: "NamedAddress", value: addressName }` entry matching `gkeNativeRouting({ addressName })`.
-The routing project must match the `gkeCluster` project because the GKE controller owns the
-Gateway forwarding rules and standalone NEG there. `init` emits this matching topology
-automatically; cross-project traffic-extension registration is not supported today.
+When composing a GKE target manually, configure `gatewayApiExposure` with exactly one `{ type: "NamedAddress", value: addressName }` matching `gkeNativeRouting({ addressName })`. The routing project must match the `gkeCluster` project; cross-project traffic-extension registration is unsupported.
 
-```
-                 GCP Global External Application Load Balancer
-+---------------------------------------------------------------------+
-|                                                                     |
-|  Internet --> URL Map --> [Cloud CDN] --cache hit--> response       |
-|                                |                                    |
-|                            cache miss                               |
-|                                |                                    |
-|                    +-----------v------------+                       |
-|                    |   Traffic Extension    |  CEL match condition  |
-|                    |       (ext_proc)       |  skips /_next/static/ |
-|                    |  Routing Service:      |  + uncovered public/  |
-|                    |    @next/routing       |                       |
-|                    +-----------+------------+                       |
-|                                | sets x-upstream-pool               |
-|             HTTPRoute header routing on x-upstream-pool             |
-+--------------------------------+------------------------------------+
-                                 |
-                          +------v-------+
-                          |  GKE Cluster |
-                          |  Pool A / B  |
-                          +--------------+
+```mermaid
+flowchart LR
+  client["Internet"] --> urlmap["GCP Global External ALB (URL Map)"]
+  urlmap --> cdn["Cloud CDN (Next.js cache key)"]
+  cdn -->|"cache hit"| client
+  cdn -->|"cache miss"| te["Traffic Extension (CEL skips static and uncovered public)"]
+
+  subgraph gke["GKE Cluster (NetworkPolicy allows GFE + node CIDRs)"]
+    rs["Routing Service (@next/routing)"]
+    pools["App Pools (NEG backends :3000)"]
+    mem[("Memorystore for Valkey (AUTH + TLS)")]
+    pools <--> mem
+  end
+
+  te <-->|"ext_proc (TLS :8443)"| rs
+  te -->|"HTTPRoute (x-upstream-pool)"| pools
 ```
 
-The callout arrives over server-authenticated TLS from Google's frontend, unlike the in-cluster h2c path. This protects transport to the expected server but does not authenticate the caller to the routing service; NetworkPolicy remains required. GKE-specific features on this journey:
+The GKE callout uses server-authenticated TLS from Google's frontend rather than plaintext `h2c`, but still does not authenticate callers, so NetworkPolicy remains required.
 
-- **Cloud CDN** with a Next.js-aware cache key and per-build cache-tag purge on cutover—see [configuration](./configuration.md#cloud-cdn-gke).
-- **Managed Memorystore-for-Valkey** provisioning for the distributed cache, created with AUTH + TLS by default—see [configuration](./configuration.md#distributed-cache-cache-components--ppr) and [SECURITY.md](../SECURITY.md#cache-security). Both the legacy GKE preset and an explicit target using `gkeCluster()` compile an enabled cache without `cache.url` into the same verified `gcp-memorystore` operation and deployment path.
-- **Split cloud IAM**: a minimally-scoped in-cluster identity and a push-capable CLI identity no pod can assume—see [SECURITY.md](../SECURITY.md#cloud-iam-two-identities-split-by-pod-assumability).
+GKE-specific capabilities:
+
+- **Cloud CDN:** Next.js-aware cache key and per-build cache-tag invalidation on cutover. See [Cloud CDN (GKE)](./configuration.md#cloud-cdn-gke).
+- **Managed Memorystore-for-Valkey:** Created with AUTH and TLS by default. Both `gkeCluster()` and legacy `provider.gke` compile an enabled cache without `cache.url` into the `gcp-memorystore` operation. See [Distributed cache](./configuration.md#distributed-cache-cache-components--ppr) and [SECURITY.md](../SECURITY.md#cache-security).
+- **Split IAM:** Separates the pod-assumable registration identity (`<release>-deploy`) from the CLI push identity (`<release>-cli`). See [SECURITY.md](../SECURITY.md#cloud-iam-two-identities-split-by-pod-assumability).
 
 ## Custom cluster components
 
-Cluster components declare operations rather than a provider name. This example uses ordinary kubeconfig, OCI registry APIs, and Kubernetes-discovered network ranges:
+Cluster components declare concrete operations rather than a provider name:
 
 ```js
 const clusterUid = process.env.CLUSTER_UID;
@@ -373,50 +361,37 @@ const cluster = defineClusterComponent({
 });
 ```
 
-Custom exposure and resource components emit typed Kubernetes objects. They must declare their API requirements and readiness conditions; the adapter checks them before mutation and records their exact object identities for rollback and cleanup. Raw YAML and inferred cloud names are deliberately outside this boundary.
+Custom exposure and resource components emit typed Kubernetes objects and must declare their API requirements and readiness conditions. Raw YAML injection and inferred cloud names are rejected.
 
-Cluster or resource components may also return `cache: CacheProvisioning` when the build context requests a managed cache. The compiler accepts exactly one contribution, fingerprints it, validates the operation through the composition-plan parser, and derives its cleanup operation. Do not branch on provider names: a target that cannot provision the requested cache should contribute nothing, which produces an actionable build error. External `cache.url` and disabled-cache builds remain operator-managed and `none` respectively.
+Cluster or resource components may also return `cache: CacheProvisioning` when `ctx.cache.kind === "managed"`. The compiler accepts at most one contribution, fingerprints it, validates it through the composition-plan parser, and derives its cleanup operation. Targets that do not provision a managed cache contribute nothing, causing an actionable error unless `cache.url` is configured or caching is disabled.
 
-Any cluster, exposure, routing, or resource component can also return `telemetry: TelemetrySource[]`. A source identifies its producer and owner, activation mechanism, protocols, propagation, signal names, workloads, and static attributes. The compiler merges the sources, rejects duplicate IDs and the adapter-reserved `adapter.*` prefix, includes them in the target fingerprint, and stores them for `describe` and `doctor`. A project-owned NGINX ingress component can declare Prometheus or OTLP signals without adding an `if nginx` branch to the compiler. This is inventory. It cannot run callbacks, choose exporters, or mutate a shared controller.
-
-Configure an operator-managed Valkey or Redis endpoint through `cache.url`. `gkeCluster()` is the only built-in managed-cache contributor today; other cluster types intentionally make no cloud assumption. This keeps a future managed-cache component additive without coupling Kubernetes access, registry, exposure, or routing to a provider enum.
+Any cluster, exposure, routing, or resource component may return `telemetry: TelemetrySource[]` describing its producer, owner, activation mechanism, protocols, propagation, signal names, workloads, and static attributes. The compiler validates unique IDs (rejecting the reserved `adapter.*` prefix), includes them in the target fingerprint, and surfaces them in `describe` and `doctor`.
 
 ## Writing a routing adapter
 
-A routing adapter is a routing component created with `defineRoutingComponent`. Keep exposure and routing separate. `ingressExposure({ className: "nginx" })` already supports ingress-nginx with portable routing. ingress-nginx does not have an ext_proc integration, so it is not a native routing adapter. A controller-specific native adapter only makes sense when that controller can run `@next/routing` before the origin and pass the resulting dispatch decision to the selected pool.
+Create a custom routing component with `defineRoutingComponent`. Keep exposure and routing separate: `ingressExposure({ className: "nginx" })` already supports `ingress-nginx` with portable routing, and a native routing adapter is only appropriate when a controller can invoke `@next/routing` before the origin and pass signed dispatch headers to the selected pool.
 
-The routing component interface has two methods:
+A routing component implements two methods:
 
-- `origin(context)` returns the destination that an exposure should reference. The only supported kind today is `{ kind: "kubernetes-service", service }`. The explicit kind leaves room for a future proxy origin without pretending it already works. It must return the same result for the same context.
-- `build(context)` returns the routing plan, routing-tier settings, Kubernetes objects, API requirements, readiness checks, diagnostics, cleanup operations, and telemetry. An enabled tier must state its caller-authentication posture. Both current native tiers declare no caller authentication and require enforced NetworkPolicy. Envoy uses cleartext h2c. GKE adds server-authenticated TLS, which does not authenticate the caller.
+- `origin(context)`: Returns the destination referenced by the exposure. Only `{ kind: "kubernetes-service", service }` is currently supported. Must be deterministic for a given context.
+- `build(context)`: Returns the routing plan, routing-tier settings, Kubernetes objects, API requirements, readiness checks, diagnostics, cleanup operations, and optional telemetry. Enabled routing tiers must declare their caller-authentication posture (both built-in native tiers declare no caller authentication and require enforced NetworkPolicies).
 
-### Deferred proxy origins and BYOC migration
+### Deferred proxy origins
 
-The `RoutingOrigin` discriminant intentionally leaves room for an external proxy origin, including
-an incremental migration between a customer's Kubernetes deployment and Vercel or another control
-plane. Version 0.1 supports only `{ kind: "kubernetes-service", service }`; there is no proxy mode
-or Vercel integration to enable.
+`RoutingOrigin` uses a discriminated union so an external proxy origin (for example, incremental migrations to an external control plane) can be added later without changing the pool runtime. Currently only `{ kind: "kubernetes-service", service }` is implemented. Any future proxy origin must define and test:
 
-A future origin kind must define, and test, at least this contract before it can ship:
+1. External-origin identity, certificate validation, and TLS policy.
+2. Explicit path ownership and fallback rules during partial migrations.
+3. Authentication and stripping of internal dispatch and forwarding headers at both trust boundaries.
+4. Streaming, cancellation, body limits, and WebSocket upgrade semantics.
+5. Health and readiness gates that block cutover on failure.
+6. Cache ownership and middleware ordering that prevent cache hits or proxy failures from bypassing middleware.
 
-1. Stable external-origin identity, certificate validation, and TLS policy.
-2. Explicit path ownership and fallback behavior when only part of an application has migrated.
-3. Authentication plus stripping of internal dispatch and forwarding headers at both trust
-   boundaries.
-4. Request/response streaming, cancellation, body limits, and WebSocket upgrade semantics.
-5. Health and readiness signals that can block cutover rather than silently falling back.
-6. Cache ownership and middleware ordering that cannot turn an external cache hit or proxy failure
-   into a middleware bypass.
+### Validating and testing a routing adapter
 
-That contract can later support a Vercel control plane or BYOC product without teaching the pool
-runtime about a specific vendor. The discriminant is preparation for that work, not an implemented
-proxy.
+`compileTarget` validates the compiled target before YAML emission, rejecting invalid Service references, mismatched routing plans/tiers, transport or failure-policy conflicts, unknown fields, duplicate objects, and unsafe labels. External control-plane attachment uses versioned composition-plan operations (currently only `gcp-traffic-extension-v1`); new control planes must add their own versioned operation, parser, executor, readiness proof, and cleanup.
 
-The adapter's internal `compileTarget` enforces the contract before it emits YAML. It rejects invalid Service references, pool-local plans that enable a routing tier, ext_proc plans that omit one, transport disagreements, failure-policy disagreements, unknown fields, duplicate objects, unsafe ownership labels, and invalid composition-plan values. The TypeScript types reject the same plan and tier mismatches during development. Contributor tests may import it from `@next-community/adapter-k8s/internal`; that subpath deliberately has no compatibility guarantee.
-
-External control-plane attachment is an authenticated composition-plan operation, separate from the routing-tier interface. The only executor today is `gcp-traffic-extension-v1`, which runs the GKE registration job; a future control plane must add its own versioned operation, parser, executor, readiness proof, and cleanup instead of adding a provider field to `RoutingBuildResult`. A third-party component cannot select an unknown executor or smuggle an arbitrary command through the plan.
-
-Start a routing adapter test at the public interface:
+Contributor tests can import `compileTarget` from `@next-community/adapter-k8s/internal` (unstable internal subpath):
 
 ```ts
 import { compileTarget } from "@next-community/adapter-k8s/internal";
@@ -444,49 +419,49 @@ expect(compiled.plan.operations.resources.objects).toContainEqual(
 );
 ```
 
-Compilation is the first conformance level, not the last. A native routing adapter also needs controller-backed tests for all of these behaviors:
+In addition to compiler tests, a native routing adapter requires live controller tests confirming:
 
 1. Middleware, redirects, rewrites, and headers match `next start`.
-2. A client cannot smuggle trusted dispatch headers to a pool.
-3. The declared failure policy matches controller behavior when the routing service is unavailable. Middleware-covered routes must fail closed.
-4. Request bodies arrive byte-for-byte, response streaming starts before completion, and WebSocket upgrades work when the controller claims support.
-5. Every emitted object reports the readiness condition the adapter declared. A missing controller or rejected attachment must block cutover with a useful reason.
-6. Cleanup removes adapter-owned objects and leaves shared Gateways, certificates, controllers, and namespaces alone.
-7. NetworkPolicy enforcement is verified on the tested CNI. API discovery alone does not prove enforcement, and the h2c routing service does not authenticate callers itself.
+2. Clients cannot smuggle trusted dispatch headers to pools.
+3. Failure policy matches controller behavior when the routing service is unavailable (middleware routes must fail closed).
+4. Request bodies arrive intact, responses stream incrementally, and WebSocket upgrades work if claimed.
+5. Emitted objects report declared readiness conditions, and missing controllers or rejected policies block cutover.
+6. Cleanup deletes adapter-owned objects without touching shared Gateways, certificates, controllers, or namespaces.
+7. NetworkPolicy enforcement is verified on the tested CNI.
 
-Record the controller name, controller version, Kubernetes version, CRD versions, CNI, transport, and tested failure mode in [verification](./verification.md). Do not add a provider enum or a branch in the target compiler. New cluster and registry support belongs in cluster components, ingress choices belong in exposure components, native request dispatch belongs here, and managed dependencies belong in resource components. This keeps a future EKS or other cluster adapter independent from its registry and ingress choices without implementing those adapters today.
+Record the tested controller, version, Kubernetes version, CRD versions, CNI, transport, and failure mode in [docs/verification.md](./verification.md).
 
 ## Legacy provider configuration
 
-`provider.gke` and `provider.generic` remain accepted through the 0.x release line and are planned for removal in 1.0. One internal translator maps them to built-in target definitions. Managed cache no longer depends on this compatibility layer. It remains because `init` still scaffolds `provider.gke`, Cloud CDN has no composed target operation/emitter yet, and the legacy GKE route-extension timeout still lives under `provider.gke.serviceExtensions`. New integrations must use `target: defineTarget(...)`. Do not extend the provider union. Configuring both `target` and `provider` is an error because they can select different clusters and routing paths.
+`provider.gke` and `provider.generic` remain supported through 0.x and are planned for removal in 1.0. Internally they translate to built-in target definitions. They remain because `init` still scaffolds `provider.gke`, Cloud CDN is not yet a composed target component, and the GKE route-extension timeout lives under `provider.gke.serviceExtensions`. New configs should use `target: defineTarget(...)`; setting both `target` and `provider` is an error.
 
 ### `provider.generic`
 
-Any conformant cluster: k3s, kind, on-prem, or a managed cluster whose cloud integrations you'd rather not adopt. Translates to `kubernetesCluster` + `gatewayApiExposure` + `envoyNativeRouting`. The compatibility translator builds the same exact Envoy proxy selectors as `envoyGatewayIngressSources`; new target configurations must declare them explicitly.
+Translates to `kubernetesCluster` + `gatewayApiExposure` + `envoyNativeRouting` (with Envoy proxy selectors generated automatically):
 
 ```js
 provider: {
   generic: {
     gateway: {
-      className: 'eg',                  // must be an Envoy Gateway class
-      hosts: [{ hostname: 'app.example.com', tls: { enabled: true } }],
-      tlsSecretName: 'app-tls',         // required when TLS is enabled
+      className: "eg", // must be an Envoy Gateway class
+      hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
+      tlsSecretName: "app-tls", // required when TLS is enabled
     },
-    gatewayNamespace: 'envoy-gateway-system',
-    nodeCidrs: ['10.0.0.0/16'],         // optional; see the node-CIDR note above
+    gatewayNamespace: "envoy-gateway-system",
+    nodeCidrs: ["10.0.0.0/16"], // optional; pin on autoscaling clusters
   },
 },
 ```
 
-`gatewayNamespace` is the namespace containing the Envoy data-plane proxy pods—the source the emitted NetworkPolicy admits to the routing tier's ext_proc port. The translator admits both the exact `<release>-gateway` owner labels used by ordinary proxies and the GatewayClass label used by `mergeGateways`. It defaults to `envoy-gateway-system`; this is the proxies' namespace, not necessarily the controller's or the app's.
+`gatewayNamespace` is the namespace containing Envoy data-plane proxy pods (default `envoy-gateway-system`). The compatibility translator admits both per-Gateway (`<release>-gateway`) and merged GatewayClass proxy labels.
 
 ### `provider.gke`
 
-Translates to `gkeCluster` + `gatewayApiExposure` (controller-managed certificates, named address, `gkeIngressSources()`, `gkeHealthCheckPolicy()`) + `gkeNativeRouting`. `provider.gke.gateway.type: "ingress"` is rejected—the GKE traffic extension requires Gateway API.
+Translates to `gkeCluster` + `gatewayApiExposure` (controller-managed certificates, named address, `gkeIngressSources()`, `gkeHealthCheckPolicy()`) + `gkeNativeRouting`. `provider.gke.gateway.type: "ingress"` is rejected because the GKE traffic extension requires Gateway API.
 
 ## See also
 
 - [Configuration reference](./configuration.md) — pools, env, cache, container strategy, variants
 - [Lifecycle](./lifecycle.md) — deploy, rollback, destroy, doctor semantics
-- [Verification](./verification.md) — what each target journey has been validated against
-- [SECURITY.md](../SECURITY.md) — the trust boundaries per target
+- [Verification](./verification.md) — tested versions and coverage boundaries
+- [SECURITY.md](../SECURITY.md) — trust boundaries per target
