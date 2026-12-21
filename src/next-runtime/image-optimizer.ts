@@ -5,6 +5,8 @@ import path from "node:path";
 import type { ImageConfigComplete } from "next/dist/shared/lib/image-config.js";
 import type { NextConfigRuntime } from "next/dist/server/config-shared.js";
 import type * as ImageOptimizer from "next/dist/server/image-optimizer.js";
+import { sanitizeImageExif } from "./image-exif.js";
+import { validatePngBuffer } from "./image-png.js";
 
 export type ImageConfig = ImageConfigComplete;
 type ImageLocalPattern = NonNullable<ImageConfig["localPatterns"]>[number];
@@ -243,8 +245,21 @@ export function createImageOptimizer(projectDir: string, distDir: string) {
         }
       }
       if (!sharpReady) throw new upstream.ImageError(503, "Image optimization unavailable");
+      // Reject PNG chunk floods and IHDR dimension bombs before is-animated or sharp touches the
+      // buffer, and rebuild EXIF blocks (GHSA-9gj6-8569-mff3) so cyclic IFD pointers cannot hang
+      // libvips/libexif before sharp's pixel-processing timeout fires.
+      const pngCheck = validatePngBuffer(buffer);
+      if (!pngCheck.ok) {
+        throw new upstream.ImageError(400, "The requested resource isn't a valid image.");
+      }
+      const sanitizedBuffer = sanitizeImageExif(buffer);
       return upstream.imageOptimizer(
-        { buffer, contentType, cacheControl, etag: helpers.extractEtag(etag, buffer) },
+        {
+          buffer: sanitizedBuffer,
+          contentType,
+          cacheControl,
+          etag: helpers.extractEtag(etag, sanitizedBuffer),
+        },
         params,
         // Next 16.5 (#101184) takes transform options instead of the whole runtime config.
         helpers.transformOptions(config) as Parameters<typeof upstream.imageOptimizer>[2],

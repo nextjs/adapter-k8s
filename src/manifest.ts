@@ -12,6 +12,7 @@ import {
   mapRouteGraphRoutes,
   PREVIEW_MODE_ID_PLACEHOLDER,
   unsafeConditionPattern,
+  unsafeHtmlLimitedBotsPattern,
   stripBasePath,
   unsafeSourceRegexPattern,
   type RouteHasCondition,
@@ -639,6 +640,16 @@ export function buildRoutingManifest({
       : typeof htmlLimitedBots === "string" && htmlLimitedBots.length > 0
         ? htmlLimitedBots
         : undefined;
+  if (htmlLimitedBotsSource !== undefined) {
+    const unsafeBots = unsafeHtmlLimitedBotsPattern(htmlLimitedBotsSource);
+    if (unsafeBots) {
+      console.warn(
+        `[adapter-k8s] next.config.htmlLimitedBots (${JSON.stringify(htmlLimitedBotsSource.slice(0, 120))}) ` +
+          `is unsafe for synchronous User-Agent matching — ${unsafeBots}. Pool servers will ` +
+          `fall back to Next.js's default HTML-limited bot list at runtime.`,
+      );
+    }
+  }
   const manifest: RoutingManifest = {
     // rsc is inside routeGraph per design doc §5.3
     routeGraph: {

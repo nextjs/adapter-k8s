@@ -30,13 +30,11 @@ import type {
   ProcessingResponse as PlainProcessingResponse,
 } from "./ext-proc-types.js";
 import { buildHeaderMutationResponse } from "./response-builders.js";
-import { getBoundTraceHeaders, releaseRoutingResponse } from "./handler.js";
 import {
-  INTERNAL_DISPATCH_HEADERS,
-  INTERNAL_DISPATCH_PROOF_HEADER,
-  INTERNAL_SECRET_HEADER,
-  UNTRUSTED_NEXT_REQUEST_HEADERS,
-} from "../routing-common.js";
+  edgeStrippedHeadersForRequest,
+  getBoundTraceHeaders,
+  releaseRoutingResponse,
+} from "./handler.js";
 import {
   injectTraceHeaders,
   metricHttpMethod,
@@ -448,12 +446,7 @@ export function createProcessHandler(
                 // propagating this failed routing span so the trace stays connected.
                 const continued = buildHeaderMutationResponse(
                   [],
-                  [
-                    ...INTERNAL_DISPATCH_HEADERS,
-                    ...UNTRUSTED_NEXT_REQUEST_HEADERS,
-                    INTERNAL_SECRET_HEADER,
-                    INTERNAL_DISPATCH_PROOF_HEADER,
-                  ],
+                  edgeStrippedHeadersForRequest(requestHeaders),
                 );
                 injectTraceHeaders(spanContext, (key, value) =>
                   setPlainRequestHeader(continued, key, value),

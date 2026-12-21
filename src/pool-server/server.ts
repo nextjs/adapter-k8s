@@ -7,9 +7,9 @@ import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
+  isUntrustedNextRequestHeader,
   PRERENDER_REVALIDATE_REQUEST_HEADERS,
   requestTargetPathname,
-  UNTRUSTED_NEXT_REQUEST_HEADERS,
   verifyDispatchProof,
   type DispatchProofRejectionReason,
 } from "../routing-common.js";
@@ -264,10 +264,12 @@ export function applyIncomingRequestTrustBoundary(
   delete req.headers[INTERNAL_DISPATCH_PROOF_HEADER];
 
   // These are Next's private request controls, not trusted adapter dispatch headers. Keep the
-  // list aligned with Next 16's server-ipc INTERNAL_HEADERS; legitimate values are synthesized
-  // only after this boundary on private invocations.
-  for (const h of UNTRUSTED_NEXT_REQUEST_HEADERS) {
-    delete req.headers[h];
+  // list aligned with Next 16's server-ipc INTERNAL_HEADERS and native-headers `x-next-internal-*`
+  // prefix; legitimate values are synthesized only after this boundary on private invocations.
+  for (const h of Object.keys(req.headers)) {
+    if (isUntrustedNextRequestHeader(h)) {
+      delete req.headers[h];
+    }
   }
 
   // Strip internal routing headers from untrusted sources. A client must not be able to
@@ -387,6 +389,7 @@ function isInternalResponseHeader(name: string): boolean {
   if (PUBLIC_MIDDLEWARE_RESPONSE_HEADERS.has(lower)) return false;
   return (
     lower === "x-next-cache-tags" ||
+    lower.startsWith("x-next-internal-") ||
     lower === MIDDLE_CACHE_ASSET_HEADER ||
     lower === MIDDLE_CACHE_REQUEST_HEADER ||
     INTERNAL_RESPONSE_HEADERS.includes(lower) ||
