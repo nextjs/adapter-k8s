@@ -31,7 +31,7 @@ import {
 } from "../routing-common.js";
 import { nextCacheTags } from "../next-cache-tags.js";
 import { taggedSeedAgeExpired } from "./valkey-cache/seed-age.js";
-import { parseCacheControlDirectives } from "../cache-control.js";
+import { hasNonSharedCacheHeaders, parseCacheControlDirectives } from "../cache-control.js";
 import { cdnCacheTag } from "../cdn-tags.js";
 import {
   ifNoneMatchMatches,
@@ -373,6 +373,9 @@ function storedDocumentHeaders(
   headers: Record<string, string> | undefined,
 ): Record<string, string> {
   const out = sanitizeStoredEntryHeaders(headers);
+  // Defense-in-depth: never replay a persisted Set-Cookie header from a shared runtime cache
+  // entry to subsequent visitors (build-time `pprInfo.initialHeaders` use `sanitizeStoredEntryHeaders`).
+  deleteHeaderCaseInsensitive(out, "set-cookie");
   applyPrerenderPolicy(out);
   return out;
 }
@@ -958,9 +961,17 @@ async function invokeEdgeNotFound(params: {
     const edgeRes = result.response;
     // Force 404 on not-found responses even if the edge wrapper returned 200.
     res.writeHead(404, webHeadersToNodeHeaders(edgeRes.headers));
-    if (edgeRes.body) {
+    if (req.method?.toUpperCase() === "HEAD") {
+      if (edgeRes.body) void edgeRes.body.cancel().catch(() => undefined);
+    } else if (edgeRes.body) {
       const reader = edgeRes.body.getReader();
       let completed = false;
+      const onClose = (): void => {
+        if (!completed && !res.writableEnded) {
+          void reader.cancel().catch(() => undefined);
+        }
+      };
+      if (typeof (res as { once?: unknown }).once === "function") res.once("close", onClose);
       try {
         while (true) {
           const { done, value } = await withinExecution(reader.read());
@@ -971,6 +982,7 @@ async function invokeEdgeNotFound(params: {
           if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
         }
       } finally {
+        if (typeof (res as { off?: unknown }).off === "function") res.off("close", onClose);
         if (!completed) void reader.cancel().catch(() => undefined);
         reader.releaseLock();
       }
@@ -1538,7 +1550,7 @@ export function createDispatcher(options: DispatcherOptions) {
           },
         });
         if (maybeResult instanceof Response) {
-          await writeWebResponseToNode(res, maybeResult, 404);
+          await writeWebResponseToNode(res, maybeResult, 404, req.method);
         } else if (!res.writableEnded) {
           res.end();
         }
@@ -1605,7 +1617,7 @@ export function createDispatcher(options: DispatcherOptions) {
           },
         });
         if (maybeResult instanceof Response) {
-          await writeWebResponseToNode(res, maybeResult, 500);
+          await writeWebResponseToNode(res, maybeResult, 500, req.method);
         } else if (!res.writableEnded) {
           res.end();
         }
@@ -2430,26 +2442,7 @@ export function createDispatcher(options: DispatcherOptions) {
         }
 
         case "middleware-response": {
-          const mwRes = resolution.response;
-          res.writeHead(mwRes.status, webHeadersToNodeHeaders(mwRes.headers));
-          if (mwRes.body) {
-            const reader = mwRes.body.getReader();
-            let completed = false;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) {
-                  completed = true;
-                  break;
-                }
-                if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
-              }
-            } finally {
-              if (!completed) void reader.cancel().catch(() => undefined);
-              reader.releaseLock();
-            }
-          }
-          if (!res.writableEnded) res.end();
+          await writeWebResponseToNode(res, resolution.response, undefined, req.method);
           return;
         }
 
@@ -2765,9 +2758,19 @@ export function createDispatcher(options: DispatcherOptions) {
               });
               const edgeRes = result.response;
               res.writeHead(edgeRes.status, webHeadersToNodeHeaders(edgeRes.headers));
-              if (edgeRes.body) {
+              if (req.method?.toUpperCase() === "HEAD") {
+                if (edgeRes.body) void edgeRes.body.cancel().catch(() => undefined);
+              } else if (edgeRes.body) {
                 const reader = edgeRes.body.getReader();
                 let completed = false;
+                const onClose = (): void => {
+                  if (!completed && !res.writableEnded) {
+                    void reader.cancel().catch(() => undefined);
+                  }
+                };
+                if (typeof (res as { once?: unknown }).once === "function") {
+                  res.once("close", onClose);
+                }
                 try {
                   while (true) {
                     const { done, value } = await withinExecution(reader.read());
@@ -2778,6 +2781,9 @@ export function createDispatcher(options: DispatcherOptions) {
                     if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
                   }
                 } finally {
+                  if (typeof (res as { off?: unknown }).off === "function") {
+                    res.off("close", onClose);
+                  }
                   if (!completed) void reader.cancel().catch(() => undefined);
                   reader.releaseLock();
                 }
@@ -3188,7 +3194,7 @@ export function createDispatcher(options: DispatcherOptions) {
               typeof req.headers[segmentPrefetchHeader] === "string"
                 ? req.headers[segmentPrefetchHeader]
                 : undefined;
-            const entryValue = platformEntry?.value as
+            const rawEntryValue = platformEntry?.value as
               | {
                   kind?: string;
                   html?: unknown;
@@ -3198,6 +3204,11 @@ export function createDispatcher(options: DispatcherOptions) {
                   segmentData?: Map<string, unknown>;
                 }
               | undefined;
+            // Defense-in-depth: never direct-serve or inject a stored entry carrying Set-Cookie
+            // or Cache-Control private/no-store headers across visitors.
+            const entryValue = hasNonSharedCacheHeaders(rawEntryValue?.headers)
+              ? undefined
+              : rawEntryValue;
 
             // Segment prefetch served straight from the entry's segmentData (build seed or
             // materialized) — never resumed, mirroring the fs-cache read `next start` does.
@@ -3389,7 +3400,7 @@ export function createDispatcher(options: DispatcherOptions) {
             const storedRuntimeEntry = await readStoredForRoute(concreteReadPath, {
               kind: "APP_PAGE",
             }).catch(() => null);
-            const rv = storedRuntimeEntry?.value as
+            const rawRv = storedRuntimeEntry?.value as
               | {
                   kind?: string;
                   html?: unknown;
@@ -3398,6 +3409,9 @@ export function createDispatcher(options: DispatcherOptions) {
                   status?: number;
                 }
               | undefined;
+            // Defense-in-depth: never direct-serve or reuse a stored entry that carries
+            // Set-Cookie or Cache-Control private/no-store across visitors.
+            const rv = hasNonSharedCacheHeaders(rawRv?.headers) ? undefined : rawRv;
             const rvPostponed =
               typeof rv?.postponed === "string" && rv.postponed.length > 0
                 ? rv.postponed

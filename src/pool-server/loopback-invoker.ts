@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { Agent, createServer, request as httpRequest } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { splitCookiesString } from "next/dist/server/web/utils.js";
+import { hasNonSharedCacheHeaders } from "../cache-control.js";
 import { decodeNextPathname } from "../next-runtime/pathname.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
@@ -474,11 +475,34 @@ export async function writeWebResponseToNode(
   res: ServerResponse,
   response: Response,
   forceStatus?: number,
+  method?: string,
 ): Promise<void> {
   res.writeHead(forceStatus ?? response.status, webHeadersToNodeHeaders(response.headers));
+  // HEAD responses must never stream or drain a producer body: Node silently discards `res.write()`
+  // bytes on HEAD and returns true, so iterating `reader.read()` would keep an interval/SSE
+  // producer running until completion (or forever). Cancel immediately so the producer stops.
+  const effectiveMethod = (
+    method ?? (res as { req?: { method?: string } }).req?.method
+  )?.toUpperCase();
+  if (effectiveMethod === "HEAD") {
+    if (response.body) void response.body.cancel().catch(() => undefined);
+    if (!res.writableEnded) res.end();
+    return;
+  }
   if (response.body) {
     const reader = response.body.getReader();
     let completed = false;
+    // Cancel the ReadableStream immediately on client disconnect (e.g. hard TCP RST) even while
+    // `reader.read()` is awaiting the next chunk — otherwise an idle SSE/streaming producer stays
+    // alive until it happens to enqueue another chunk.
+    const onClose = (): void => {
+      if (!completed && !res.writableEnded) {
+        void reader.cancel().catch(() => undefined);
+      }
+    };
+    if (typeof (res as { once?: unknown }).once === "function") {
+      res.once("close", onClose);
+    }
     try {
       while (true) {
         const { done, value } = await reader.read();
@@ -489,6 +513,9 @@ export async function writeWebResponseToNode(
         if (value && !(await writeChunkSafely(res, Buffer.from(value)))) break;
       }
     } finally {
+      if (typeof (res as { off?: unknown }).off === "function") {
+        res.off("close", onClose);
+      }
       if (!completed) void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
@@ -640,7 +667,7 @@ export async function invokeLocalHandlerOverHttp({
     const invocationAsyncResource = new AsyncResource("adapter-k8s:local-handler");
     const method = req.method?.toUpperCase() ?? "GET";
     const bodylessRead =
-      (method === "GET" || method === "HEAD") &&
+      method === "GET" &&
       bufferedBody === undefined &&
       req.headers["content-length"] === undefined &&
       req.headers["transfer-encoding"] === undefined &&
@@ -648,10 +675,14 @@ export async function invokeLocalHandlerOverHttp({
       !captureActive;
     // Generated action entrypoints can attach request-body state to a socket. A global agent here
     // caused a successful multipart action to poison the following render and hang until timeout.
-    // Reuse is therefore limited to provably bodyless reads. PPR capture also stays private so its
-    // shell and POST resume share one connection without exposing that connection to another
-    // logical invocation.
-    const invocationAgent = bodylessRead ? localReadLoopbackAgent : new Agent({ keepAlive: true });
+    // Reuse is therefore limited to provably bodyless GET reads. HEAD keeps a non-keep-alive
+    // private agent because HTTP/1.1 HEAD clients finish as soon as headers arrive — closing the
+    // loopback socket signals a streaming handler to stop via `res.on("close")` and prevents
+    // returning a still-busy socket to `localReadLoopbackAgent`. PPR capture also stays private so
+    // its shell and POST resume share one connection without exposing it to another invocation.
+    const invocationAgent = bodylessRead
+      ? localReadLoopbackAgent
+      : new Agent({ keepAlive: method !== "HEAD" });
     const innerResponseClosures = new Set<Promise<void>>();
     let finished = false;
     const unregister = (): void => {
@@ -805,13 +836,15 @@ export async function invokeLocalHandlerOverHttp({
                       // cache (Valkey). Next invokes onCacheEntryV2 before any per-request resume,
                       // so cookies, Authorization, and dynamic holes are never baked into `value`.
                       // Skip error responses (status >= 500), uncacheable entries (revalidate === 0),
-                      // and live dynamic streams (isDynamic === true) so we never consume a
-                      // single-use ReadableStream before Next sends it to `innerRes`.
+                      // private/no-store/Set-Cookie responses (must never enter shared Valkey or
+                      // replay to another visitor), and live dynamic streams (isDynamic === true) so
+                      // we never consume a single-use ReadableStream before Next sends it to `innerRes`.
                       if (
                         onPersistCacheEntry &&
                         value?.kind === "APP_PAGE" &&
                         (typeof value.status !== "number" || value.status < 500) &&
-                        cacheEntry?.cacheControl?.revalidate !== 0
+                        cacheEntry?.cacheControl?.revalidate !== 0 &&
+                        !hasNonSharedCacheHeaders(value.headers)
                       ) {
                         const rawHtml = value.html as
                           | string
@@ -903,7 +936,7 @@ export async function invokeLocalHandlerOverHttp({
             });
 
             if (maybeResult instanceof Response) {
-              await writeWebResponseToNode(innerRes, maybeResult);
+              await writeWebResponseToNode(innerRes, maybeResult, undefined, innerReq.method);
               return;
             }
             // Node entrypoints own the response lifecycle. A Pages API handler may return while

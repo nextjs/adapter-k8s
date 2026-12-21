@@ -156,7 +156,7 @@ export async function proxyExternalRewrite(
       host: target.host,
     };
     for (const name of PRERENDER_REVALIDATE_REQUEST_HEADERS) delete forwardHeaders[name];
-    restateFramingHeaders(forwardHeaders, bufferedBody, req.method, false);
+    restateFramingHeaders(forwardHeaders, bufferedBody, req.method, bufferedBody !== undefined);
 
     // agent: false prevents reusing an idle http(s).globalAgent keep-alive socket
     // opened by unrelated code in this process (Node's Agent.getName() ignores
@@ -234,7 +234,7 @@ export async function proxyExternalRewrite(
     // request rather than letting it run to completion into a dead socket.
     abortOnClientClose(res, () => proxyReq.destroy(new ClientAbortError()));
 
-    if (bufferedBody && bufferedBody.length > 0) {
+    if (bufferedBody !== undefined) {
       proxyReq.end(bufferedBody);
     } else if (req.method !== "GET" && req.method !== "HEAD") {
       pipeline(req, proxyReq, () => undefined);
@@ -340,7 +340,7 @@ export function proxyToPool(
     // can pull into the covered set, and the proof's contract is that it signs the FINAL outbound
     // header state. Signing first left the client's declared length in the transcript and the
     // restated one on the wire.
-    restateFramingHeaders(forwardHeaders, bufferedBody, req.method, false);
+    restateFramingHeaders(forwardHeaders, bufferedBody, req.method, bufferedBody !== undefined);
 
     // This hop authors semantic JavaScript strings, while Node's HTTP client writes header values
     // as latin1 bytes. Present each asserted dispatch value through the latin1 view of its UTF-8
