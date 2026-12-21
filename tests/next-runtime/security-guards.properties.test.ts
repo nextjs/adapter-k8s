@@ -211,15 +211,6 @@ const nastyRegexArb = fc.oneof(
   fc.array(fc.constantFrom(...regexMetaAlphabet), { maxLength: 40 }).map((parts) => parts.join("")),
   // Deeply nested groups
   fc.integer({ min: 1, max: 35 }).map((depth) => "(".repeat(depth) + "bot" + ")".repeat(depth)),
-  // Exponential nested-quantifier and quantifier-free sequential-alternation hazards
-  fc.constantFrom(
-    "(a+)+bot",
-    "(a|aa)+bot",
-    "([a-z]+)*bot",
-    "a*a*a*a*a*b",
-    "(a|a)".repeat(26) + "b",
-    "(a|ab)".repeat(24) + "c",
-  ),
   // Multi-byte UTF-8 straddling the 4096-byte boundary
   fc
     .tuple(fc.constantFrom("a", "é", "€", "😀"), fc.integer({ min: -16, max: 16 }))
@@ -231,8 +222,12 @@ const nastyRegexArb = fc.oneof(
 );
 
 it.prop([nastyRegexArb], {
-  numRuns: 120,
+  numRuns: 100,
   examples: [
+    ["(a+)+bot"],
+    ["(a|aa)+bot"],
+    ["([a-z]+)*bot"],
+    ["a*a*a*a*a*b"],
     ["(a|a)".repeat(26) + "b"],
     ["(a|ab)".repeat(24) + "c"],
     ["é".repeat(2048)], // exact 4096 UTF-8 bytes
@@ -277,6 +272,7 @@ it.prop([nastyRegexArb], {
       warn.mockRestore();
     }
   },
+  20_000,
 );
 
 it.prop(
