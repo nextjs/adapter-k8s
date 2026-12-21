@@ -40,11 +40,19 @@ interface SeedSource {
   tags: string[];
 }
 
-/** Response headers for the seed value: everything except the internal tag transport. */
+/**
+ * Response headers for an APP_PAGE seed value: strip Next's internal tag transport
+ * (`x-next-cache-tags`) and `content-type`. `static-assets.json` carries `content-type:
+ * text/html; charset=utf-8` from the HTML prerender fallback, whereas an APP_PAGE cache
+ * entry serves both HTML and RSC (`text/x-component`) requests; `app-page-runtime.js` sets
+ * the request-appropriate `content-type` itself before copying `value.headers` over the
+ * response (so keeping `content-type: text/html` here poisons every RSC seed hit).
+ */
 function seedHeaders(headers: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers ?? {})) {
-    if (name.toLowerCase() === "x-next-cache-tags") continue;
+    const lower = name.toLowerCase();
+    if (lower === "x-next-cache-tags" || lower === "content-type") continue;
     out[name] = value;
   }
   return out;
@@ -591,8 +599,10 @@ export function createBuildSeedLookup(options?: {
     }
 
     const map = load();
+    const hasSegments =
+      Array.isArray(verified?.meta.segmentPaths) && verified.meta.segmentPaths.length > 0;
     const source =
-      verified?.meta.postponed != null
+      verified?.meta.postponed != null || hasSegments
         ? undefined
         : verified?.isScopedDir
           ? map?.get(cacheKey)

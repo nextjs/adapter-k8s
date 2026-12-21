@@ -746,12 +746,17 @@ describe("Next 16.5+ scoped /route-cache/<kind>/<sha256>/$/<key> seeds", () => {
     expect(fsEntry!.cacheControl).toEqual({ revalidate: 90, expire: 7200 });
     expect(fsEntry!.lastModified).toBeGreaterThan(0);
 
-    // 2. With static-assets.json manifest (buildSeedSources serves scoped entry with manifest headers/tags)
+    // 2. With static-assets.json manifest (buildSeedSources serves scoped entry with manifest tags,
+    // stripping content-type so RSC hits keep text/x-component)
     writeManifest([
       asset({
         pathname: "/static",
         filePath: `${base}.html`,
-        headers: { "x-next-cache-tags": "_N_T_/static-manifest", "content-type": "text/html" },
+        headers: {
+          "x-next-cache-tags": "_N_T_/static-manifest",
+          "content-type": "text/html; charset=utf-8",
+          "x-custom": "ok",
+        },
         status: 200,
       }),
       asset({ pathname: "/static.rsc", filePath: `${base}.rsc` }),
@@ -763,9 +768,57 @@ describe("Next 16.5+ scoped /route-cache/<kind>/<sha256>/$/<key> seeds", () => {
     expect(manifestEntry!.value.html).toBe("<html>scoped-static</html>");
     expect(String(manifestEntry!.value.rscData)).toBe("scoped-static-rsc");
     expect(manifestEntry!.tags).toEqual(["_N_T_/static-manifest"]);
-    expect(manifestEntry!.value.headers).toEqual({ "content-type": "text/html" });
+    expect(manifestEntry!.value.headers).toEqual({ "x-custom": "ok" });
     expect(manifestEntry!.cacheControl).toEqual({ revalidate: 90, expire: 7200 });
     expect(manifestEntry!.lastModified).toBeGreaterThan(0);
+  });
+
+  it("loads segmentData and strips content-type for fully static Next 16.5+ routes with segmentPaths", async () => {
+    const hash = hashOf("/fully-static/page");
+    const key = scopedKeyFor("APP_PAGE", "/fully-static/page", "fully-static");
+    const base = `.next/server/route-cache/APP_PAGE/${hash}/$/fully-static`;
+
+    stage(`${base}.html`, "<html>fully-static</html>");
+    stage(`${base}.rsc`, Buffer.from("fully-static-rsc"));
+    stage(
+      `${base}.meta`,
+      JSON.stringify({
+        status: 200,
+        segmentPaths: ["/_tree", "/_full"],
+        headers: {
+          "x-next-cache-tags": "_N_T_/fully-static",
+          "content-type": "text/html; charset=utf-8",
+          "x-nextjs-stale-time": "300",
+        },
+        cacheControl: { revalidate: false },
+        routeCache: {
+          key,
+          owner: { kind: "APP_PAGE", sourceRoute: "/fully-static/page" },
+          isFallback: false,
+        },
+      }),
+    );
+    stage(`${base}.segments/_tree.segment.rsc`, "tree-segment");
+    stage(`${base}.segments/_full.segment.rsc`, "full-segment");
+    writeManifest([
+      asset({
+        pathname: "/fully-static",
+        filePath: `${base}.html`,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }),
+      asset({ pathname: "/fully-static.rsc", filePath: `${base}.rsc` }),
+    ]);
+
+    const lookup = createBuildSeedLookup({ appRoot });
+    const entry = await lookup(key, { kind: "APP_PAGE", isFallback: false });
+    expect(entry).not.toBeNull();
+    expect(entry!.value.html).toBe("<html>fully-static</html>");
+    expect(String(entry!.value.rscData)).toBe("fully-static-rsc");
+    expect(entry!.value.headers).toEqual({ "x-nextjs-stale-time": "300" });
+    const segs = entry!.value.segmentData as Map<string, Buffer>;
+    expect(segs).toBeInstanceOf(Map);
+    expect(String(segs.get("/_tree"))).toBe("tree-segment");
+    expect(String(segs.get("/_full"))).toBe("full-segment");
   });
 
   it("serves primary Next 16.5.1 PPR fallback layout under server/route-cache/APP_PAGE with postponed and segments", async () => {
