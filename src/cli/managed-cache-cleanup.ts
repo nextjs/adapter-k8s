@@ -59,6 +59,26 @@ export async function cleanupManagedCache(options: {
   infrastructure?: ManagedCacheInfrastructureState;
   infrastructurePath?: string;
 }): Promise<ManagedCacheCleanupResult> {
+  // Snapshot before even describing the instance. A NOT_FOUND reply can race a new
+  // same-coordinate claim. Reading the claim afterward would authorize deleting it. UID and
+  // resourceVersion bind the subsequent preconditioned delete strictly to this claim generation.
+  // If a replacement claim is created while GCP is deleting the old instance, the stale
+  // precondition (409 Conflict) or null snapshot leaves the replacement claim intact.
+  let claimSnapshot:
+    | { ok: true; identity: ManagedCacheIdentity | null }
+    | { ok: false; detail: string };
+  try {
+    claimSnapshot = {
+      ok: true,
+      identity: await readManagedCacheIdentity(options.releaseName, options.namespace),
+    };
+  } catch (error) {
+    claimSnapshot = {
+      ok: false,
+      detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
+    };
+  }
+
   const check = await verifyMemorystoreOwnershipForDelete(options.ownership);
   if (!check.ok) {
     return {
@@ -89,25 +109,6 @@ export async function cleanupManagedCache(options: {
         detail: sanitizeForTerminal(legacyCheck.detail),
       };
     }
-  }
-
-  // Snapshot the coordination ConfigMap BEFORE the slow cloud deletion so its UID and
-  // resourceVersion bind the subsequent preconditioned delete strictly to this claim generation.
-  // If a replacement claim is created while GCP is deleting the old instance, the stale
-  // precondition (409 Conflict) or null snapshot leaves the replacement claim intact.
-  let claimSnapshot:
-    | { ok: true; identity: ManagedCacheIdentity | null }
-    | { ok: false; detail: string };
-  try {
-    claimSnapshot = {
-      ok: true,
-      identity: await readManagedCacheIdentity(options.releaseName, options.namespace),
-    };
-  } catch (error) {
-    claimSnapshot = {
-      ok: false,
-      detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
-    };
   }
 
   if (!cloudAlreadyAbsent) {
