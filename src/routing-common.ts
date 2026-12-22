@@ -1552,7 +1552,13 @@ function unwrapOuterNonQuantifiedGroup(pattern: string): string {
   return pattern;
 }
 
-function branchHasQuantifierOrBackref(branch: string): boolean {
+/**
+ * True when a top-level alternation branch contains any construct that can introduce backtracking
+ * choice points: quantifiers (`*`, `+`, `{`, `?`), numeric backreferences (`\1`..`\9`), or nested
+ * alternations (`|` inside a group — e.g. `(a|a)(a|a)...(a|a)b` has no quantifiers yet exhibits
+ * `O(2^n)` exponential backtracking).
+ */
+function branchHasBacktrackingOperator(branch: string): boolean {
   let inCharacterClass = false;
   for (let i = 0; i < branch.length; i++) {
     const ch = branch[i]!;
@@ -1570,7 +1576,13 @@ function branchHasQuantifierOrBackref(branch: string): boolean {
       inCharacterClass = true;
       continue;
     }
-    if (ch === "*" || ch === "+" || ch === "{" || (ch === "?" && branch[i - 1] !== "(")) {
+    if (
+      ch === "*" ||
+      ch === "+" ||
+      ch === "{" ||
+      ch === "|" ||
+      (ch === "?" && branch[i - 1] !== "(")
+    ) {
       return true;
     }
   }
@@ -1623,9 +1635,9 @@ export function unsafeHtmlLimitedBotsPattern(pattern: string): string | null {
   }
   for (const branch of branches) {
     if (branch.length === 0) continue;
-    // A branch with no quantifiers and no backreferences has finite fixed-length paths and
-    // cannot exhibit superlinear backtracking.
-    if (!branchHasQuantifierOrBackref(branch)) continue;
+    // A branch with no quantifiers, no backreferences, and no nested alternations has a single
+    // linear path per starting index and cannot exhibit superlinear backtracking.
+    if (!branchHasBacktrackingOperator(branch)) continue;
     try {
       const analysis = isSafePattern(branch, {
         maxScore: 200,

@@ -370,7 +370,7 @@ function applyPrerenderPolicy(headers: Record<string, string | string[]>): void 
   headers["cache-control"] = policy.join(", ");
 }
 
-function storedDocumentHeaders(
+export function storedDocumentHeaders(
   headers: Record<string, string> | undefined,
 ): Record<string, string> {
   const out = sanitizeStoredEntryHeaders(headers);

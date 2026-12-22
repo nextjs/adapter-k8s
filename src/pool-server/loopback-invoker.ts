@@ -835,14 +835,18 @@ export async function invokeLocalHandlerOverHttp({
                       // Persist validated pre-resume APP_PAGE entries into the shared incremental
                       // cache (Valkey). Next invokes onCacheEntryV2 before any per-request resume,
                       // so cookies, Authorization, and dynamic holes are never baked into `value`.
-                      // Skip error responses (status >= 500), uncacheable entries (revalidate === 0),
-                      // private/no-store/Set-Cookie responses (must never enter shared Valkey or
-                      // replay to another visitor), and live dynamic streams (isDynamic === true) so
-                      // we never consume a single-use ReadableStream before Next sends it to `innerRes`.
+                      // Skip informational (1xx) and server-error (5xx) responses (status < 200 ||
+                      // status >= 500; writing a 1xx status onto the loopback response would also
+                      // stall Node's HTTP/1.1 client waiting for a final response), uncacheable
+                      // entries (revalidate === 0), private/no-store/Set-Cookie responses (must
+                      // never enter shared Valkey or replay to another visitor), and live dynamic
+                      // streams (isDynamic === true) so we never consume a single-use
+                      // ReadableStream before Next sends it to `innerRes`.
                       if (
                         onPersistCacheEntry &&
                         value?.kind === "APP_PAGE" &&
-                        (typeof value.status !== "number" || value.status < 500) &&
+                        (typeof value.status !== "number" ||
+                          (value.status >= 200 && value.status < 500)) &&
                         cacheEntry?.cacheControl?.revalidate !== 0 &&
                         !hasNonSharedCacheHeaders(value.headers)
                       ) {
