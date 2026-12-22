@@ -331,6 +331,8 @@ function poolDeployment(name: string, pool: string, buildId: string, owned = tru
   return {
     metadata: {
       name,
+      uid: "uid-" + name,
+      resourceVersion: "1",
       labels: {
         "app.kubernetes.io/name": RELEASE,
         "app.kubernetes.io/component": pool,
@@ -361,6 +363,8 @@ function poolService(name: string, pool: string, buildId: string, owned = true) 
   return {
     metadata: {
       name,
+      uid: "uid-" + name,
+      resourceVersion: "1",
       labels: {
         "app.kubernetes.io/name": RELEASE,
         "app.kubernetes.io/component": pool,
@@ -398,7 +402,11 @@ beforeEach(() => {
   vi.mocked(execOrThrow).mockReset();
   vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args) => {
     if (args[0] === "delete" && args[1] === "--raw")
-      events.push(`delete-hpa:${args[2]?.split("/").at(-1)}`);
+      events.push(
+        args[2]?.includes("/deployments/")
+          ? `delete:deployment:${args[2]?.split("/").at(-1)}`
+          : `delete-hpa:${args[2]?.split("/").at(-1)}`,
+      );
     return { exitCode: 0, stdout: "", stderr: "" };
   });
   events = [];

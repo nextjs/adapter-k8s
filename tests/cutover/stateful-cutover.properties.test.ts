@@ -1402,13 +1402,14 @@ class InMemoryK8sCluster {
 
     if (verb === "delete" && args[1] === "--raw") {
       const match =
-        /^\/apis\/autoscaling\/v2\/namespaces\/([^/]+)\/horizontalpodautoscalers\/([^/]+)$/.exec(
+        /^\/apis\/(?:autoscaling\/v2|apps\/v1)\/namespaces\/([^/]+)\/(horizontalpodautoscalers|deployments)\/([^/]+)$/.exec(
           args[2] ?? "",
         );
       if (!match || !stdin || args[3] !== "-f" || args[4] !== "-")
         throw new Error("Unsupported raw DELETE");
-      const [, namespace, name] = match;
-      const existing = this.get("hpas", namespace!, name!);
+      const [, namespace, resource, name] = match;
+      const store = resource === "deployments" ? "deployments" : "hpas";
+      const existing = this.get(store, namespace!, name!);
       if (!existing) return { exitCode: 1, stdout: "", stderr: "NotFound" };
       const { preconditions } = JSON.parse(stdin);
       if (
@@ -1416,8 +1417,8 @@ class InMemoryK8sCluster {
         preconditions.resourceVersion !== existing.metadata.resourceVersion
       )
         return { exitCode: 1, stdout: "", stderr: "Conflict" };
-      this.stores.hpas.delete(this.key(namespace!, name!));
-      this.opLog.push(`delete hpas/${name}`);
+      this.stores[store].delete(this.key(namespace!, name!));
+      this.opLog.push(`delete ${store}/${name}`);
       return { exitCode: 0, stdout: "", stderr: "" };
     }
 
@@ -3599,6 +3600,59 @@ describe("GC referential integrity properties (src/cutover/gc.ts)", () => {
     steps.done();
     expect(installed).toBe(true);
     expect(cluster.get("secrets", NS, internalSecretName(RELEASE, "build-c"))).toBeDefined();
+  });
+
+  it("GC preserves a displaced build adopted by a newer promotion before deletion", async () => {
+    const cluster = new InMemoryK8sCluster();
+    cluster.wireMocks();
+    const pools = ["ssr"];
+    for (const buildId of ["build-a", "build-b", "build-c"])
+      cluster.installBuild({
+        releaseName: RELEASE,
+        namespace: NS,
+        buildId,
+        pools,
+        defaultPool: "ssr",
+        hasPortableOrigin: false,
+        hasRoutingTier: false,
+        createActiveServicesPointingTo: "build-c",
+      });
+    const target = poolResourceNames(RELEASE, "ssr", "build-a").deployment;
+    let adopted = false;
+    cluster.beforeOp = ({ verb, args }) => {
+      if (verb === "delete" && args[1] === "--raw" && args[2]?.endsWith("/" + target)) {
+        adopted = true;
+        cluster.installBuild({
+          releaseName: RELEASE,
+          namespace: NS,
+          buildId: "build-a",
+          pools,
+          defaultPool: "ssr",
+          hasPortableOrigin: false,
+          hasRoutingTier: false,
+          createActiveServicesPointingTo: "build-a",
+        });
+      }
+    };
+    await gcSupersededResources({
+      displacedBuildId: "build-a",
+      releaseName: RELEASE,
+      namespace: NS,
+      buildId: "build-c",
+      previousBuildId: "build-b",
+      pools,
+      previousPools: pools,
+      hasPortableOrigin: false,
+      hasHealthCheckPolicy: false,
+    });
+    expect(adopted).toBe(true);
+    expect(cluster.get("deployments", NS, target)).toBeDefined();
+    cluster.assertClusterInvariants({
+      releaseName: RELEASE,
+      namespace: NS,
+      activePools: pools,
+      hasPortableOrigin: false,
+    });
   });
 
   it("GC never deletes a routing-manifest snapshot ConfigMap still mounted by the live routing-service Deployment", async () => {

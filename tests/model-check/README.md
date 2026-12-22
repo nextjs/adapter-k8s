@@ -43,3 +43,7 @@ These models split API reads and writes that the larger lifecycle model groups
 into one action. The cache model requires operator-confirmed resolution after an
 ambiguous cloud write. It does not establish liveness or safety with older CLIs
 that do not participate in the operation lock.
+
+The gc-adoption model splits displaced Deployment discovery, delete submission,
+concurrent adoption or recreation, and API application. UID and version
+preconditions preserve adopted workloads.

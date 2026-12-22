@@ -533,7 +533,12 @@ export async function gcSupersededResources(opts: {
   let referencedConfigMaps: Set<string> | null = null;
   if (allDeploys.exitCode === 0 && allDeploys.stdout.trim()) {
     let deployments: Array<{
-      metadata?: { name?: string; labels?: Record<string, string> };
+      metadata?: {
+        name?: string;
+        uid?: string;
+        resourceVersion?: string;
+        labels?: Record<string, string>;
+      };
       spec?: {
         template?: {
           spec?: {
@@ -632,14 +637,22 @@ export async function gcSupersededResources(opts: {
 
       if (rawBuildId !== displaced) continue;
 
-      // Delete only an object whose release ownership and template identity both agree.
+      // A newer deploy can adopt this build after the list returned. Bind
+      // deletion to both object identity and the version that we classified.
+      const { uid, resourceVersion } = deployment.metadata ?? {};
+      if (!uid || !resourceVersion) continue;
+      assertSafeNamespace(namespace);
+      assertSafeKubernetesObjectName(name);
       console.log(`  → Deleting old build: ${name}`);
-      const delDeploy = await execCapture(
+      const delDeploy = await execCaptureStdin(
         "kubectl",
-        ["delete", "deployment", name, "-n", namespace],
-        {
-          timeoutMs: EXEC_TIMEOUTS.kubectl,
-        },
+        ["delete", "--raw", `/apis/apps/v1/namespaces/${namespace}/deployments/${name}`, "-f", "-"],
+        JSON.stringify({
+          apiVersion: "v1",
+          kind: "DeleteOptions",
+          preconditions: { uid, resourceVersion },
+        }),
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
       if (delDeploy.exitCode !== 0 && !/not\s*found/i.test(delDeploy.stderr)) {
         console.warn(
@@ -648,6 +661,7 @@ export async function gcSupersededResources(opts: {
       } else {
         deletedDeployNames.add(name);
       }
+      if (!deletedDeployNames.has(name)) continue;
       await deleteOwnedVersionedCompanion({
         kind: "hpa",
         name: expected.hpa,
@@ -801,7 +815,12 @@ export async function gcSupersededResources(opts: {
       for (const item of inventoryItems) {
         try {
           const object = item as {
-            metadata?: { name?: string; labels?: Record<string, string> };
+            metadata?: {
+              name?: string;
+              uid?: string;
+              resourceVersion?: string;
+              labels?: Record<string, string>;
+            };
             data?: Record<string, string>;
           };
           const inventory = JSON.parse(object.data?.["inventory.json"] ?? "null") as {
@@ -982,7 +1001,12 @@ export async function gcSupersededResources(opts: {
       try {
         const parsed = JSON.parse(cutoverJobs.stdout) as {
           items?: Array<{
-            metadata?: { name?: string; labels?: Record<string, string> };
+            metadata?: {
+              name?: string;
+              uid?: string;
+              resourceVersion?: string;
+              labels?: Record<string, string>;
+            };
             status?: {
               active?: number;
               conditions?: Array<{ type?: string; status?: string }>;
