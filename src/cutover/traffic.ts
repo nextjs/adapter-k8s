@@ -2,6 +2,7 @@
 // GitOps PR2: Phase E1 — the selector cutover, moved verbatim from src/cli/deploy.ts step 7c
 // and src/cli/rollback.ts step 4 (snapshot-first, full-`/spec/selector` replace where a
 // snapshot exists, by-NAME addressing because Helm rewrites the `managed-by` label).
+import { randomUUID } from "node:crypto";
 import {
   replaceServiceSelector,
   unfinishedWarmup,
@@ -48,6 +49,7 @@ export async function switchTrafficToNewBuild(opts: {
     deps,
   } = opts;
   console.log(`  → Switching traffic to new build...`);
+  const writer = randomUUID();
   const patchFailures: { pool: string; service: string; stderr: string }[] = [];
   const patchedServices: string[] = [];
   const originalServiceSelectors = new Map<string, Record<string, string>>();
@@ -140,6 +142,7 @@ export async function switchTrafficToNewBuild(opts: {
         "app.kubernetes.io/version": safeBuildId,
       };
       const patchResult = await replaceServiceSelector({
+        writer,
         namespace,
         service: activeServiceName,
         confirmRouting: opts.confirmRouting,
@@ -182,6 +185,8 @@ export async function switchTrafficToNewBuild(opts: {
       const originalSelector = originalServiceSelectors.get(serviceName)!;
       const patchedSelector = patchedServiceSelectors.get(serviceName)!;
       const revertResult = await replaceServiceSelector({
+        writer,
+        undo: true,
         namespace,
         service: serviceName,
         original: patchedSelector,
@@ -430,6 +435,7 @@ export async function flipSelectorsToPreviousBuild(opts: {
   const { releaseName, namespace, currentBuildId, previousBuildId, safePreviousBuild, state } =
     opts;
   const { serviceDestinations, originalSelectors } = opts.plan;
+  const writer = randomUUID();
   const patchFailures: { service: string; stderr: string }[] = [];
   const patchedServices: { service: string; selector: Record<string, string> }[] = [];
   console.log(`  → Switching traffic to previous build...`);
@@ -442,6 +448,7 @@ export async function flipSelectorsToPreviousBuild(opts: {
       "app.kubernetes.io/version": safePreviousBuild,
     };
     const patchResult = await replaceServiceSelector({
+      writer,
       namespace,
       service: svcName,
       original: originalSelector,
@@ -475,6 +482,8 @@ export async function flipSelectorsToPreviousBuild(opts: {
     for (const { service: serviceName, selector: patchedSelector } of patchedServices) {
       const original = originalSelectors.get(serviceName)!;
       const revertResult = await replaceServiceSelector({
+        writer,
+        undo: true,
         namespace,
         service: serviceName,
         original: patchedSelector,
@@ -494,6 +503,12 @@ export async function flipSelectorsToPreviousBuild(opts: {
     let edgeRestored = false;
     let edgeError = "";
     try {
+      // A rejected undo can mean a retry already owns traffic and committed.
+      // Restoring B's edge here would overwrite that retry's routing config.
+      if (revertFailures.length > 0)
+        throw new Error(
+          "Selector recovery could not confirm ownership. Keep the routing tier unchanged and inspect live traffic.",
+        );
       assertSafeBuildId(currentBuildId);
       await revertRoutingServiceToBuild({
         releaseName,

@@ -763,6 +763,26 @@ describe("runRollback — HPA names past the 59-char truncation boundary", () =>
         buildId: CURR,
       });
       if (selectorRead) return selectorRead;
+      if (
+        args[0] === "get" &&
+        args[1] === "hpa" &&
+        args[2] === currNames.hpa &&
+        args.includes("json")
+      ) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            metadata: {
+              name: args[2],
+              uid: "uid",
+              resourceVersion: "9",
+              labels: { "app.kubernetes.io/name": LONG_RELEASE },
+            },
+            spec: { scaleTargetRef: { kind: "Deployment", name: currNames.deployment } },
+          }),
+          stderr: "",
+        };
+      }
       // Everything else (incl. the `get hpa` existence probe → empty → recreate, and
       // the routing deployment read → empty → no routing tier) succeeds vacuously.
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -802,9 +822,9 @@ describe("runRollback — HPA names past the 59-char truncation boundary", () =>
     expect(autoscale?.[1]).toContain(`--name=${prevNames.hpa}`);
     // Scale-down deleted the former-current build's REAL HPA.
     const hpaDelete = vi
-      .mocked(execOrThrow)
-      .mock.calls.find(([, a]) => a[0] === "delete" && a[1] === "hpa");
-    expect(hpaDelete?.[1]).toContain(currNames.hpa);
+      .mocked(execCaptureStdin)
+      .mock.calls.find(([, a]) => a[0] === "delete" && a[1] === "--raw");
+    expect(hpaDelete?.[1][2]).toContain("/horizontalpodautoscalers/" + currNames.hpa);
     // No call anywhere used the invalid 67-char concatenations.
     const allArgs = [
       ...vi.mocked(execCapture).mock.calls,
@@ -889,6 +909,31 @@ describe("runRollback — N70: build-scoped pool topology", () => {
         servicePatches.push({ service: args[2]!, body: args[args.length - 1]! });
         return { exitCode: 0, stdout: "", stderr: "" };
       }
+      if (
+        args[0] === "get" &&
+        args[1] === "hpa" &&
+        args[2] === poolResourceNames(RELEASE, "api", "buildn").hpa &&
+        args.includes("json")
+      ) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            metadata: {
+              name: args[2],
+              uid: "uid",
+              resourceVersion: "9",
+              labels: { "app.kubernetes.io/name": RELEASE },
+            },
+            spec: {
+              scaleTargetRef: {
+                kind: "Deployment",
+                name: poolResourceNames(RELEASE, "api", "buildn").deployment,
+              },
+            },
+          }),
+          stderr: "",
+        };
+      }
       // No routing tier; no target HPA; live-capacity reads intentionally fall back to the
       // configured floor. None of those absences makes the topology ambiguous.
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -911,15 +956,28 @@ describe("runRollback — N70: build-scoped pool topology", () => {
           "app.kubernetes.io/version": "buildm",
         }),
       },
+      {
+        op: "add",
+        path: "/metadata/annotations/adapter-k8s.io~1selector-writer",
+        value: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      },
     ]);
     const mutatingArgs = vi.mocked(execOrThrow).mock.calls.map(([, args]) => args.join(" "));
     expect(mutatingArgs.some((args) => args.includes("deployment/rel-legacy-buildm"))).toBe(true);
     expect(
-      mutatingArgs.some(
-        (args) => args.includes("deployment/rel-api-buildn") && args.includes("--replicas=0"),
-      ),
+      vi
+        .mocked(execCapture)
+        .mock.calls.some(
+          ([, args]) => args.includes("deployment/rel-api-buildn") && args.includes("--replicas=0"),
+        ),
     ).toBe(true);
-    expect(mutatingArgs.some((args) => args.includes("delete hpa rel-api-buildn-hpa"))).toBe(true);
+    expect(
+      vi
+        .mocked(execCaptureStdin)
+        .mock.calls.some(([, args]) =>
+          args[2]?.endsWith("/horizontalpodautoscalers/rel-api-buildn-hpa"),
+        ),
+    ).toBe(true);
     expect(vi.mocked(writeState)).toHaveBeenCalledWith(
       PROJECT,
       {
@@ -1007,6 +1065,11 @@ describe("runRollback — N70: build-scoped pool topology", () => {
           "app.kubernetes.io/version": "buildm",
           "example.com/operator-selector": "preserve-me",
         },
+      },
+      {
+        op: "test",
+        path: "/metadata/annotations/adapter-k8s.io~1selector-writer",
+        value: JSON.parse(servicePatches[0]!.body)[2].value,
       },
     ]);
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();
@@ -1507,6 +1570,11 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
         path: "/spec/selector",
         value: expect.objectContaining({ "app.kubernetes.io/version": "buildm" }),
       },
+      {
+        op: "add",
+        path: "/metadata/annotations/adapter-k8s.io~1selector-writer",
+        value: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      },
     ]);
     const restoredSelectorPatch = JSON.parse(calls[svcRestoreIdx]![1].at(-1)!);
     expect(restoredSelectorPatch).toEqual([
@@ -1519,6 +1587,11 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
         op: "replace",
         path: "/spec/selector",
         value: expect.objectContaining({ "app.kubernetes.io/version": "buildn" }),
+      },
+      {
+        op: "test",
+        path: "/metadata/annotations/adapter-k8s.io~1selector-writer",
+        value: forwardSelectorPatch[2].value,
       },
     ]);
     // ...and only AFTER that was the edge rolled forward to the current build's image.

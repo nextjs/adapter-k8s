@@ -375,7 +375,6 @@ function happyCluster(
     outgoingHpaPresent?: boolean;
     outgoingHpaProbeFails?: boolean;
     outgoingHpaMetadataPatchFails?: boolean;
-    outgoingHpaDeleteFails?: boolean;
     outgoingHpaForeignTarget?: string;
     outgoingHpaRelease?: string;
     outgoingHpaDeployment?: string;
@@ -694,13 +693,6 @@ function happyCluster(
           return ok();
         }
       }
-      if (args.includes("delete")) {
-        events.push(`delete-hpa:${hpaName}`);
-        if (overrides.outgoingHpaDeleteFails) {
-          return { exitCode: 1, stdout: "", stderr: "hpa deletion denied" };
-        }
-        return ok("");
-      }
       // N67: the new build's HPA — read (min|max), raised for the warm-up, restored after.
       // MUST come before the generic `patch` branch below, which assumes a Service.
       if (args.includes("patch")) {
@@ -857,7 +849,11 @@ describe("runDeploy — orchestration", () => {
       if (args.includes("get-credentials")) events.push("get-credentials");
       return { exitCode: 0, stdout: "", stderr: "" };
     }) as never);
-    vi.mocked(execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
+    vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "delete" && args[1] === "--raw")
+        events.push(`delete-hpa:${args[2]?.split("/").at(-1)}`);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
     vi.mocked(readState).mockResolvedValue({
       buildId: "buildm",
       previousBuildId: "buildm0",
@@ -1133,9 +1129,14 @@ describe("runDeploy — orchestration", () => {
   });
 
   it("leaves the rollback Deployment running when its outgoing HPA cannot be deleted", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      happyCluster(events, { outgoingHpaDeleteFails: true }) as never,
-    );
+    vi.mocked(execCapture).mockImplementation(happyCluster(events) as never);
+    vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "delete" && args[1] === "--raw") {
+        events.push(`delete-hpa:${args[2]?.split("/").at(-1)}`);
+        return { exitCode: 1, stdout: "", stderr: "hpa deletion denied" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
 
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
 
@@ -1365,7 +1366,11 @@ describe("runDeploy — guards and teardown", () => {
     events = [];
     setupFs();
     vi.mocked(execOrThrow).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
-    vi.mocked(execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
+    vi.mocked(execCaptureStdin).mockImplementation(async (_, args) => ({
+      exitCode: 0,
+      stdout: args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : "",
+      stderr: "",
+    }));
     vi.mocked(readState).mockResolvedValue({
       buildId: "buildm",
       previousBuildId: "buildm0",
@@ -1600,6 +1605,10 @@ describe("runDeploy — guards and teardown", () => {
             stderr: 'Error from server (NotFound): namespaces "prod" not found',
           };
         }
+        if (object.metadata.name === "rel-cache-operation") {
+          events.push("lock-cache");
+          return { exitCode: 0, stdout: "op-uid", stderr: "" };
+        }
         events.push("claim-cache");
       }
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -1608,7 +1617,8 @@ describe("runDeploy — guards and teardown", () => {
       runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true }),
     ).resolves.toBeUndefined();
     expect(events.indexOf("get-credentials")).toBeLessThan(events.indexOf("create-namespace"));
-    expect(events.indexOf("create-namespace")).toBeLessThan(events.indexOf("claim-cache"));
+    expect(events.indexOf("create-namespace")).toBeLessThan(events.indexOf("lock-cache"));
+    expect(events.indexOf("lock-cache")).toBeLessThan(events.indexOf("claim-cache"));
     expect(events.indexOf("claim-cache")).toBeLessThan(events.indexOf("provision-cache"));
     expect(events.indexOf("provision-cache")).toBeLessThan(events.indexOf("helm"));
   });
@@ -1792,8 +1802,8 @@ describe("runDeploy — guards and teardown", () => {
     // Guard the fixture's premise: this IS the divergent long-name case.
     expect(`${prevNames.deployment}-hpa`).not.toBe(prevNames.hpa);
     const hpaDeletes = vi
-      .mocked(execCapture)
-      .mock.calls.filter(([, a]) => a.includes("delete") && a.includes("hpa"))
+      .mocked(execCaptureStdin)
+      .mock.calls.filter(([, a]) => a.includes("delete") && a.includes("--raw"))
       .map(([, a]) => a as string[]);
     // The delete targeted the name renderHPA stamped — cross-checked against the
     // actual template output, not just the helper.
@@ -1803,7 +1813,7 @@ describe("runDeploy — guards and teardown", () => {
       releaseName: longRelease,
     }).match(/^\s*name: (\S+)/m)![1];
     expect(prevNames.hpa).toBe(renderedHpaName);
-    expect(hpaDeletes.some((a) => a.includes(prevNames.hpa))).toBe(true);
+    expect(hpaDeletes.some((a) => a[2]?.endsWith("/" + prevNames.hpa))).toBe(true);
     // No call anywhere used the invalid 67-char concatenation.
     const allArgs = vi.mocked(execCapture).mock.calls.flatMap(([, a]) => a as string[]);
     expect(allArgs).not.toContain(`${prevNames.deployment}-hpa`);
@@ -1936,6 +1946,7 @@ describe("runDeploy — guards and teardown", () => {
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
 
     expect(vi.mocked(provisionMemorystore)).toHaveBeenCalledWith({
+      setWritePending: expect.any(Function),
       projectId: "my-project",
       region: "europe-west1",
       releaseName: RELEASE,
@@ -2251,7 +2262,11 @@ describe("runDeploy — guards and teardown", () => {
       ) {
         return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : "",
+        stderr: "",
+      };
     }) as never);
 
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
@@ -3107,16 +3122,20 @@ describe("runDeploy — N32: stale *-prev-*.yaml never survives into another dep
 // `helm.sh/resource-policy: keep`, so deploy owns both ends of their lifecycle: the legacy
 // stable-named Secret must survive the first upgrade under the new scheme (the outgoing build's
 // pods reference it BY NAME and cannot start without it — that is the rollback target), and the
-// kept Secrets must be pruned once nothing references them.
+// only an unreferenced Secret belonging to the displaced build can be safely pruned.
+// A different build could be mid-install and have no Deployment yet.
 describe("runDeploy — N87: per-build internal dispatch Secret lifecycle", () => {
   let events: string[];
   const LEGACY = legacyInternalSecretName(RELEASE);
   const CURRENT_SECRET = internalSecretName(RELEASE, "buildn");
   const PREVIOUS_SECRET = internalSecretName(RELEASE, "buildm");
-  const STALE_SECRET = internalSecretName(RELEASE, "oldx");
+  const STALE_SECRET = internalSecretName(RELEASE, "buildm0");
+  const INSTALLING_SECRET = internalSecretName(RELEASE, "build-next");
   /** Delete events for INTERNAL secrets only — the cache Secret cleanup shares the shape. */
   const internalDeletes = new Set(
-    [LEGACY, CURRENT_SECRET, PREVIOUS_SECRET, STALE_SECRET].map((n) => `delete-secret:${n}`),
+    [LEGACY, CURRENT_SECRET, PREVIOUS_SECRET, STALE_SECRET, INSTALLING_SECRET].map(
+      (n) => `delete-secret:${n}`,
+    ),
   );
 
   beforeEach(() => {
@@ -3175,10 +3194,16 @@ describe("runDeploy — N87: per-build internal dispatch Secret lifecycle", () =
     expect(events).not.toContain("helm");
   });
 
-  it("prunes only the internal Secrets no Deployment references any more", async () => {
+  it("prunes only the displaced build’s unreferenced internal Secret", async () => {
     vi.mocked(execCapture).mockImplementation(
       happyCluster(events, {
-        internalSecretsInCluster: [CURRENT_SECRET, PREVIOUS_SECRET, STALE_SECRET, LEGACY],
+        internalSecretsInCluster: [
+          CURRENT_SECRET,
+          PREVIOUS_SECRET,
+          STALE_SECRET,
+          LEGACY,
+          INSTALLING_SECRET,
+        ],
         // The legacy one is still referenced here — a pre-N87 rollback target's pods resolve
         // it, so it must survive exactly as long as they do.
         referencedSecrets: [CURRENT_SECRET, PREVIOUS_SECRET, LEGACY],
@@ -3188,12 +3213,13 @@ describe("runDeploy — N87: per-build internal dispatch Secret lifecycle", () =
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
 
     expect(events).toContain(`delete-secret:${STALE_SECRET}`);
+    expect(events).not.toContain(`delete-secret:${INSTALLING_SECRET}`);
     expect(events).not.toContain(`delete-secret:${CURRENT_SECRET}`);
     expect(events).not.toContain(`delete-secret:${PREVIOUS_SECRET}`);
     expect(events).not.toContain(`delete-secret:${LEGACY}`);
   });
 
-  it("prunes the legacy Secret once nothing references it", async () => {
+  it("keeps the unversioned legacy Secret even with no references in the snapshot", async () => {
     vi.mocked(execCapture).mockImplementation(
       happyCluster(events, {
         internalSecretsInCluster: [CURRENT_SECRET, PREVIOUS_SECRET, LEGACY],
@@ -3203,7 +3229,7 @@ describe("runDeploy — N87: per-build internal dispatch Secret lifecycle", () =
 
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
 
-    expect(events).toContain(`delete-secret:${LEGACY}`);
+    expect(events).not.toContain(`delete-secret:${LEGACY}`);
     // Belt and braces: this deploy's own Secret and the retained rollback target's are
     // referenced by definition, whatever the cluster listing says.
     expect(events).not.toContain(`delete-secret:${CURRENT_SECRET}`);
@@ -3216,7 +3242,13 @@ describe("runDeploy — N87: per-build internal dispatch Secret lifecycle", () =
       // unusable reference set skips the sweep entirely (it only leaks 64-byte Secrets).
       vi.mocked(execCapture).mockImplementation(
         happyCluster(events, {
-          internalSecretsInCluster: [CURRENT_SECRET, PREVIOUS_SECRET, STALE_SECRET, LEGACY],
+          internalSecretsInCluster: [
+            CURRENT_SECRET,
+            PREVIOUS_SECRET,
+            STALE_SECRET,
+            LEGACY,
+            INSTALLING_SECRET,
+          ],
           referencedSecrets,
         }) as never,
       );

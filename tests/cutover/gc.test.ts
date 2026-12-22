@@ -7,7 +7,7 @@ vi.mock("../../src/cli/stable-pool-resources.js", () => ({
   cleanupRetainedStablePoolResources: vi.fn(async () => ({ deleted: [], failures: [] })),
 }));
 
-import { execCapture } from "../../src/cli/exec.js";
+import { execCapture, execCaptureStdin } from "../../src/cli/exec.js";
 import { gcSupersededResources, scaleDownPreviousBuild } from "../../src/cutover/gc.js";
 import {
   protectRetentionBuild,
@@ -307,6 +307,15 @@ describe("scaleDownPreviousBuild rollback-target fencing (cutover-lifecycle.tla.
     let replicas = 2;
     let hasHpa = true;
     const deployment = ownedDeployment("rel", "ssr", "build-a");
+    vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args, stdin) => {
+      expect(args[2]).toBe(
+        "/apis/autoscaling/v2/namespaces/default/horizontalpodautoscalers/rel-ssr-build-a-hpa",
+      );
+      expect(JSON.parse(stdin).preconditions).toEqual({ uid: "hpa", resourceVersion: "10" });
+      steps.take("deployDeleteHpaA");
+      hasHpa = false;
+      return ok();
+    });
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "deployment") {
         const snapshot = ok(
@@ -323,7 +332,7 @@ describe("scaleDownPreviousBuild rollback-target fencing (cutover-lifecycle.tla.
       if (args[0] === "get" && args[1] === "hpa")
         return ok(
           JSON.stringify({
-            metadata: { ...deployment.metadata, name: args[2] },
+            metadata: { ...deployment.metadata, name: args[2], uid: "hpa", resourceVersion: "10" },
             spec: {
               scaleTargetRef: {
                 apiVersion: "apps/v1",
@@ -333,11 +342,6 @@ describe("scaleDownPreviousBuild rollback-target fencing (cutover-lifecycle.tla.
             },
           }),
         );
-      if (args[0] === "delete" && args[1] === "hpa") {
-        steps.take("deployDeleteHpaA");
-        hasHpa = false;
-        return ok();
-      }
       if (args[0] === "patch" && args[1] === "deployment") {
         steps.take("rollbackProtectA");
         expect(args[2]).toBe(deployment.metadata.name);

@@ -18,6 +18,7 @@ const annotations = {
   }),
 };
 const opts = {
+  writer: "attempt-1",
   namespace: "default",
   service: "app-web",
   original,
@@ -36,6 +37,7 @@ const newPod = {
 let selector: Record<string, string>;
 let serviceUid: string | undefined;
 let serviceRv: number | undefined;
+let writer: string | undefined;
 let fenceAnnotation: string | undefined;
 let patches: Record<string, string>[];
 let fencePatches: unknown[];
@@ -65,6 +67,7 @@ function applyServiceJsonPatch(patch: { op: string; path: string; value?: unknow
   let nextSelector = selector;
   let nextRecovery = recovery;
   let nextFence = fenceAnnotation;
+  let nextWriter = writer;
   for (const op of patch) {
     if (op.path === "/spec/selector") {
       if (op.op === "test") {
@@ -72,6 +75,11 @@ function applyServiceJsonPatch(patch: { op: string; path: string; value?: unknow
       } else if (op.op === "replace") {
         nextSelector = op.value as Record<string, string>;
       }
+      continue;
+    }
+    if (op.path === "/metadata/annotations/adapter-k8s.io~1selector-writer") {
+      if (op.op === "add") nextWriter = op.value as string;
+      else if (op.op === "test" && nextWriter !== op.value) return false;
       continue;
     }
     if (op.path === "/metadata/uid") {
@@ -99,6 +107,7 @@ function applyServiceJsonPatch(patch: { op: string; path: string; value?: unknow
     throw new Error(`Unexpected Service JSON patch path: ${op.path}`);
   }
   selector = nextSelector;
+  writer = nextWriter;
   recovery = nextRecovery;
   fenceAnnotation = nextFence;
   if (serviceRv !== undefined) serviceRv += 1;
@@ -112,6 +121,7 @@ beforeEach(() => {
   serviceUid = "service-uid";
   serviceRv = 1;
   fenceAnnotation = undefined;
+  writer = undefined;
   patches = [];
   fencePatches = [];
   labels = new Map();
@@ -147,6 +157,7 @@ beforeEach(() => {
     }
     if (args[0] === "get" && args[1] === "service") {
       const serviceAnnotations: Record<string, string> = {};
+      if (writer !== undefined) serviceAnnotations["adapter-k8s.io/selector-writer"] = writer;
       if (recovery !== undefined) serviceAnnotations["adapter-k8s.io/backend-warmup"] = recovery;
       if (fenceAnnotation !== undefined)
         serviceAnnotations["adapter-k8s.io/backend-warmup-fence"] = fenceAnnotation;
@@ -215,7 +226,8 @@ beforeEach(() => {
       (failRestore && proposed["app.kubernetes.io/version"] === "old")
     )
       return { exitCode: 1, stdout: "", stderr: "patch failed" };
-    expect(applyServiceJsonPatch(patch)).toBe(true);
+    if (!applyServiceJsonPatch(patch))
+      return { exitCode: 1, stdout: "", stderr: "selector precondition conflict" };
     patches.push(proposed);
     if (loseFinalResponse && proposed["app.kubernetes.io/version"] === "new")
       return { exitCode: 1, stdout: "", stderr: "response lost after applying patch" };
@@ -228,6 +240,35 @@ afterEach(() => {
 });
 
 describe("GKE Service cutover", () => {
+  it("recognizes an adopted selector after losing the reply to a no-op retry", async () => {
+    selector = { ...next };
+    writer = "older-attempt";
+    loseFinalResponse = true;
+    const result = await replaceServiceSelector({ ...opts, annotations: {}, original: next });
+    expect(result.exitCode).toBe(0);
+    expect(writer).toBe(opts.writer);
+  });
+
+  it("does not claim another writer's matching destination on a direct patch failure", async () => {
+    competingSelector = true;
+    writer = "other-attempt";
+    const result = await replaceServiceSelector({ ...opts, annotations: {} });
+    expect(result.uncertain).toBe(true);
+    expect(selector).toEqual(next);
+    expect(writer).toBe("other-attempt");
+  });
+
+  it("rejects stale undo before admitting the old build into NEG overlap", async () => {
+    writer = "later-attempt";
+    const result = await replaceServiceSelector({ ...opts, undo: true });
+    expect(result.exitCode).toBe(1);
+    expect(patches).toHaveLength(0);
+    expect(selector).toEqual(original);
+    expect(recovery).toBeUndefined();
+    expect(writer).toBe("later-attempt");
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
   it("does not invent a backend for GKE's automatic ingress annotation on an internal Service", async () => {
     const result = await replaceServiceSelector({
       ...opts,

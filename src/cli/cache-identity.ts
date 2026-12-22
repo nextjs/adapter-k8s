@@ -153,32 +153,7 @@ export async function claimManagedCacheIdentity(
     data: { projectId: expected.projectId, region: expected.region },
   });
 
-  // The identity must precede paid provisioning, which precedes Helm's --create-namespace.
-  // Attempt ConfigMap creation FIRST so namespace-scoped RBAC (without cluster-level
-  // `create namespaces`) succeeds when the namespace already exists. Bootstrap the namespace
-  // without adopting or changing an existing one ONLY when Kubernetes specifically reports our
-  // validated namespace is NotFound; concurrent creates may race to AlreadyExists.
-  let created = await execCaptureStdin("kubectl", ["create", "-f", "-"], manifest, {
-    timeoutMs: EXEC_TIMEOUTS.kubectl,
-  });
-  const namespaceNotFoundRe = new RegExp(`namespaces?\\s+"${namespace}"\\s+not found`, "i");
-  if (created.exitCode !== 0 && namespaceNotFoundRe.test(created.stderr)) {
-    const namespaceCreated = await execCapture("kubectl", ["create", "namespace", namespace], {
-      timeoutMs: EXEC_TIMEOUTS.kubectl,
-    });
-    if (
-      namespaceCreated.exitCode !== 0 &&
-      !/alreadyexists|already exists/i.test(namespaceCreated.stderr)
-    ) {
-      throw new Error(
-        `Could not create managed-cache namespace ${namespace}: ` +
-          `${sanitizeForTerminal(namespaceCreated.stderr.trim()) || `kubectl exited ${namespaceCreated.exitCode}`}`,
-      );
-    }
-    created = await execCaptureStdin("kubectl", ["create", "-f", "-"], manifest, {
-      timeoutMs: EXEC_TIMEOUTS.kubectl,
-    });
-  }
+  const created = await createCacheConfigMap(namespace, manifest, true);
   if (created.exitCode === 0) return;
   if (!/alreadyexists|already exists/i.test(created.stderr)) {
     throw new Error(
@@ -293,4 +268,107 @@ export async function deleteManagedCacheIdentity(options: {
     ok: false,
     detail: sanitizeForTerminal(result.stderr.trim()) || `kubectl exited ${result.exitCode}`,
   };
+}
+
+async function createCacheConfigMap(namespace: string, manifest: string, bootstrap: boolean) {
+  const create = () =>
+    execCaptureStdin("kubectl", ["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"], manifest, {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    });
+  // The identity must precede paid provisioning, which precedes Helm's --create-namespace.
+  // Attempt ConfigMap creation FIRST so namespace-scoped RBAC (without cluster-level
+  // `create namespaces`) succeeds when the namespace already exists. Bootstrap the namespace
+  // without adopting or changing an existing one ONLY when Kubernetes specifically reports our
+  // validated namespace is NotFound; concurrent creates may race to AlreadyExists.
+  let created = await create();
+  const namespaceNotFoundRe = new RegExp(`namespaces?\\s+"${namespace}"\\s+not found`, "i");
+  if (bootstrap && created.exitCode !== 0 && namespaceNotFoundRe.test(created.stderr)) {
+    const namespaceCreated = await execCapture("kubectl", ["create", "namespace", namespace], {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    });
+    if (
+      namespaceCreated.exitCode !== 0 &&
+      !/alreadyexists|already exists/i.test(namespaceCreated.stderr)
+    ) {
+      throw new Error(
+        `Could not create managed-cache namespace ${namespace}: ` +
+          `${sanitizeForTerminal(namespaceCreated.stderr.trim()) || `kubectl exited ${namespaceCreated.exitCode}`}`,
+      );
+    }
+    created = await create();
+  }
+  return created;
+}
+
+// The identity's UID/RV protects against replacement, but same-region reuse does
+// not change either. Serialize both protocols from before the identity read
+// until the provider operation is settled, even if the identity was absent.
+// A paused writer can outlive any lease. Never steal a stale operation by age.
+export async function withManagedCacheOperation<T>(
+  releaseName: string,
+  namespace: string,
+  operation: "provision" | "cleanup",
+  run: (setWritePending: (pending: boolean) => void) => Promise<T>,
+): Promise<T> {
+  assertSafeReleaseName(releaseName);
+  assertSafeNamespace(namespace);
+  const name = `${releaseName}-cache-operation`;
+  const manifest = JSON.stringify({
+    apiVersion: "v1",
+    kind: "ConfigMap",
+    metadata: {
+      name,
+      namespace,
+      labels: {
+        "app.kubernetes.io/name": releaseName,
+        "app.kubernetes.io/component": "managed-cache-operation",
+        "adapter-k8s.dev/release": releaseName,
+      },
+    },
+    data: { operation },
+  });
+  const created = await createCacheConfigMap(namespace, manifest, operation === "provision");
+  const uid = created.stdout.trim();
+  const recovery =
+    `Check ConfigMap ${namespace}/${name}. Retry after the active operation finishes. ` +
+    "For interrupted operations follow the managed cache recovery procedure in docs/lifecycle.md.";
+  if (created.exitCode !== 0 || !uid) {
+    throw new Error(
+      `Could not acquire managed cache operation. ${recovery} ` +
+        (sanitizeForTerminal(created.stderr.trim()) || "Missing operation UID."),
+    );
+  }
+  let writePending = false;
+  const finish = async () => {
+    if (writePending) {
+      console.warn(`Managed cache write outcome unknown. ${recovery}`);
+      return;
+    }
+    const result = await execCaptureStdin(
+      "kubectl",
+      ["delete", "--raw", `/api/v1/namespaces/${namespace}/configmaps/${name}`, "-f", "-"],
+      JSON.stringify({ apiVersion: "v1", kind: "DeleteOptions", preconditions: { uid } }),
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Could not release managed cache operation. ${recovery} ` +
+          sanitizeForTerminal(result.stderr.trim()),
+      );
+    }
+  };
+  let value: T;
+  try {
+    value = await run((pending) => {
+      writePending = pending;
+    });
+  } catch (error) {
+    // If unlock also fails, keep the original provisioning failure visible.
+    await finish().catch(() =>
+      console.warn(`Could not release managed cache operation. ${recovery}`),
+    );
+    throw error;
+  }
+  await finish();
+  return value;
 }

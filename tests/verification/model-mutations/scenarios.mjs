@@ -1,5 +1,54 @@
 // Each supported invariant has a saved TLC schedule for offline Vitest runs.
 export const scenarios = {
+  "gc-secret": {
+    invariant: "newDeploymentKeepsSecret",
+    file: "tests/cutover/stateful-cutover.properties.test.ts",
+    mutation: ["restrictToDisplaced = true", "restrictToDisplaced = false"],
+    steps: ["readReferences", "installC", "listSecrets", "prune"],
+  },
+  "selector-undo": {
+    invariant: "activeSelectorsHaveCapacity",
+    file: "tests/cutover/stateful-cutover.properties.test.ts",
+    mutation: ["oneA && !adopted", "oneA"],
+    steps: [
+      "switchFirstPool",
+      "secondPatchFailsAndUndoSent",
+      "retrySnapshotsMixedSelectors",
+      "retryAdoptsFirstPool",
+      "retrySwitchesSecondPool",
+      "retryCommitsAndScalesDown",
+      "delayedUndo",
+    ],
+  },
+  "rollback-hpa": {
+    invariant: "servingTargetHasAutoscaler",
+    file: "tests/cutover/stateful-cutover.properties.test.ts",
+    mutation: ['const policy: string = "guarded";', 'const policy: string = "current";'],
+    steps: [
+      "readOwnedHpa",
+      "sendDeleteAfterStateCheck",
+      "protectAndWakeA",
+      "lookupAutoscaler",
+      "applyDelete",
+      "widenAutoscaler",
+      "switchToA",
+    ],
+  },
+  "claim-reuse": {
+    invariant: "singlePaidRegion",
+    file: "tests/cli/managed-cache-lifecycle.properties.test.ts",
+    mutation: ['const policy: string = "exclusive";', 'const policy: string = "current";'],
+    steps: [
+      "readClaimForCleanup",
+      "observeProviderAbsent",
+      "reuseSameClaim",
+      "deleteObservedClaim",
+      "describeBeforeCreate",
+      "submitCreate",
+      "createR1",
+      "claimAndCreateR2",
+    ],
+  },
   "managed-cache-snapshot": {
     invariant: "preserveClaimAfterAbsence",
     file: "tests/cli/managed-cache-lifecycle.properties.test.ts",

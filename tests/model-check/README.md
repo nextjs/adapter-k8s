@@ -33,3 +33,13 @@ disposable copies and replay them through Vitest. To replay a supported TLC log
 directly, run `npm run test:model:replay -- /path/to/trace.log`. The
 [replay guide](../verification/model-mutations/README.md) describes the
 supported invariants and which effects run through the CLI, pool server and cache handler.
+
+Additional overlap models cover same-coordinate cache claim reuse and interrupted
+provider writes (claim-reuse), delayed HPA deletion during rollback (rollback-hpa),
+retry adoption followed by delayed selector undo and routing recovery (selector-undo),
+and new Secret installation after a GC reference snapshot (gc-secret).
+
+These models split API reads and writes that the larger lifecycle model groups
+into one action. The cache model requires operator-confirmed resolution after an
+ambiguous cloud write. It does not establish liveness or safety with older CLIs
+that do not participate in the operation lock.

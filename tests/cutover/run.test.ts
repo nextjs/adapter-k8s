@@ -140,6 +140,7 @@ interface ClusterOverrides {
   routeExtJobFails?: boolean;
   servicePatchFailsFor?: string;
   serviceVersion?: string;
+  serviceWriter?: string;
   /** Names the emit-metadata ConfigMap listing reports (job-mode GC sweep). */
   emitMetaConfigMaps?: string[];
   /** Deployment objects returned to the post-cutover ownership-aware GC sweep. */
@@ -227,6 +228,7 @@ function cluster(overrides: ClusterOverrides = {}) {
             metadata: {
               name: hpaName,
               uid: `uid-${hpaName}`,
+              resourceVersion: "33",
               labels: {
                 "adapter-k8s.dev/release": RELEASE,
                 "app.kubernetes.io/name": RELEASE,
@@ -271,7 +273,10 @@ function cluster(overrides: ClusterOverrides = {}) {
     if (args[0] === "get" && args[1] === "service") {
       return ok(
         JSON.stringify({
-          metadata: { name: args[2] },
+          metadata: {
+            name: args[2],
+            annotations: { "adapter-k8s.io/selector-writer": overrides.serviceWriter },
+          },
           spec: {
             selector: {
               "app.kubernetes.io/name": RELEASE,
@@ -391,6 +396,11 @@ function poolHealthCheckPolicy(name: string, serviceName: string, pool: string, 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(execOrThrow).mockReset();
+  vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args) => {
+    if (args[0] === "delete" && args[1] === "--raw")
+      events.push(`delete-hpa:${args[2]?.split("/").at(-1)}`);
+    return { exitCode: 0, stdout: "", stderr: "" };
+  });
   events = [];
   deps = {
     restoreEdgeToPreviousBuild: vi.fn(async () => ({
@@ -597,6 +607,11 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
         op: "replace",
         path: "/spec/selector",
         value: expect.objectContaining({ "app.kubernetes.io/version": newBuild }),
+      },
+      {
+        op: "add",
+        path: "/metadata/annotations/adapter-k8s.io~1selector-writer",
+        value: expect.stringMatching(/^[0-9a-f-]{36}$/),
       },
     ]);
   });
@@ -1062,10 +1077,11 @@ describe("default cleanup fencing", () => {
   });
 
   it("rechecks the generation between HPA removal and scale even if the pair is restored", async () => {
-    const base = cluster();
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      const result = await base(cmd, args);
-      if (args[0] === "delete" && args[1] === "hpa")
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    const base = vi.mocked(execCaptureStdin).getMockImplementation()!;
+    vi.mocked(execCaptureStdin).mockImplementation(async (cmd, args, stdin) => {
+      const result = await base(cmd, args, stdin);
+      if (args[0] === "delete" && args[1] === "--raw")
         vi.mocked(readState).mockResolvedValue({
           buildId: BUILD,
           previousBuildId: PREV,
@@ -1661,11 +1677,13 @@ describe("jobMain — the poison pill", () => {
     "handles a lost service patch response with successful readback = %s",
     async (readable) => {
       let applied = false;
+      let writer = "";
       const base = cluster();
       vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
         if (args[1] === "service") {
           if (args[0] === "patch") {
             applied = true;
+            writer = JSON.parse(args.at(-1)!)[2].value;
             return { exitCode: 1, stdout: "", stderr: "timed out waiting for kubectl" };
           }
           if (args[0] === "get" && args.includes("--ignore-not-found"))
@@ -1673,7 +1691,7 @@ describe("jobMain — the poison pill", () => {
           if (args[0] === "get" && applied)
             return !readable
               ? { exitCode: 1, stdout: "", stderr: "timeout" }
-              : cluster({ serviceVersion: BUILD })(cmd, args);
+              : cluster({ serviceVersion: BUILD, serviceWriter: writer })(cmd, args);
         }
         return base(cmd, args);
       });
@@ -1990,7 +2008,9 @@ describe("retained build promotion", () => {
       data: { "index.json": JSON.stringify(before) },
     };
     const publications: any[] = [];
-    vi.mocked(execCaptureStdin).mockImplementation(async (_command, _args, input) => {
+    const cleanup = vi.mocked(execCaptureStdin).getMockImplementation()!;
+    vi.mocked(execCaptureStdin).mockImplementation(async (command, args, input) => {
+      if (args[0] === "delete") return cleanup(command, args, input);
       index = JSON.parse(input);
       index.metadata.resourceVersion = String(Number(index.metadata.resourceVersion) + 1);
       publications.push(JSON.parse(index.data["index.json"]));

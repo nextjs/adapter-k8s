@@ -21,6 +21,7 @@ vi.mock("../../src/cli/exec.js", async (importOriginal) => {
 
 import {
   claimManagedCacheIdentity,
+  withManagedCacheOperation,
   managedCacheIdentityName,
   readManagedCacheIdentity,
 } from "../../src/cli/cache-identity.js";
@@ -73,6 +74,7 @@ interface LifecycleWorld {
   tmpDir: string;
   infraPath: string;
   claim: SimulatedClaim | null;
+  operationUid: string | null;
   nextUid: number;
   nextRv: number;
   cloud: Map<string, SimulatedCloudInstance>;
@@ -116,6 +118,7 @@ function createWorld(): LifecycleWorld {
     tmpDir,
     infraPath,
     claim: null,
+    operationUid: null,
     nextUid: 1,
     nextRv: 1,
     cloud: new Map(),
@@ -294,6 +297,26 @@ function installWorldMocks(world: LifecycleWorld): void {
 
   vi.mocked(execCaptureStdin).mockImplementation(
     async (cmd, args, stdin): Promise<ExecCaptureResult> => {
+      const operationName = RELEASE + "-cache-operation";
+      if (
+        cmd === "kubectl" &&
+        args[0] === "create" &&
+        JSON.parse(stdin).metadata.name === operationName
+      ) {
+        if (world.operationUid) return { exitCode: 1, stdout: "", stderr: "AlreadyExists" };
+        world.operationUid = "op-" + world.nextUid++;
+        return { exitCode: 0, stdout: world.operationUid, stderr: "" };
+      }
+      if (
+        cmd === "kubectl" &&
+        args[0] === "delete" &&
+        args[2] === "/api/v1/namespaces/" + NAMESPACE + "/configmaps/" + operationName
+      ) {
+        if (JSON.parse(stdin).preconditions.uid !== world.operationUid)
+          return { exitCode: 1, stdout: "", stderr: "Conflict" };
+        world.operationUid = null;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
       if (cmd === "kubectl" && args[0] === "create" && args[1] === "-f") {
         if (world.claim) {
           return {
@@ -571,6 +594,10 @@ class CleanupCmd implements fc.AsyncCommand<Model, LifecycleWorld> {
 
     if (cloudExistedBefore && this.cloudDeleteFails) {
       expect(result.status).toBe("cloud-delete-failed");
+      // The simulated timeout resolves without deleting the instance. Model
+      // operator recovery after verifying provider quiescence before retry.
+      expect(world.operationUid).not.toBeNull();
+      world.operationUid = null;
       // Local coordinates MUST remain intact for retry.
       expect(readLocalInfra(world.infraPath).cacheRegion).toBe(coord.region);
     } else if (
@@ -633,6 +660,98 @@ describe("managed-cache lifecycle stateful properties", () => {
       const dir = createdDirs.pop()!;
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  const provision = (coord: CacheCoord) =>
+    withManagedCacheOperation(RELEASE, NAMESPACE, "provision", async (setWritePending) => {
+      await claimManagedCacheIdentity(RELEASE, NAMESPACE, coord);
+      return provisionMemorystore({
+        ...coord,
+        releaseName: RELEASE,
+        clusterName: CLUSTER,
+        namespace: NAMESPACE,
+        auth: true,
+        setWritePending,
+        log: () => {},
+      });
+    });
+
+  const cleanupR1 = () => {
+    const tenant = {
+      projectId: COORD_A.projectId,
+      clusterName: CLUSTER,
+      namespace: NAMESPACE,
+      releaseName: RELEASE,
+    };
+    return cleanupManagedCache({
+      releaseName: RELEASE,
+      namespace: NAMESPACE,
+      deletion: buildDeleteMemorystoreCommand(RELEASE, COORD_A.region, COORD_A.projectId, tenant),
+      ownership: {
+        ...COORD_A,
+        instanceName: cacheInstanceName(RELEASE, tenant),
+        expectedOwner: cacheOwnerFingerprint(tenant),
+      },
+    });
+  };
+
+  it("TLA replay: claim-reuse serializes same-coordinate retries with cleanup", async () => {
+    const steps = replaySteps("claim-reuse");
+    const world = createWorld();
+    createdDirs.push(world.tmpDir);
+    // Simulate a retry after the provider is gone but the old claim remains.
+    await claimManagedCacheIdentity(RELEASE, NAMESPACE, COORD_A);
+    const prior = world.claim;
+    const capture = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args, opts) => {
+      const reply = await capture(cmd, args, opts);
+      if (cmd === "gcloud" && args[2] === "describe" && steps.peek() === "observeProviderAbsent") {
+        steps.take("observeProviderAbsent");
+        expect(reply.stderr).toContain("NOT_FOUND");
+        steps.take("reuseSameClaim");
+        await expect(provision(COORD_A)).rejects.toThrow(/AlreadyExists/);
+        expect(world.claim).toEqual(prior);
+        expect(world.cloud.size).toBe(0);
+      }
+      return reply;
+    });
+    steps.take("readClaimForCleanup");
+    const cleanup = await cleanupR1();
+    steps.take("deleteObservedClaim");
+    expect(cleanup.status).toBe("cleared");
+    expect(world.claim).toBeNull();
+    // The rejected operation must restart at claim acquisition. It cannot
+    // resume with the stale claim after the cleanup has completed.
+    steps.take("describeBeforeCreate");
+    steps.take("submitCreate");
+    await provision(COORD_A);
+    steps.take("createR1");
+    expect(world.claim?.uid).not.toBe(prior?.uid);
+    steps.take("claimAndCreateR2");
+    await expect(provision({ ...COORD_A, region: COORD_B.region })).rejects.toThrow(
+      /already claims/,
+    );
+    expect([...world.cloud.values()].map((v) => v.region)).toEqual([COORD_A.region]);
+    expect(world.operationUid).toBeNull();
+    steps.done();
+  });
+
+  it("blocks cleanup during a create and after an ambiguous provider timeout", async () => {
+    const world = createWorld();
+    createdDirs.push(world.tmpDir);
+    const capture = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args, opts) => {
+      if (cmd === "gcloud" && args[2] === "create") {
+        expect((await cleanupR1()).status).toBe("cloud-delete-failed");
+        return { exitCode: 124, timedOut: true, stdout: "", stderr: "timed out" };
+      }
+      return capture(cmd, args, opts);
+    });
+    await expect(provision(COORD_A)).rejects.toThrow(/timed out/);
+    expect(world.operationUid).not.toBeNull();
+    expect((await cleanupR1()).status).toBe("cloud-delete-failed");
+    await expect(provision(COORD_B)).rejects.toThrow(/AlreadyExists/);
+    expect(world.claim).toMatchObject(COORD_A);
   });
 
   for (const name of ["managed-cache-snapshot", "managed-cache"] as const) {

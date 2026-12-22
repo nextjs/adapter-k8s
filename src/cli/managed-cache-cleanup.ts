@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import {
   deleteManagedCacheIdentity,
   readManagedCacheIdentity,
+  withManagedCacheOperation,
   type ManagedCacheIdentity,
 } from "./cache-identity.js";
 import { isAlreadyGoneError } from "./deletion-outcome.js";
@@ -41,7 +42,7 @@ export type ManagedCacheCleanupResult =
  * coordination claim is gone. Repeating this sequence is safe because provider absence counts as
  * a confirmed cloud deletion.
  */
-export async function cleanupManagedCache(options: {
+interface CleanupOptions {
   releaseName: string;
   namespace: string;
   deletion: ManagedCacheDeleteCommand;
@@ -58,7 +59,30 @@ export async function cleanupManagedCache(options: {
   };
   infrastructure?: ManagedCacheInfrastructureState;
   infrastructurePath?: string;
-}): Promise<ManagedCacheCleanupResult> {
+}
+
+export async function cleanupManagedCache(
+  options: CleanupOptions,
+): Promise<ManagedCacheCleanupResult> {
+  try {
+    return await withManagedCacheOperation(
+      options.releaseName,
+      options.namespace,
+      "cleanup",
+      (setWritePending) => cleanupUnderLock(options, setWritePending),
+    );
+  } catch (error) {
+    return {
+      status: "cloud-delete-failed",
+      detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
+    };
+  }
+}
+
+async function cleanupUnderLock(
+  options: CleanupOptions,
+  setWritePending: (pending: boolean) => void,
+): Promise<ManagedCacheCleanupResult> {
   // Snapshot before even describing the instance. A NOT_FOUND reply can race a new
   // same-coordinate claim. Reading the claim afterward would authorize deleting it. UID and
   // resourceVersion bind the subsequent preconditioned delete strictly to this claim generation.
@@ -112,6 +136,7 @@ export async function cleanupManagedCache(options: {
   }
 
   if (!cloudAlreadyAbsent) {
+    setWritePending(true);
     const cloudDelete = await execCapture(activeDeletion.command, activeDeletion.args, {
       timeoutMs: EXEC_TIMEOUTS.cloudOperation,
     });
@@ -122,6 +147,7 @@ export async function cleanupManagedCache(options: {
         detail: sanitizeForTerminal(cloudDelete.stderr.trim()) || `exit ${cloudDelete.exitCode}`,
       };
     }
+    setWritePending(false);
   }
 
   if (!claimSnapshot.ok) {

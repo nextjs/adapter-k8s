@@ -4,10 +4,12 @@ import { retentionName } from "../emit/templates/retention.js";
 // verbatim from src/cli/deploy.ts steps 7f/7g; plus rollback's capacity planning
 // (planRollbackCapacity / readLiveCapacity, the N26 "incident-sized capacity" facts Git
 // cannot know) and its post-swap scale-down.
-import { execCapture, execOrThrow, EXEC_TIMEOUTS } from "../cli/exec.js";
+import { execCapture, execCaptureStdin, EXEC_TIMEOUTS } from "../cli/exec.js";
 import { sanitizeForTerminal } from "../cli/terminal.js";
 import {
   ADAPTER_RELEASE_LABEL,
+  assertSafeNamespace,
+  assertSafeKubernetesObjectName,
   poolResourceNames,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
@@ -36,7 +38,6 @@ import {
 } from "../emit/templates/internal-secret.js";
 import { cleanupRetainedStablePoolResources } from "../cli/stable-pool-resources.js";
 import { ROLLBACK_TARGET_GEN_ANNOTATION } from "./retention-expiry.js";
-import type { PoolDeploy } from "./inputs.js";
 
 type VersionedCompanionKind = "service" | "healthcheckpolicy" | "hpa";
 
@@ -341,15 +342,8 @@ export async function scaleDownPreviousBuild(opts: {
         previousBuildId,
       );
       if (!(await opts.stillCurrent())) return;
-      const preHpaFence = await readDeploymentScaleFence(
-        poolPrevName,
-        namespace,
-        opts.expectedGeneration,
-      );
-      if (preHpaFence.fenced) {
-        console.warn(`  ! Skipping stale scale-down of ${poolPrevName}: ${preHpaFence.reason}.`);
-        return;
-      }
+      // Snapshot the HPA *before* reading Deployment protection. Otherwise a rollback
+      // can finish widening between the two reads and we'd delete its fresh version.
       // C-03: read and verify the outgoing HPA's scaleTargetRef and ownership before deleting it,
       // so a same-named foreign HPA targeting another workload is never deleted by cleanup.
       const hpaRead = await execCapture(
@@ -365,6 +359,15 @@ export async function scaleDownPreviousBuild(opts: {
             `undo the standby replica count: ${sanitizeForTerminal(hpaRead.stderr.trim()) || "unknown error"}`,
         );
         continue;
+      }
+      const preHpaFence = await readDeploymentScaleFence(
+        poolPrevName,
+        namespace,
+        opts.expectedGeneration,
+      );
+      if (preHpaFence.fenced) {
+        console.warn(`  ! Skipping stale scale-down of ${poolPrevName}: ${preHpaFence.reason}.`);
+        return;
       }
       if (hpaRead.stdout.trim()) {
         let parsedHpa: unknown = null;
@@ -388,9 +391,32 @@ export async function scaleDownPreviousBuild(opts: {
           );
         } else {
           if (!(await opts.stillCurrent())) return;
-          const hpaDelete = await execCapture(
+          const { uid, resourceVersion } = ownership;
+          if (!uid || !resourceVersion) {
+            scaleDownFailed = true;
+            console.warn(
+              `  ! Missing UID or resourceVersion for ${poolPrevHpa}; skipping scale-down.`,
+            );
+            continue;
+          }
+          // kubectl delete by name has no version check. A rollback may have
+          // renewed this HPA (or recreated it) while the delete was in flight.
+          assertSafeNamespace(namespace);
+          assertSafeKubernetesObjectName(poolPrevHpa);
+          const hpaDelete = await execCaptureStdin(
             "kubectl",
-            ["delete", "hpa", poolPrevHpa, "-n", namespace, "--ignore-not-found"],
+            [
+              "delete",
+              "--raw",
+              `/apis/autoscaling/v2/namespaces/${namespace}/horizontalpodautoscalers/${poolPrevHpa}`,
+              "-f",
+              "-",
+            ],
+            JSON.stringify({
+              apiVersion: "v1",
+              kind: "DeleteOptions",
+              preconditions: { uid, resourceVersion },
+            }),
             { timeoutMs: EXEC_TIMEOUTS.kubectl },
           );
           if (hpaDelete.exitCode !== 0) {
@@ -1082,7 +1108,15 @@ export async function gcSupersededResources(opts: {
     );
     if (internalSecrets.exitCode === 0) {
       for (const secretName of internalSecrets.stdout.trim().split("\n")) {
-        if (!secretName || referencedSecrets.has(secretName)) continue;
+        // A reference snapshot cannot rule out a newer deploy installing its
+        // Secret and workload between our reads. Only the positively displaced
+        // build belongs to this cleanup attempt.
+        if (
+          !displaced ||
+          secretName !== internalSecretName(releaseName, displaced) ||
+          referencedSecrets.has(secretName)
+        )
+          continue;
         console.log(`  → Deleting unreferenced internal dispatch Secret: ${secretName}`);
         await execCapture("kubectl", ["delete", "secret", secretName, "-n", namespace], {
           timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -1203,64 +1237,4 @@ export async function readLiveCapacity(
   }
 
   return { observed, unreadable };
-}
-
-// Rollback step 5 (E5's mirror). State is durable; scale down every former-current
-// Deployment. The HPA must be deleted first (by its template-derived name — see the
-// discovery-loop note in rollback.ts) or the autoscaler immediately rescales the parked
-// build back to minReplicas.
-export async function scaleDownCurrentBuild(opts: {
-  stillCurrent: () => Promise<boolean>;
-  expectedGeneration?: number;
-  namespace: string;
-  currentDeploys: PoolDeploy[];
-  replicas?: number;
-}): Promise<void> {
-  const { namespace, currentDeploys } = opts;
-  for (const currentDeploy of currentDeploys) {
-    console.log(`  → Scaling down current build: ${currentDeploy.name}`);
-    if (!(await opts.stillCurrent())) return;
-    const preHpaFence = await readDeploymentScaleFence(
-      currentDeploy.name,
-      namespace,
-      opts.expectedGeneration,
-    );
-    if (preHpaFence.fenced) {
-      console.warn(
-        `  ! Skipping stale scale-down of ${currentDeploy.name}: ${preHpaFence.reason}.`,
-      );
-      return;
-    }
-    await execOrThrow(
-      "kubectl",
-      ["delete", "hpa", currentDeploy.hpa, "-n", namespace, "--ignore-not-found"],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (!(await opts.stillCurrent())) return;
-    const preScaleFence = await readDeploymentScaleFence(
-      currentDeploy.name,
-      namespace,
-      opts.expectedGeneration,
-    );
-    if (preScaleFence.fenced) {
-      console.warn(
-        `  ! Skipping stale scale-down of ${currentDeploy.name}: ${preScaleFence.reason}.`,
-      );
-      return;
-    }
-    await execOrThrow(
-      "kubectl",
-      [
-        "scale",
-        `deployment/${currentDeploy.name}`,
-        "-n",
-        namespace,
-        `--replicas=${opts.replicas ?? 0}`,
-        ...(preScaleFence.resourceVersion
-          ? [`--resource-version=${preScaleFence.resourceVersion}`]
-          : []),
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-  }
 }

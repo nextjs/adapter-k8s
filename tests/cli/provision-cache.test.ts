@@ -428,6 +428,11 @@ describe("tenant-scoped Memorystore binding and ownership enforcement (CWE-862)"
 
   beforeEach(() => {
     vi.mocked(exec.execCapture).mockReset();
+    vi.mocked(exec.execCaptureStdin)
+      .mockReset()
+      .mockImplementation(async (_, args) =>
+        ok(args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : ""),
+      );
     delete process.env.ADAPTER_K8S_ADOPT_LEGACY_CACHE;
   });
 
@@ -804,11 +809,13 @@ describe("tenant-scoped Memorystore binding and ownership enforcement (CWE-862)"
       }
       return ok();
     });
-    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: "",
-      stderr: "Error from server (Conflict): UID precondition failed",
-    });
+    vi.mocked(exec.execCaptureStdin)
+      .mockResolvedValueOnce(ok("operation-uid"))
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        stdout: "",
+        stderr: "Error from server (Conflict): UID precondition failed",
+      });
 
     const result = await cleanupManagedCache({
       releaseName: TENANT_A.releaseName,
@@ -828,7 +835,7 @@ describe("tenant-scoped Memorystore binding and ownership enforcement (CWE-862)"
     });
 
     expect(result.status).toBe("identity-delete-failed");
-    const stdinCall = vi.mocked(exec.execCaptureStdin).mock.calls[0];
+    const stdinCall = vi.mocked(exec.execCaptureStdin).mock.calls[1];
     expect(stdinCall?.[1]).toEqual([
       "delete",
       "--raw",

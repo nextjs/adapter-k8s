@@ -745,6 +745,11 @@ describe("runDestroy — confirmation gate (L12)", () => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
     mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
     writeFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), JSON.stringify(INFRA));
+    vi.mocked(exec.execCaptureStdin).mockImplementation(async (_, args) => ({
+      exitCode: 0,
+      stdout: args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : "",
+      stderr: "",
+    }));
     vi.clearAllMocks();
     vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
       successfulDestroyCommand(args),
@@ -959,7 +964,11 @@ describe("runDestroy — confirmation gate (L12)", () => {
       ) {
         return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return {
+        exitCode: 0,
+        stdout: args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : "",
+        stderr: "",
+      };
     });
     vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
       throw new Error(`process.exit(${code})`);

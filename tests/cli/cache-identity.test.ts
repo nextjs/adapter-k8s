@@ -5,6 +5,7 @@ vi.mock("../../src/cli/exec.js");
 import * as exec from "../../src/cli/exec.js";
 import {
   claimManagedCacheIdentity,
+  withManagedCacheOperation,
   deleteManagedCacheIdentity,
   managedCacheIdentityName,
   readManagedCacheIdentity,
@@ -36,6 +37,31 @@ describe("managed cache identity coordination", () => {
     vi.mocked(exec.execCaptureStdin).mockReset();
   });
 
+  it("fails closed when the operation ConfigMap create returned no UID", async () => {
+    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce(ok());
+    const run = vi.fn();
+    await expect(withManagedCacheOperation("my-app", "apps", "provision", run)).rejects.toThrow(
+      /Missing operation UID/,
+    );
+    expect(run).not.toHaveBeenCalled();
+    expect(exec.execCaptureStdin).toHaveBeenCalledTimes(1);
+  });
+
+  it("cannot release a replacement operation after a concurrent recovery", async () => {
+    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce(ok("old-uid")).mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: "Conflict",
+    });
+    await expect(
+      withManagedCacheOperation("my-app", "apps", "cleanup", async () => {}),
+    ).rejects.toThrow(/Conflict/);
+    const calls = vi.mocked(exec.execCaptureStdin).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.[1]).toContain("/api/v1/namespaces/apps/configmaps/my-app-cache-operation");
+    expect(JSON.parse(calls[1]![2]).preconditions).toEqual({ uid: "old-uid" });
+  });
+
   it("uses a release-scoped Kubernetes name", () => {
     expect(managedCacheIdentityName("my-app")).toBe("my-app-cache-identity");
     expect(managedCacheIdentityName("a".repeat(40))).toHaveLength(55);
@@ -54,7 +80,7 @@ describe("managed cache identity coordination", () => {
     // namespace already exists.
     expect(exec.execCapture).toHaveBeenCalledTimes(1);
     const create = vi.mocked(exec.execCaptureStdin).mock.calls[0];
-    expect(create?.[1]).toEqual(["create", "-f", "-"]);
+    expect(create?.[1]).toEqual(["create", "-f", "-", "-o", "jsonpath={.metadata.uid}"]);
     expect(JSON.parse(create?.[2] ?? "{}")).toMatchObject({
       metadata: {
         name: "my-app-cache-identity",

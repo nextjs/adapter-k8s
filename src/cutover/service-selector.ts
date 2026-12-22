@@ -21,6 +21,8 @@ const COMPONENT = "app.kubernetes.io/component";
 const WARMUP_MS = 300_000;
 const STABLE_MS = 30_000;
 const RECOVERY_PATH = "/metadata/annotations/adapter-k8s.io~1backend-warmup";
+const WRITER = "adapter-k8s.io/selector-writer";
+const WRITER_PATH = "/metadata/annotations/adapter-k8s.io~1selector-writer";
 const FENCE_PATH = "/metadata/annotations/adapter-k8s.io~1backend-warmup-fence";
 
 export interface WarmupResume {
@@ -144,6 +146,8 @@ export async function replaceServiceSelector(opts: {
   annotations?: Record<string, string> | undefined;
   projectId?: string | undefined;
   resume?: WarmupResume | undefined;
+  writer: string;
+  undo?: boolean;
   confirmRouting?: (() => Promise<void>) | undefined;
   confirmState?: (() => Promise<void>) | undefined;
 }): Promise<ExecCaptureResult & { uncertain?: boolean }> {
@@ -157,6 +161,9 @@ export async function replaceServiceSelector(opts: {
   if (blocked) return { exitCode: 1, stdout: "", stderr: blocked };
   labelSelector(original);
   labelSelector(next);
+  // Helm annotates the active Services. Stamp even an A → A retry so a
+  // delayed undo from the previous attempt cannot route to a scaled-down B.
+  const ownership = { op: opts.undo ? "test" : "add", path: WRITER_PATH, value: opts.writer };
   const switchDirectly = async () => {
     try {
       await opts.confirmRouting?.();
@@ -167,7 +174,7 @@ export async function replaceServiceSelector(opts: {
         stderr: error instanceof Error ? error.message : "Routing readiness check failed",
       };
     }
-    const result = await replace(namespace, service, original, next);
+    const result = await replace(namespace, service, original, next, [ownership]);
     if (result.exitCode === 0) return result;
     // The API server may have committed a PATCH before kubectl lost the reply.
     // Compare the complete selector, including any topology changes, before undoing peers.
@@ -181,8 +188,14 @@ export async function replaceServiceSelector(opts: {
         const live = JSON.parse(read.stdout);
         const current = live.spec.selector;
         if (!unfinishedWarmup(service, current, live.metadata?.annotations)) {
+          // A retry can adopt a selector that's already at its destination.
+          // Only the writer annotation distinguishes success from a rejected PATCH.
+          if (
+            isDeepStrictEqual(current, next) &&
+            live.metadata?.annotations?.[WRITER] === opts.writer
+          )
+            return { exitCode: 0, stdout: "", stderr: "" };
           if (isDeepStrictEqual(current, original)) return result;
-          if (isDeepStrictEqual(current, next)) return { exitCode: 0, stdout: "", stderr: "" };
         }
       } catch {
         /* Preserve capacity when readback is inconclusive. */
@@ -387,6 +400,7 @@ export async function replaceServiceSelector(opts: {
       const stageExtra: { op: string; path: string; value?: string }[] = [
         ...(stageUid ? [{ op: "test", path: "/metadata/uid", value: stageUid }] : []),
         ...(stageRv ? [{ op: "test", path: "/metadata/resourceVersion", value: stageRv }] : []),
+        ...(opts.undo ? [ownership] : []),
         { op: "add", path: RECOVERY_PATH, value: recovery },
       ];
       overlapAttempted = true;
@@ -445,7 +459,10 @@ export async function replaceServiceSelector(opts: {
         await checkIncoming();
         if (Date.now() >= deadline) break;
         finalAttempted = true;
-        const result = await replace(namespace, service, overlap, next, clearRecovery());
+        const result = await replace(namespace, service, overlap, next, [
+          ...clearRecovery(),
+          ownership,
+        ]);
         if (result.exitCode !== 0)
           throw new Error(`Could not finish GKE selector cutover for ${service}`);
         await cleanup();
@@ -484,6 +501,7 @@ export async function replaceServiceSelector(opts: {
           if (
             finalAttempted &&
             equal(current, next) &&
+            live.metadata?.annotations?.[WRITER] === opts.writer &&
             live.metadata &&
             uidMatches &&
             !unfinishedWarmup(service, current, live.metadata.annotations)

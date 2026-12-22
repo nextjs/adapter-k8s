@@ -54,6 +54,8 @@ export interface ProvisionCacheOptions {
    * Creation-only on Memorystore — an existing non-AUTH instance is rejected with guidance.
    */
   auth?: boolean;
+  /** Keep the operation ConfigMap if a create may still complete after the CLI exits. */
+  setWritePending?: (pending: boolean) => void;
   dryRun?: boolean;
   log?: (msg: string) => void;
 }
@@ -623,6 +625,7 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
     `    Creating Memorystore ${name} (${sizeGb}GB, tier ${gcpTier}` +
       `${wantAuthOnCreate ? ", AUTH + in-transit encryption" : ""}) — this takes a few minutes…`,
   );
+  opts.setWritePending?.(true);
   const create = await execCapture(
     "gcloud",
     [
@@ -657,6 +660,7 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
     // to wait for READY rather than failing the deploy.
     throw new Error(`Failed to create Memorystore instance ${name}: ${create.stderr.trim()}`);
   }
+  opts.setWritePending?.(false);
   if (create.exitCode !== 0) {
     // A concurrent creator may use a different plan. The name collision is not evidence that
     // its paid instance is safe for this deployment.
