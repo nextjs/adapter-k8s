@@ -52,6 +52,7 @@ import {
 // Deploy owns the keep-at-upgrade half of their lifecycle (migrating the legacy stable-named
 // one past `helm upgrade`); the pruning half moved to src/cutover/gc.ts with step 7g.
 import { legacyInternalSecretName } from "../emit/templates/internal-secret.js";
+import { verifyOwnedPoolHpa } from "../cutover/gc.js";
 // Import the SAME sanitizer that stamps pod names and version labels (deployment.ts /
 // service.ts). The blue/green cutover patches the active Service selector to this exact
 // value, so it MUST match the pod label byte-for-byte — a divergent local copy that
@@ -2195,17 +2196,24 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       // The live keep annotation makes the retention transfer explicit. On every abort before
       // the durable state commit the HPA remains present and active; step 7f deletes it only
       // after traffic and state have moved to the new build.
-      const outgoingHpa = poolResourceNames(releaseName, poolName, previousBuildId).hpa;
+      const { deployment: outgoingDeployment, hpa: outgoingHpa } = poolResourceNames(
+        releaseName,
+        poolName,
+        previousBuildId,
+      );
       const keepAnnotation = "helm.sh/resource-policy=keep";
       if (dryRun) {
         console.log(
           `    [dry-run] kubectl patch hpa ${outgoingHpa} -n ${namespace} --type=merge ` +
-            `(set ${keepAnnotation} and release/build ownership labels, if it exists)`,
+            `(set ${keepAnnotation} and release/build ownership labels, if it exists and targets ${outgoingDeployment})`,
         );
       } else {
+        // C-03: read the full HPA JSON and verify its scaleTargetRef and existing ownership BEFORE
+        // stamping keep/ownership labels, so a foreign HPA sharing the same name (e.g. targeting
+        // another workload) is never adopted or later deleted by cutover cleanup.
         const foundHpa = await execCapture(
           "kubectl",
-          ["get", "hpa", outgoingHpa, "-n", namespace, "--ignore-not-found", "-o", "name"],
+          ["get", "hpa", outgoingHpa, "-n", namespace, "--ignore-not-found", "-o", "json"],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (foundHpa.exitCode !== 0) {
@@ -2218,45 +2226,66 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
           );
         }
         if (foundHpa.stdout.trim()) {
-          // Older charts did not stamp pool HPAs with the release/build labels destroy needs
-          // for a namespace-safe sweep, and rollback can create one imperatively. Transfer the
-          // keep annotation and complete adapter identity in one merge patch, without changing
-          // Helm's managed-by label or release annotations: a retry must still pass Helm's
-          // ownership validation. If admission rejects the patch, neither half is left behind
-          // and Helm is never allowed to prune the serving build's autoscaler.
-          const keptHpa = await execCapture(
-            "kubectl",
-            [
-              "patch",
-              "hpa",
-              outgoingHpa,
-              "-n",
-              namespace,
-              "--type=merge",
-              "-p",
-              JSON.stringify({
-                metadata: {
-                  annotations: { "helm.sh/resource-policy": "keep" },
-                  labels: {
-                    [ADAPTER_RELEASE_LABEL]: releaseName,
-                    "app.kubernetes.io/name": releaseName,
-                    "app.kubernetes.io/component": poolName,
-                    "app.kubernetes.io/version": sanitizeK8sName(previousBuildId),
-                  },
-                },
-              }),
-            ],
-            { timeoutMs: EXEC_TIMEOUTS.kubectl },
-          );
-          if (keptHpa.exitCode !== 0) {
-            throw new Error(
-              `Could not preserve the outgoing HPA ${outgoingHpa} across the Helm upgrade ` +
-                `(${sanitizeForTerminal(keptHpa.stderr.trim()) || `kubectl exited ${keptHpa.exitCode}`}). Refusing ` +
-                `to run \`helm upgrade\`: the serving build must keep autoscaling until ` +
-                `cutover. Fix kubectl access and re-run.`,
-            );
+          let parsedHpa: unknown = null;
+          try {
+            parsedHpa = JSON.parse(foundHpa.stdout);
+          } catch {
+            parsedHpa = null;
           }
-          console.log(`  → Preserved outgoing autoscaler (${outgoingHpa}) through cutover`);
+          const ownership = verifyOwnedPoolHpa(parsedHpa, {
+            name: outgoingHpa,
+            releaseName,
+            poolName,
+            buildId: previousBuildId,
+            deploymentName: outgoingDeployment,
+            namespace,
+          });
+          if (!ownership.owned) {
+            console.warn(
+              `  ! Refusing to adopt outgoing HPA ${outgoingHpa}: ${ownership.reason ?? "ambiguous ownership"}.`,
+            );
+          } else {
+            // Older charts did not stamp pool HPAs with the release/build labels destroy needs
+            // for a namespace-safe sweep, and rollback can create one imperatively. Transfer the
+            // keep annotation and complete adapter identity in one merge patch, pinned by
+            // resourceVersion when present so a concurrent replacement rejects with 409 Conflict.
+            const keptHpa = await execCapture(
+              "kubectl",
+              [
+                "patch",
+                "hpa",
+                outgoingHpa,
+                "-n",
+                namespace,
+                "--type=merge",
+                "-p",
+                JSON.stringify({
+                  metadata: {
+                    ...(ownership.resourceVersion
+                      ? { resourceVersion: ownership.resourceVersion }
+                      : {}),
+                    annotations: { "helm.sh/resource-policy": "keep" },
+                    labels: {
+                      [ADAPTER_RELEASE_LABEL]: releaseName,
+                      "app.kubernetes.io/name": releaseName,
+                      "app.kubernetes.io/component": poolName,
+                      "app.kubernetes.io/version": sanitizeK8sName(previousBuildId),
+                    },
+                  },
+                }),
+              ],
+              { timeoutMs: EXEC_TIMEOUTS.kubectl },
+            );
+            if (keptHpa.exitCode !== 0) {
+              throw new Error(
+                `Could not preserve the outgoing HPA ${outgoingHpa} across the Helm upgrade ` +
+                  `(${sanitizeForTerminal(keptHpa.stderr.trim()) || `kubectl exited ${keptHpa.exitCode}`}). Refusing ` +
+                  `to run \`helm upgrade\`: the serving build must keep autoscaling until ` +
+                  `cutover. Fix kubectl access and re-run.`,
+              );
+            }
+            console.log(`  → Preserved outgoing autoscaler (${outgoingHpa}) through cutover`);
+          }
         }
       }
     }

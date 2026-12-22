@@ -30,6 +30,7 @@ import { sanitizeK8sName } from "../emit/templates/utils.js";
 import {
   HOP_BY_HOP_PROXY_HEADERS as HOP_BY_HOP_REQUEST_HEADERS,
   HOP_BY_HOP_UPGRADE_RESPONSE_HEADERS as HOP_BY_HOP_RESPONSE_HEADERS,
+  PROTECTED_REQUEST_HEADERS_FROM_NOMINATION,
 } from "./http-headers.js";
 import {
   applyMiddlewareRequestHeaders,
@@ -738,14 +739,7 @@ function forwardedUpgradeHeaders(
   // signing while Node synthesizes the internal service host on the wire, or downgrade `wss://`
   // same-origin checks on the sibling pool).
   const protectedFromNomination = new Set<string>([
-    "host",
-    "origin",
-    "cookie",
-    "authorization",
-    "x-forwarded-proto",
-    "x-forwarded-host",
-    "x-forwarded-for",
-    "forwarded",
+    ...PROTECTED_REQUEST_HEADERS_FROM_NOMINATION,
     "sec-websocket-key",
     "sec-websocket-version",
     "sec-websocket-protocol",

@@ -1,4 +1,9 @@
-import { createServer, type Server } from "node:http";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type Server,
+} from "node:http";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -225,5 +230,148 @@ describe("retained build HTTP boundary", () => {
     expect(okRes.headers.get("cache-control")).toBe("no-store");
     expect(okRes.headers.get("cache-tag")).toBeNull();
     expect(okRes.headers.get("x-next-cache-tags")).toBeNull();
+  });
+
+  it("strips CDN-precedence cache and validator headers from retained responses", async () => {
+    const cachedOrigin = await listen(
+      createServer((_req, res) => {
+        res.writeHead(200, {
+          "Cache-Control": "public, max-age=3600",
+          "CDN-Cache-Control": "public, max-age=86400",
+          "Cloudflare-CDN-Cache-Control": "max-age=86400",
+          "Surrogate-Control": "max-age=86400",
+          "Edge-Control": "cache-maxage=1d",
+          "Vercel-CDN-Cache-Control": "max-age=86400",
+          Expires: "Wed, 21 Oct 2035 07:28:00 GMT",
+          Age: "120",
+          ETag: '"old-build-etag"',
+          "Last-Modified": "Wed, 21 Oct 2025 07:28:00 GMT",
+          "Cache-Tag": "deploy-old",
+          "X-Next-Cache-Tags": "_N_T_/page",
+          "Content-Type": "text/plain",
+        });
+        res.end("retained-body");
+      }),
+    );
+    const proxy = await listen(
+      createServer(async (req, res) => {
+        await proxyRetainedBuild(req, res, cachedOrigin, 1000);
+      }),
+    );
+
+    const res = await fetch(proxy + "/cached");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("retained-body");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    for (const forbidden of [
+      "cdn-cache-control",
+      "cloudflare-cdn-cache-control",
+      "surrogate-control",
+      "edge-control",
+      "vercel-cdn-cache-control",
+      "expires",
+      "age",
+      "etag",
+      "last-modified",
+      "cache-tag",
+      "x-next-cache-tags",
+    ]) {
+      expect(res.headers.get(forbidden), forbidden).toBeNull();
+    }
+    expect(res.headers.get("content-type")).toBe("text/plain");
+  });
+
+  it("prevents Connection header nomination from stripping protected end-to-end, forwarding, and action headers", async () => {
+    let seenHeaders: IncomingHttpHeaders = {};
+    const retainedOrigin = await listen(
+      createServer((req, res) => {
+        seenHeaders = req.headers;
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, {
+            connection: "set-cookie, content-type, x-upstream-hop",
+            "set-cookie": "session=kept; HttpOnly",
+            "content-type": "text/plain",
+            "x-upstream-hop": "should-strip",
+          });
+          res.end("ok");
+        });
+      }),
+    );
+    const proxy = await listen(
+      createServer(async (req, res) => {
+        await proxyRetainedBuild(req, res, retainedOrigin, 1000);
+      }),
+    );
+    const proxyUrl = new URL(proxy);
+
+    const { status, headers, body } = await new Promise<{
+      status: number;
+      headers: IncomingHttpHeaders;
+      body: string;
+    }>((resolve, reject) => {
+      const payload = "action-payload";
+      const req = httpRequest(
+        {
+          hostname: proxyUrl.hostname,
+          port: Number(proxyUrl.port),
+          path: "/form",
+          method: "POST",
+          headers: {
+            host: "app.example.com",
+            origin: "https://app.example.com",
+            cookie: "auth=yes",
+            authorization: "Bearer secret-token",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "app.example.com",
+            "x-forwarded-for": "203.0.113.10",
+            forwarded: "for=203.0.113.10;proto=https",
+            "next-action": action,
+            "x-deployment-id": "old",
+            "content-type": "text/plain",
+            "content-length": String(Buffer.byteLength(payload)),
+            "x-custom-hop": "should-be-stripped",
+            connection:
+              "host, origin, cookie, authorization, x-forwarded-proto, x-forwarded-host, " +
+              "x-forwarded-for, forwarded, next-action, x-deployment-id, content-type, " +
+              "content-length, x-custom-hop",
+          },
+        },
+        (res) => {
+          let data = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            data += chunk;
+          });
+          res.on("end", () =>
+            resolve({ status: res.statusCode ?? 0, headers: res.headers, body: data }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end(payload);
+    });
+
+    expect(status).toBe(200);
+    expect(body).toBe("ok");
+    expect(seenHeaders.host).toBe("app.example.com");
+    expect(seenHeaders.origin).toBe("https://app.example.com");
+    expect(seenHeaders.cookie).toBe("auth=yes");
+    expect(seenHeaders.authorization).toBe("Bearer secret-token");
+    expect(seenHeaders["x-forwarded-proto"]).toBe("https");
+    expect(seenHeaders["x-forwarded-host"]).toBe("app.example.com");
+    expect(seenHeaders["x-forwarded-for"]).toBe("203.0.113.10");
+    expect(seenHeaders.forwarded).toBe("for=203.0.113.10;proto=https");
+    expect(seenHeaders["next-action"]).toBe(action);
+    expect(seenHeaders["x-deployment-id"]).toBe("old");
+    expect(seenHeaders["content-type"]).toBe("text/plain");
+    expect(seenHeaders["content-length"]).toBe("14");
+    expect(seenHeaders["x-custom-hop"]).toBeUndefined();
+
+    // Upstream Connection nomination must not strip protected response headers either.
+    expect(headers["set-cookie"]).toEqual(["session=kept; HttpOnly"]);
+    expect(headers["content-type"]).toBe("text/plain");
+    expect(headers["x-upstream-hop"]).toBeUndefined();
+    expect(headers["cache-control"]).toBe("no-store");
   });
 });

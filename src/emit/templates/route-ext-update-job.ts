@@ -13,6 +13,9 @@ import {
 // mid-run, so the extension never gets registered. Kubernetes Jobs are immutable, so each
 // build needs a distinct name. A 12-hex-character SHA-256 suffix preserves 48 bits of the
 // complete build ID while always fitting after the 40-character release-name limit.
+export const ROUTE_EXT_JOB_IMAGE =
+  "gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:6fd292185f0efc136eff2f6d20287870e5b66619818d5108c31ad55311722028";
+
 export function routeExtJobName(releaseName: string, buildId: string): string {
   const buildDigest = createHash("sha256").update(buildId).digest("hex").slice(0, 12);
   return `${releaseName}-route-ext-${buildDigest}`;
@@ -123,7 +126,7 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
           # those permissions. The pinned OCI index contains linux/amd64 and linux/arm64
           # children (verified with docker manifest inspect -v on 2026-08-06); kubelet selects
           # the child matching the nodeSelector above. Re-resolve the INDEX digest when updating.
-          image: gcr.io/google.com/cloudsdktool/google-cloud-cli@sha256:6fd292185f0efc136eff2f6d20287870e5b66619818d5108c31ad55311722028
+          image: ${ROUTE_EXT_JOB_IMAGE}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

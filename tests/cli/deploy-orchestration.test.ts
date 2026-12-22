@@ -376,6 +376,9 @@ function happyCluster(
     outgoingHpaProbeFails?: boolean;
     outgoingHpaMetadataPatchFails?: boolean;
     outgoingHpaDeleteFails?: boolean;
+    outgoingHpaForeignTarget?: string;
+    outgoingHpaRelease?: string;
+    outgoingHpaDeployment?: string;
     outgoingDeploymentMetadataPatchFails?: boolean;
     // N87: internal dispatch Secret lifecycle. The legacy stable-named Secret (migrated past
     // helm upgrade), and the per-build ones the post-cutover sweep prunes.
@@ -646,13 +649,35 @@ function happyCluster(
     // new-build HPA read/patch lifecycle below.
     if (args.includes("hpa")) {
       const hpaName = args[args.indexOf("hpa") + 1]!;
-      if (args[0] === "get" && args.includes("-o") && args[args.indexOf("-o") + 1] === "name") {
+      if (args[0] === "get" && args.includes("-o") && args[args.indexOf("-o") + 1] === "json") {
         if (overrides.outgoingHpaProbeFails) {
           return { exitCode: 1, stdout: "", stderr: "horizontalpodautoscalers is forbidden" };
         }
-        return overrides.outgoingHpaPresent === false
-          ? ok("")
-          : ok(`horizontalpodautoscaler.autoscaling/${hpaName}\n`);
+        if (overrides.outgoingHpaPresent === false) {
+          return ok("");
+        }
+        const release = overrides.outgoingHpaRelease ?? RELEASE;
+        const deploymentName = overrides.outgoingHpaDeployment ?? hpaName.replace(/-hpa$/, "");
+        return ok(
+          JSON.stringify({
+            metadata: {
+              name: hpaName,
+              uid: `uid-${hpaName}`,
+              resourceVersion: "42",
+              labels: {
+                "adapter-k8s.dev/release": release,
+                "app.kubernetes.io/name": release,
+              },
+            },
+            spec: {
+              scaleTargetRef: {
+                apiVersion: "apps/v1",
+                kind: "Deployment",
+                name: overrides.outgoingHpaForeignTarget ?? deploymentName,
+              },
+            },
+          }),
+        );
       }
       if (args[0] === "patch") {
         const body = JSON.parse(args[args.length - 1]!) as {
@@ -1091,6 +1116,20 @@ describe("runDeploy — orchestration", () => {
     expect(stateCommit).toBeGreaterThanOrEqual(0);
     expect(deleteHpa).toBeGreaterThan(stateCommit);
     expect(scaleDown).toBeGreaterThan(deleteHpa);
+  });
+
+  it("C-03: refuses to adopt or delete a same-named outgoing HPA targeting an unrelated Deployment", async () => {
+    vi.mocked(execCapture).mockImplementation(
+      happyCluster(events, {
+        outgoingHpaPresent: true,
+        outgoingHpaForeignTarget: "payments-api",
+      }) as never,
+    );
+
+    await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
+
+    expect(events.some((e) => e.startsWith("preserve-hpa:rel-ssr-buildm-hpa"))).toBe(false);
+    expect(events).not.toContain("delete-hpa:rel-ssr-buildm-hpa");
   });
 
   it("leaves the rollback Deployment running when its outgoing HPA cannot be deleted", async () => {
@@ -1731,9 +1770,12 @@ describe("runDeploy — guards and teardown", () => {
       previousBuildId: null,
       poolTopologies: { [prevBuild]: ["ssr"] },
     } as never);
+    const longPrevNames = poolResourceNames(longRelease, "ssr", prevBuild);
     vi.mocked(execCapture).mockImplementation(
       happyCluster(events, {
         routingVersion: newBuild,
+        outgoingHpaRelease: longRelease,
+        outgoingHpaDeployment: longPrevNames.deployment,
         activeSelectorByPool: {
           [`${longRelease}-ssr`.slice(`${RELEASE}-`.length)]: {
             "app.kubernetes.io/name": longRelease,

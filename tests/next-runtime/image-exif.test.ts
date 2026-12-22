@@ -426,6 +426,153 @@ describe("sanitizeImageExif across JPEG, WebP, PNG, and AVIF", () => {
     expect(sanitizedTiny.includes(Buffer.from("free", "ascii"))).toBe(true);
   });
 
+  it("caps overlapping AVIF iloc EXIF extents to prevent OOM amplification and neutralizes the item", () => {
+    const ftypPayload = Buffer.alloc(12);
+    ftypPayload.write("avif", 0, "ascii");
+    ftypPayload.writeUInt32BE(0, 4);
+    ftypPayload.write("mif1", 8, "ascii");
+    const ftyp = makeIsoBox("ftyp", ftypPayload);
+
+    const infePayload = Buffer.alloc(9);
+    infePayload.writeUInt16BE(2, 0);
+    infePayload.writeUInt16BE(0, 2);
+    infePayload.write("Exif", 4, "ascii");
+    const infe = makeIsoFullBox("infe", 2, 0, infePayload);
+    const iinfCount = Buffer.alloc(2);
+    iinfCount.writeUInt16BE(1, 0);
+    const iinf = makeIsoFullBox("iinf", 0, 0, Buffer.concat([iinfCount, infe]));
+
+    // 800 overlapping extents each covering 512 KiB (~400 MiB if concatenated blindly).
+    const extentCount = 800;
+    const mdatPayload = Buffer.alloc(512 * 1024, 0x41);
+    const ilocBody = Buffer.alloc(2 + 2 + 2 + 2 + 2 + extentCount * 8);
+    ilocBody[0] = 0x44; // offsetSize=4, lengthSize=4
+    ilocBody[1] = 0x00; // baseOffsetSize=0
+    ilocBody.writeUInt16BE(1, 2); // itemCount=1
+    ilocBody.writeUInt16BE(2, 4); // itemId=2
+    ilocBody.writeUInt16BE(0, 6); // data_reference_index=0
+    ilocBody.writeUInt16BE(extentCount, 8);
+    for (let e = 0; e < extentCount; e++) {
+      ilocBody.writeUInt32BE(0, 10 + e * 8);
+      ilocBody.writeUInt32BE(mdatPayload.length, 10 + e * 8 + 4);
+    }
+    const meta = makeIsoFullBox(
+      "meta",
+      0,
+      0,
+      Buffer.concat([iinf, makeIsoFullBox("iloc", 0, 0, ilocBody)]),
+    );
+    const avif = Buffer.concat([ftyp, meta, makeIsoBox("mdat", mdatPayload)]);
+
+    const start = performance.now();
+    const sanitized = sanitizeImageExif(avif);
+    expect(performance.now() - start).toBeLessThan(250);
+    expect(sanitized.length).toBe(avif.length);
+    // Overlapping-extent Exif item is neutralized via infe type="free" without Buffer.concat OOM.
+    expect(
+      sanitized.subarray(0, ftyp.length + meta.length).includes(Buffer.from("Exif", "ascii")),
+    ).toBe(false);
+    expect(
+      sanitized.subarray(0, ftyp.length + meta.length).includes(Buffer.from("free", "ascii")),
+    ).toBe(true);
+  });
+
+  it("rejects zero-stride AVIF iloc multi-extents (extentCount=65535) and caps total extents cleanly", () => {
+    const ftypPayload = Buffer.alloc(12);
+    ftypPayload.write("avif", 0, "ascii");
+    ftypPayload.writeUInt32BE(0, 4);
+    ftypPayload.write("mif1", 8, "ascii");
+    const ftyp = makeIsoBox("ftyp", ftypPayload);
+
+    const infePayload = Buffer.alloc(9);
+    infePayload.writeUInt16BE(1, 0);
+    infePayload.writeUInt16BE(0, 2);
+    infePayload.write("Exif", 4, "ascii");
+    const infe = makeIsoFullBox("infe", 2, 0, infePayload);
+    const iinfCount = Buffer.alloc(2);
+    iinfCount.writeUInt16BE(1, 0);
+    const iinf = makeIsoFullBox("iinf", 0, 0, Buffer.concat([iinfCount, infe]));
+
+    // 200 items with offsetSize=0, lengthSize=0, baseOffsetSize=0, indexSize=0 and
+    // extentCount=65535 each (would otherwise spin for 13M+ iterations without advancing `pos`).
+    const itemCount = 200;
+    const ilocBody = Buffer.alloc(2 + 2 + itemCount * 6);
+    ilocBody[0] = 0x00; // offsetSize=0, lengthSize=0
+    ilocBody[1] = 0x00; // baseOffsetSize=0, indexSize=0
+    ilocBody.writeUInt16BE(itemCount, 2);
+    for (let i = 0; i < itemCount; i++) {
+      const off = 4 + i * 6;
+      ilocBody.writeUInt16BE(i + 1, off); // itemId (includes Exif item 1)
+      ilocBody.writeUInt16BE(0, off + 2); // data_reference_index
+      ilocBody.writeUInt16BE(65535, off + 4); // extentCount = 65535 with 0-byte stride
+    }
+    const meta = makeIsoFullBox(
+      "meta",
+      0,
+      0,
+      Buffer.concat([iinf, makeIsoFullBox("iloc", 0, 0, ilocBody)]),
+    );
+    const avif = Buffer.concat([ftyp, meta, makeIsoBox("mdat", Buffer.alloc(64))]);
+
+    const start = performance.now();
+    const sanitized = sanitizeImageExif(avif);
+    expect(performance.now() - start).toBeLessThan(100);
+    expect(sanitized.length).toBe(avif.length);
+    expect(sanitized.includes(Buffer.from("Exif", "ascii"))).toBe(false);
+    expect(sanitized.includes(Buffer.from("free", "ascii"))).toBe(true);
+  });
+
+  it("enforces the global MAX_AVIF_ILOC_EXTENTS cap across many Exif items and neutralizes unparsed items", () => {
+    const ftypPayload = Buffer.alloc(12);
+    ftypPayload.write("avif", 0, "ascii");
+    ftypPayload.writeUInt32BE(0, 4);
+    ftypPayload.write("mif1", 8, "ascii");
+    const ftyp = makeIsoBox("ftyp", ftypPayload);
+
+    // 1,200 Exif items each with 1 extent (exceeds MAX_AVIF_ILOC_EXTENTS = 1024).
+    const itemCount = 1200;
+    const infeBoxes: Buffer[] = [];
+    for (let i = 1; i <= itemCount; i++) {
+      const infePayload = Buffer.alloc(9);
+      infePayload.writeUInt16BE(i, 0);
+      infePayload.writeUInt16BE(0, 2);
+      infePayload.write("Exif", 4, "ascii");
+      infeBoxes.push(makeIsoFullBox("infe", 2, 0, infePayload));
+    }
+    const iinfCount = Buffer.alloc(2);
+    iinfCount.writeUInt16BE(itemCount, 0);
+    const iinf = makeIsoFullBox("iinf", 0, 0, Buffer.concat([iinfCount, ...infeBoxes]));
+
+    // Each iloc item: itemId(2) + data_ref(2) + extentCount(2) + offset(4) + length(4) = 14 bytes
+    const ilocBody = Buffer.alloc(4 + itemCount * 14);
+    ilocBody[0] = 0x44; // offsetSize=4, lengthSize=4
+    ilocBody[1] = 0x00; // baseOffsetSize=0
+    ilocBody.writeUInt16BE(itemCount, 2);
+    for (let i = 0; i < itemCount; i++) {
+      const off = 4 + i * 14;
+      ilocBody.writeUInt16BE(i + 1, off);
+      ilocBody.writeUInt16BE(0, off + 2);
+      ilocBody.writeUInt16BE(1, off + 4);
+      ilocBody.writeUInt32BE(0, off + 6);
+      ilocBody.writeUInt32BE(4, off + 10);
+    }
+    const meta = makeIsoFullBox(
+      "meta",
+      0,
+      0,
+      Buffer.concat([iinf, makeIsoFullBox("iloc", 0, 0, ilocBody)]),
+    );
+    const avif = Buffer.concat([ftyp, meta, makeIsoBox("mdat", Buffer.alloc(64))]);
+
+    const start = performance.now();
+    const sanitized = sanitizeImageExif(avif);
+    expect(performance.now() - start).toBeLessThan(100);
+    expect(sanitized.length).toBe(avif.length);
+    // Every Exif item (both parsed and capped-out) is safely neutralized to "free".
+    expect(sanitized.includes(Buffer.from("Exif", "ascii"))).toBe(false);
+    expect(sanitized.includes(Buffer.from("free", "ascii"))).toBe(true);
+  });
+
   it("integrates with createImageOptimizer().optimize() to safely auto-rotate cyclic EXIF JPEGs", async () => {
     const repoRoot = path.resolve(import.meta.dirname, "../..");
     const optimizer = createImageOptimizer(repoRoot, path.join(repoRoot, ".next-nonexistent"));

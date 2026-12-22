@@ -6,27 +6,73 @@ import {
   type ServerResponse,
 } from "node:http";
 import { EDGE_STRIPPED_REQUEST_HEADERS } from "../routing-common.js";
+import {
+  HOP_BY_HOP_PROXY_HEADERS,
+  PROTECTED_REQUEST_HEADERS_FROM_NOMINATION,
+  parseConnectionNominatedHeaders,
+} from "./http-headers.js";
 
 // Absolute post-header cap matching dispatch's PROXY_ABSOLUTE_DEADLINE_MS so a trickling
 // retained pod cannot pin sockets/FDs indefinitely.
 const RETENTION_ABSOLUTE_DEADLINE_MS = 300_000;
 
-const hopHeaders = [
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-];
-function clean(headers: IncomingHttpHeaders) {
-  const result = { ...headers };
-  const nominated = String(headers.connection ?? "")
-    .split(",")
-    .map((h) => h.trim().toLowerCase());
-  for (const name of [...hopHeaders, ...nominated]) delete result[name];
+// End-to-end response headers that an upstream `Connection` nomination must not strip.
+const PROTECTED_RESPONSE_HEADERS_FROM_NOMINATION: ReadonlySet<string> = new Set([
+  "set-cookie",
+  "content-type",
+  "content-length",
+  "content-encoding",
+  "location",
+  "vary",
+  "content-security-policy",
+  "strict-transport-security",
+  "x-frame-options",
+  "x-content-type-options",
+]);
+
+// Cache-control, CDN-precedence (RFC 9213 `CDN-Cache-Control`, Cloudflare, Fastly/Akamai
+// `Surrogate-Control`/`Edge-Control`), freshness, tag, and validator headers that must never
+// leak from a retained build onto the active build's public cache key.
+const RETAINED_RESPONSE_STRIPPED_CACHE_HEADERS: ReadonlySet<string> = new Set([
+  "cache-control",
+  "cache-tag",
+  "x-next-cache-tags",
+  "cdn-cache-control",
+  "cloudflare-cdn-cache-control",
+  "surrogate-control",
+  "edge-control",
+  "expires",
+  "age",
+  "etag",
+  "last-modified",
+]);
+
+function cleanHeaders(
+  headers: IncomingHttpHeaders,
+  protectedFromNomination: ReadonlySet<string>,
+): IncomingHttpHeaders {
+  const connectionValues: string[] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined || name.toLowerCase() !== "connection") continue;
+    if (Array.isArray(value)) connectionValues.push(...value);
+    else connectionValues.push(value);
+  }
+  const nominated = parseConnectionNominatedHeaders(connectionValues);
+  const result: IncomingHttpHeaders = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    const lower = name.toLowerCase();
+    // Always strip true RFC 9110 §7.6.1 / proxy hop-by-hop headers (including transfer-encoding,
+    // because Node's HTTP parser already decoded the inbound hop's framing). For Connection-
+    // nominated headers, refuse to strip protected end-to-end / forwarding / action headers.
+    if (
+      HOP_BY_HOP_PROXY_HEADERS.has(lower) ||
+      (nominated.has(lower) && !protectedFromNomination.has(lower))
+    ) {
+      continue;
+    }
+    result[lower] = value;
+  }
   return result;
 }
 
@@ -50,7 +96,7 @@ export function proxyRetainedBuild(
       resolve();
     };
 
-    const headers = clean(req.headers);
+    const headers = cleanHeaders(req.headers, PROTECTED_REQUEST_HEADERS_FROM_NOMINATION);
     // The shared egress list (P1: it also carries Next's revalidation credential, which a
     // retained pool running an older adapter would still honor).
     for (const name of [
@@ -66,11 +112,22 @@ export function proxyRetainedBuild(
       (response) => {
         upstreamRes = response;
         clearTimeout(timer);
-        // An old response must not populate the active build's CDN key or inherit its cache
-        // tags. Strip cache-tag / x-next-cache-tags alongside forcing `cache-control: no-store`.
-        const responseHeaders = clean(response.headers);
-        delete responseHeaders["cache-tag"];
-        delete responseHeaders["x-next-cache-tags"];
+        // An old response must not populate the active build's CDN key, supply validators for
+        // conditional revalidation, or inherit cache tags. Strip all CDN-precedence cache and
+        // validator headers case-insensitively alongside forcing `cache-control: no-store`.
+        const responseHeaders = cleanHeaders(
+          response.headers,
+          PROTECTED_RESPONSE_HEADERS_FROM_NOMINATION,
+        );
+        for (const key of Object.keys(responseHeaders)) {
+          const lower = key.toLowerCase();
+          if (
+            RETAINED_RESPONSE_STRIPPED_CACHE_HEADERS.has(lower) ||
+            lower.endsWith("-cache-control")
+          ) {
+            delete responseHeaders[key];
+          }
+        }
         res.writeHead(response.statusCode ?? 502, {
           ...responseHeaders,
           "cache-control": "no-store",

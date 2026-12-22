@@ -1555,8 +1555,9 @@ function unwrapOuterNonQuantifiedGroup(pattern: string): string {
 /**
  * True when a top-level alternation branch contains any construct that can introduce backtracking
  * choice points: quantifiers (`*`, `+`, `{`, `?`), numeric backreferences (`\1`..`\9`), or nested
- * alternations (`|` inside a group — e.g. `(a|a)(a|a)...(a|a)b` has no quantifiers yet exhibits
- * `O(2^n)` exponential backtracking).
+ * alternations (`|` inside a group — e.g. `(a|a)(a|a)...(a|a)b` or `(a|aa)(a|aa)...`, which have
+ * no quantifiers yet still exhibit `O(2^n)` exponential backtracking). Plain literal bot branches
+ * stay on the O(1) fast path.
  */
 function branchHasBacktrackingOperator(branch: string): boolean {
   let inCharacterClass = false;
