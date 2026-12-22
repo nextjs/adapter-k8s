@@ -26,6 +26,9 @@ let replicasA = 2;
 let hpaA = true;
 let rvA = 1;
 let rollbackTargetGenA = 0;
+// A can already be parked when rollback begins. Remember actual capacity so
+// rollbackScaleUpA cannot hide a stale scale between protection and wake-up.
+let replicasAtProtection = 0;
 let rollbackAborts = 0;
 let secretA = true;
 let snapshotA = false;
@@ -289,6 +292,7 @@ export const rollbackProtectA = () => {
     svc2 === "B"
   ) {
     rollbackTargetGenA = 2;
+    replicasAtProtection = replicasA;
     rvA += 1;
     rollbackPhase = "protectedA";
   }
@@ -396,6 +400,9 @@ export const edgeSecretAndRollbackTargetIntact = () =>
 // 3. No build is ever parked at 0 replicas while its HPA is still live (would fight scale=0).
 export const neverZeroReplicasWithLiveHpa = () =>
   !(replicasA === 0 && hpaA) && !(replicasB === 0 && hpaB);
+
+export const protectionPreservesCapacityUntilWake = () =>
+  rollbackPhase !== "protectedA" || replicasA >= replicasAtProtection;
 
 // 4. A build selected by any active Service is never recorded in failedPromotions (poison pill).
 export const neverPoisonServingBuild = () => !(poisonedB && (svc1 === "B" || svc2 === "B"));

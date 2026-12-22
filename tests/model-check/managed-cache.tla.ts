@@ -49,6 +49,7 @@ let cleanSnapCoord: "none" | "R1" | "R2" = "none";
 let cleanSnapUid = 0;
 let cleanSnapRv = 0;
 let cleanFaults = 0;
+let editedClaimPending = false;
 
 // Audit flag: true if any host ever issues `gcloud redis instances create` while an instance
 // already exists at either coordinate (proving retry converges without duplicate provisioning).
@@ -214,6 +215,20 @@ export const cleanDeleteCloudR1 = () => {
   }
 };
 
+// An in-place metadata update advances only resourceVersion. Replacement
+// alone changes both identifiers and cannot distinguish a UID-only delete.
+export const editClaimAfterCloudDelete = () => {
+  if (
+    cleanPc === "deletedCloud" &&
+    claimCoord === "R1" &&
+    claimUid === cleanSnapUid &&
+    claimRv === cleanSnapRv
+  ) {
+    claimRv += 1;
+    editedClaimPending = true;
+  }
+};
+
 // Concurrent race: while stale cleanup 1 is paused after snapshotting claim uid=1 and R1 is
 // already absent in GCP, another operator finishes releasing claim uid=1 so Host 2 can create
 // a replacement claim (either R2 OR a fresh R1 with uid=2) before cleanup 1 issues its delete.
@@ -227,6 +242,7 @@ export const concurrentReleaseR1Claim = () => {
     nextUid <= 2
   ) {
     claimCoord = "none";
+    editedClaimPending = false;
     claimUid = 0;
     claimRv = 0;
   }
@@ -389,3 +405,8 @@ export const retryConvergesWithoutDuplicateProvisioning = () => !duplicateCreate
 
 // 5. Local pending marker never exists without paired durable cache coordinates.
 export const pendingMarkerAlwaysHasCoordinates = () => !infraPending || infraCoord !== "none";
+
+// Only the independent release above may remove an edited claim. Stale
+// cleanup must retain both the claim and its local retry coordinates.
+export const cleanupPreservesEditedClaim = () =>
+  !editedClaimPending || (claimCoord === "R1" && infraCoord === "R1");
