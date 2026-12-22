@@ -331,6 +331,8 @@ function poolDeployment(name: string, pool: string, buildId: string, owned = tru
   return {
     metadata: {
       name,
+      uid: "uid-" + name,
+      resourceVersion: "1",
       labels: {
         "app.kubernetes.io/name": RELEASE,
         "app.kubernetes.io/component": pool,
@@ -361,6 +363,8 @@ function poolService(name: string, pool: string, buildId: string, owned = true) 
   return {
     metadata: {
       name,
+      uid: "uid-" + name,
+      resourceVersion: "1",
       labels: {
         "app.kubernetes.io/name": RELEASE,
         "app.kubernetes.io/component": pool,
@@ -382,6 +386,8 @@ function poolHealthCheckPolicy(name: string, serviceName: string, pool: string, 
   return {
     metadata: {
       name,
+      uid: "uid-" + name,
+      resourceVersion: "1",
       labels: {
         "adapter-k8s.dev/release": RELEASE,
         "app.kubernetes.io/name": RELEASE,
@@ -397,8 +403,17 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(execOrThrow).mockReset();
   vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args) => {
-    if (args[0] === "delete" && args[1] === "--raw")
-      events.push(`delete-hpa:${args[2]?.split("/").at(-1)}`);
+    if (args[0] === "delete" && args[1] === "--raw") {
+      const name = args[2]?.split("/").at(-1);
+      const kind = args[2]?.includes("/deployments/")
+        ? "deployment"
+        : args[2]?.includes("/services/")
+          ? "service"
+          : args[2]?.includes("/healthcheckpolicies/")
+            ? "healthcheckpolicy"
+            : "hpa";
+      events.push(kind === "hpa" ? `delete-hpa:${name}` : `delete:${kind}:${name}`);
+    }
     return { exitCode: 0, stdout: "", stderr: "" };
   });
   events = [];

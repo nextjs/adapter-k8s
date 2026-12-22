@@ -28,6 +28,8 @@ function ownedDeployment(release: string, pool: string, buildId: string) {
   return {
     metadata: {
       name: deployment,
+      uid: "uid-" + deployment,
+      resourceVersion: "1",
       labels: {
         [ADAPTER_RELEASE_LABEL]: release,
         "app.kubernetes.io/name": release,
@@ -63,6 +65,13 @@ describe("gcSupersededResources", () => {
     const ownedOld = poolResourceNames("rel", "ssr", "build-old");
     const foreignOld = poolResourceNames("rel", "api", "build-old");
     const deleted: string[] = [];
+    vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args, body) => {
+      expect(JSON.parse(body).preconditions).toMatchObject({ resourceVersion: "1" });
+      deleted.push(
+        (args[2]!.includes("/deployments/") ? "deployment:" : "hpa:") + args[2]!.split("/").at(-1),
+      );
+      return ok();
+    });
 
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "deployments") {
@@ -80,6 +89,8 @@ describe("gcSupersededResources", () => {
           JSON.stringify({
             metadata: {
               name: ownedOld.hpa,
+              uid: "hpa-uid",
+              resourceVersion: "1",
               labels: {
                 [ADAPTER_RELEASE_LABEL]: "rel",
                 "app.kubernetes.io/name": "rel",

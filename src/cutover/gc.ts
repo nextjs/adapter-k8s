@@ -53,7 +53,7 @@ function objectRecord(value: unknown): Record<string, unknown> | null {
  * an operator can replace its Service without changing the Deployment, and deleting that
  * replacement would cross the release boundary that S30 is meant to enforce.
  */
-async function deleteOwnedVersionedCompanion(options: {
+async function snapshotOwnedVersionedCompanion(options: {
   kind: VersionedCompanionKind;
   name: string;
   namespace: string;
@@ -61,7 +61,7 @@ async function deleteOwnedVersionedCompanion(options: {
   poolName: string;
   buildId: string;
   serviceName: string;
-}): Promise<void> {
+}): Promise<() => Promise<void>> {
   const { kind, name, namespace, releaseName, poolName, buildId, serviceName } = options;
   let read;
   try {
@@ -75,16 +75,16 @@ async function deleteOwnedVersionedCompanion(options: {
       `  ! Conservative cleanup: keeping ${kind} "${name}" because its ownership ` +
         `could not be read: ${err instanceof Error ? err.message : String(err)}`,
     );
-    return;
+    return async () => {};
   }
   if (read.exitCode !== 0) {
     console.warn(
       `  ! Conservative cleanup: keeping ${kind} "${name}" because its ownership ` +
         `could not be read: ${sanitizeForTerminal(read.stderr.trim()) || `kubectl exited ${read.exitCode}`}`,
     );
-    return;
+    return async () => {};
   }
-  if (!read.stdout.trim()) return;
+  if (!read.stdout.trim()) return async () => {};
 
   let object: Record<string, unknown> | null;
   try {
@@ -129,27 +129,46 @@ async function deleteOwnedVersionedCompanion(options: {
       `  ! Conservative cleanup: keeping ambiguous ${kind} "${name}" because its ` +
         `adapter ownership metadata is missing or inconsistent.`,
     );
-    return;
+    return async () => {};
   }
 
-  try {
-    const deleted = await execCapture(
-      "kubectl",
-      ["delete", kind, name, "-n", namespace, "--ignore-not-found"],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (deleted.exitCode !== 0) {
+  const uid = metadata?.uid;
+  const resourceVersion = metadata?.resourceVersion;
+  if (typeof uid !== "string" || !uid || typeof resourceVersion !== "string" || !resourceVersion)
+    return async () => {};
+  assertSafeNamespace(namespace);
+  assertSafeKubernetesObjectName(name);
+  const base =
+    kind === "service"
+      ? `/api/v1/namespaces/${namespace}/services`
+      : kind === "hpa"
+        ? `/apis/autoscaling/v2/namespaces/${namespace}/horizontalpodautoscalers`
+        : `/apis/networking.gke.io/v1/namespaces/${namespace}/healthcheckpolicies`;
+  return async () => {
+    try {
+      const deleted = await execCaptureStdin(
+        "kubectl",
+        ["delete", "--raw", `${base}/${name}`, "-f", "-"],
+        JSON.stringify({
+          apiVersion: "v1",
+          kind: "DeleteOptions",
+          preconditions: { uid, resourceVersion },
+        }),
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (deleted.exitCode !== 0) {
+        console.warn(
+          `  ! Could not delete old ${kind} ${name}: ` +
+            `${sanitizeForTerminal(deleted.stderr.trim()) || `kubectl exited ${deleted.exitCode}`}`,
+        );
+      }
+    } catch (err) {
       console.warn(
         `  ! Could not delete old ${kind} ${name}: ` +
-          `${sanitizeForTerminal(deleted.stderr.trim()) || `kubectl exited ${deleted.exitCode}`}`,
+          `${err instanceof Error ? err.message : String(err)}`,
       );
     }
-  } catch (err) {
-    console.warn(
-      `  ! Could not delete old ${kind} ${name}: ` +
-        `${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  };
 }
 
 // 7f (E5). State is durable and traffic has switched, so it is now safe to scale the previous
@@ -533,7 +552,12 @@ export async function gcSupersededResources(opts: {
   let referencedConfigMaps: Set<string> | null = null;
   if (allDeploys.exitCode === 0 && allDeploys.stdout.trim()) {
     let deployments: Array<{
-      metadata?: { name?: string; labels?: Record<string, string> };
+      metadata?: {
+        name?: string;
+        uid?: string;
+        resourceVersion?: string;
+        labels?: Record<string, string>;
+      };
       spec?: {
         template?: {
           spec?: {
@@ -632,14 +656,60 @@ export async function gcSupersededResources(opts: {
 
       if (rawBuildId !== displaced) continue;
 
-      // Delete only an object whose release ownership and template identity both agree.
+      // Capture companions before deleting the Deployment. Adoption changes the
+      // Deployment version. Recreation changes each companion version.
+      const companions: Array<() => Promise<void>> = [];
+      companions.push(
+        await snapshotOwnedVersionedCompanion({
+          kind: "hpa",
+          name: expected.hpa,
+          namespace,
+          releaseName,
+          poolName,
+          buildId: rawBuildId,
+          serviceName: name,
+        }),
+      );
+      companions.push(
+        await snapshotOwnedVersionedCompanion({
+          kind: "service",
+          name,
+          namespace,
+          releaseName,
+          poolName,
+          buildId: rawBuildId,
+          serviceName: name,
+        }),
+      );
+      if (healthCheckPolicyCrd) {
+        companions.push(
+          await snapshotOwnedVersionedCompanion({
+            kind: "healthcheckpolicy",
+            name: expected.hcp,
+            namespace,
+            releaseName,
+            poolName,
+            buildId: rawBuildId,
+            serviceName: name,
+          }),
+        );
+      }
+      // A newer deploy can adopt this build after the list returned. Bind
+      // deletion to both object identity and the version that we classified.
+      const { uid, resourceVersion } = deployment.metadata ?? {};
+      if (!uid || !resourceVersion) continue;
+      assertSafeNamespace(namespace);
+      assertSafeKubernetesObjectName(name);
       console.log(`  → Deleting old build: ${name}`);
-      const delDeploy = await execCapture(
+      const delDeploy = await execCaptureStdin(
         "kubectl",
-        ["delete", "deployment", name, "-n", namespace],
-        {
-          timeoutMs: EXEC_TIMEOUTS.kubectl,
-        },
+        ["delete", "--raw", `/apis/apps/v1/namespaces/${namespace}/deployments/${name}`, "-f", "-"],
+        JSON.stringify({
+          apiVersion: "v1",
+          kind: "DeleteOptions",
+          preconditions: { uid, resourceVersion },
+        }),
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
       if (delDeploy.exitCode !== 0 && !/not\s*found/i.test(delDeploy.stderr)) {
         console.warn(
@@ -648,35 +718,8 @@ export async function gcSupersededResources(opts: {
       } else {
         deletedDeployNames.add(name);
       }
-      await deleteOwnedVersionedCompanion({
-        kind: "hpa",
-        name: expected.hpa,
-        namespace,
-        releaseName,
-        poolName,
-        buildId: rawBuildId,
-        serviceName: name,
-      });
-      await deleteOwnedVersionedCompanion({
-        kind: "service",
-        name,
-        namespace,
-        releaseName,
-        poolName,
-        buildId: rawBuildId,
-        serviceName: name,
-      });
-      if (healthCheckPolicyCrd) {
-        await deleteOwnedVersionedCompanion({
-          kind: "healthcheckpolicy",
-          name: expected.hcp,
-          namespace,
-          releaseName,
-          poolName,
-          buildId: rawBuildId,
-          serviceName: name,
-        });
-      }
+      if (!deletedDeployNames.has(name)) continue;
+      for (const remove of companions) await remove();
     }
 
     if (parsedDeployList) {
@@ -801,7 +844,12 @@ export async function gcSupersededResources(opts: {
       for (const item of inventoryItems) {
         try {
           const object = item as {
-            metadata?: { name?: string; labels?: Record<string, string> };
+            metadata?: {
+              name?: string;
+              uid?: string;
+              resourceVersion?: string;
+              labels?: Record<string, string>;
+            };
             data?: Record<string, string>;
           };
           const inventory = JSON.parse(object.data?.["inventory.json"] ?? "null") as {
@@ -982,7 +1030,12 @@ export async function gcSupersededResources(opts: {
       try {
         const parsed = JSON.parse(cutoverJobs.stdout) as {
           items?: Array<{
-            metadata?: { name?: string; labels?: Record<string, string> };
+            metadata?: {
+              name?: string;
+              uid?: string;
+              resourceVersion?: string;
+              labels?: Record<string, string>;
+            };
             status?: {
               active?: number;
               conditions?: Array<{ type?: string; status?: string }>;
