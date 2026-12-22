@@ -159,6 +159,108 @@ async function deleteOwnedVersionedCompanion(options: {
 // served. Delete it now and wait for that deletion to finish BEFORE setting replicas=0;
 // if deletion fails, leave the Deployment alone rather than asking a still-live HPA to
 // fight the scale command.
+export interface PoolHpaOwnershipCheck {
+  owned: boolean;
+  uid?: string;
+  resourceVersion?: string;
+  reason?: string;
+}
+
+/**
+ * Verify that a live HorizontalPodAutoscaler JSON object actually belongs to this release/pool/build
+ * and targets the expected Deployment before mutating (relabeling/keeping) or deleting it (C-03).
+ *
+ * Accepts current adapter-labeled HPAs as well as legacy Helm-owned HPAs targeting the exact
+ * outgoing Deployment, while rejecting any foreign HPA whose `scaleTargetRef` points elsewhere
+ * or whose ownership labels/Helm release annotations disagree.
+ */
+export function verifyOwnedPoolHpa(
+  raw: unknown,
+  expected: {
+    name: string;
+    releaseName: string;
+    poolName: string;
+    buildId: string;
+    deploymentName: string;
+    namespace: string;
+  },
+): PoolHpaOwnershipCheck {
+  const object = objectRecord(raw);
+  const metadata = objectRecord(object?.metadata);
+  const labels = objectRecord(metadata?.labels);
+  const annotations = objectRecord(metadata?.annotations);
+  const spec = objectRecord(object?.spec);
+  const scaleTargetRef = objectRecord(spec?.scaleTargetRef);
+
+  if (metadata?.name !== expected.name) {
+    return { owned: false, reason: "metadata.name mismatch" };
+  }
+  if (scaleTargetRef?.kind !== "Deployment" || scaleTargetRef?.name !== expected.deploymentName) {
+    return {
+      owned: false,
+      reason: `scaleTargetRef points to ${String(scaleTargetRef?.kind ?? "<none>")}/${String(scaleTargetRef?.name ?? "<none>")} instead of Deployment/${expected.deploymentName}`,
+    };
+  }
+
+  const expectedVersion = sanitizeK8sName(expected.buildId);
+  if (
+    labels?.[ADAPTER_RELEASE_LABEL] !== undefined &&
+    labels[ADAPTER_RELEASE_LABEL] !== expected.releaseName
+  ) {
+    return { owned: false, reason: `${ADAPTER_RELEASE_LABEL} label mismatch` };
+  }
+  if (
+    labels?.["app.kubernetes.io/name"] !== undefined &&
+    labels["app.kubernetes.io/name"] !== expected.releaseName
+  ) {
+    return { owned: false, reason: "app.kubernetes.io/name label mismatch" };
+  }
+  if (
+    labels?.["app.kubernetes.io/component"] !== undefined &&
+    labels["app.kubernetes.io/component"] !== expected.poolName
+  ) {
+    return { owned: false, reason: "app.kubernetes.io/component label mismatch" };
+  }
+  if (
+    labels?.["app.kubernetes.io/version"] !== undefined &&
+    labels["app.kubernetes.io/version"] !== expectedVersion
+  ) {
+    return { owned: false, reason: "app.kubernetes.io/version label mismatch" };
+  }
+  if (
+    annotations?.["meta.helm.sh/release-name"] !== undefined &&
+    annotations["meta.helm.sh/release-name"] !== expected.releaseName
+  ) {
+    return { owned: false, reason: "meta.helm.sh/release-name annotation mismatch" };
+  }
+  if (
+    annotations?.["meta.helm.sh/release-namespace"] !== undefined &&
+    annotations["meta.helm.sh/release-namespace"] !== expected.namespace
+  ) {
+    return { owned: false, reason: "meta.helm.sh/release-namespace annotation mismatch" };
+  }
+
+  const hasPositiveOwnership =
+    labels?.[ADAPTER_RELEASE_LABEL] === expected.releaseName ||
+    labels?.["app.kubernetes.io/name"] === expected.releaseName ||
+    annotations?.["meta.helm.sh/release-name"] === expected.releaseName;
+  if (!hasPositiveOwnership) {
+    return { owned: false, reason: "missing adapter or Helm release ownership metadata" };
+  }
+
+  const uid =
+    typeof metadata.uid === "string" && metadata.uid.length > 0 ? metadata.uid : undefined;
+  const resourceVersion =
+    typeof metadata.resourceVersion === "string" && metadata.resourceVersion.length > 0
+      ? metadata.resourceVersion
+      : undefined;
+  return {
+    owned: true,
+    ...(uid ? { uid } : {}),
+    ...(resourceVersion ? { resourceVersion } : {}),
+  };
+}
+
 export async function scaleDownPreviousBuild(opts: {
   stillCurrent: () => Promise<boolean>;
   releaseName: string;
@@ -184,19 +286,59 @@ export async function scaleDownPreviousBuild(opts: {
         previousBuildId,
       );
       if (!(await opts.stillCurrent())) return;
-      const hpaDelete = await execCapture(
+      // C-03: read and verify the outgoing HPA's scaleTargetRef and ownership before deleting it,
+      // so a same-named foreign HPA targeting another workload is never deleted by cleanup.
+      const hpaRead = await execCapture(
         "kubectl",
-        ["delete", "hpa", poolPrevHpa, "-n", namespace, "--ignore-not-found"],
+        ["get", "hpa", poolPrevHpa, "-n", namespace, "--ignore-not-found", "-o", "json"],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-      if (hpaDelete.exitCode !== 0) {
+      if (hpaRead.exitCode !== 0) {
         scaleDownFailed = true;
         console.warn(
-          `  ! Could not remove outgoing autoscaler ${poolPrevHpa}; leaving ` +
-            `${poolPrevName} at its current replica count because that HPA could immediately ` +
-            `undo the standby replica count: ${sanitizeForTerminal(hpaDelete.stderr.trim()) || "unknown error"}`,
+          `  ! Could not verify outgoing autoscaler ${poolPrevHpa}; leaving ` +
+            `${poolPrevName} at its current replica count because an active HPA could immediately ` +
+            `undo the standby replica count: ${sanitizeForTerminal(hpaRead.stderr.trim()) || "unknown error"}`,
         );
         continue;
+      }
+      if (hpaRead.stdout.trim()) {
+        let parsedHpa: unknown = null;
+        try {
+          parsedHpa = JSON.parse(hpaRead.stdout);
+        } catch {
+          parsedHpa = null;
+        }
+        const ownership = verifyOwnedPoolHpa(parsedHpa, {
+          name: poolPrevHpa,
+          releaseName,
+          poolName,
+          buildId: previousBuildId,
+          deploymentName: poolPrevName,
+          namespace,
+        });
+        if (!ownership.owned) {
+          console.warn(
+            `  ! Conservative cleanup: keeping HPA ${poolPrevHpa} because its ownership or ` +
+              `scaleTargetRef could not be verified (${ownership.reason ?? "ambiguous"}).`,
+          );
+        } else {
+          if (!(await opts.stillCurrent())) return;
+          const hpaDelete = await execCapture(
+            "kubectl",
+            ["delete", "hpa", poolPrevHpa, "-n", namespace, "--ignore-not-found"],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          if (hpaDelete.exitCode !== 0) {
+            scaleDownFailed = true;
+            console.warn(
+              `  ! Could not remove outgoing autoscaler ${poolPrevHpa}; leaving ` +
+                `${poolPrevName} at its current replica count because that HPA could immediately ` +
+                `undo the standby replica count: ${sanitizeForTerminal(hpaDelete.stderr.trim()) || "unknown error"}`,
+            );
+            continue;
+          }
+        }
       }
       // Another promotion may have committed while kubectl removed the HPA.
       if (!(await opts.stillCurrent())) return;

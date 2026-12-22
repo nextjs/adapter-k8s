@@ -13,6 +13,7 @@ import {
   emitMetadataConfigMapName,
   renderCutoverJob,
 } from "../../../src/emit/templates/cutover-job.js";
+import { renderRouteExtUpdateJob } from "../../../src/emit/templates/route-ext-update-job.js";
 
 /**
  * Minimal recursive-descent evaluator for the Kubernetes CEL subset used in
@@ -886,6 +887,129 @@ describe("renderLifecycleServiceAccountAdmission (CWE-266)", () => {
         ).allowed,
       ).toBe(false);
     }
+  });
+
+  it("C-01: admits rendered route-ext-update-job for deploy-sa while rejecting CronJobs, tampered images/mounts, and probes", () => {
+    const releaseName = "my-app";
+    const namespace = "prod";
+    const deployer = "system:serviceaccount:ci:helm-deployer";
+    const rules = parsePolicyRules(
+      renderLifecycleServiceAccountAdmission({
+        releaseName,
+        namespace,
+        reserveDeployJob: true,
+        allowedDeployJobCreators: [deployer],
+      }),
+    );
+
+    // Strip Helm conditionals from rendered route-ext-update-job YAML so it parses as a real Job.
+    const rawJobYaml = renderRouteExtUpdateJob({
+      releaseName,
+      projectId: "my-proj",
+      buildId: "build-abc",
+    })
+      .replace(/\{\{-?[\s\S]*?-?\}\}/g, "")
+      .replace(/kubernetes\.io\/arch:\s*""/g, 'kubernetes.io/arch: "amd64"');
+    const routeExtJob = parseAllDocuments(rawJobYaml)[0]!.toJSON() as {
+      metadata: { name: string; labels: Record<string, string> };
+      spec: {
+        template: { metadata: { labels: Record<string, string> }; spec: Record<string, unknown> };
+      };
+    };
+
+    // 1. Authorized Job creation -> ALLOWED
+    expect(
+      evaluatePolicy(rules, { group: "batch", resource: "jobs", username: deployer }, routeExtJob)
+        .allowed,
+    ).toBe(true);
+
+    // 2. job-controller Pod creation (with K8s projected kube-api-access-* volume) -> ALLOWED
+    const routeExtPod = {
+      metadata: {
+        name: `${routeExtJob.metadata.name}-pod`,
+        labels: routeExtJob.spec.template.metadata.labels,
+      },
+      spec: structuredClone(routeExtJob.spec.template.spec),
+    };
+    (routeExtPod.spec.volumes as Array<Record<string, unknown>>).push({
+      name: "kube-api-access-xyz99",
+      projected: { sources: [] },
+    });
+    (
+      (routeExtPod.spec.containers as Array<Record<string, unknown>>)[0]!.volumeMounts as Array<
+        Record<string, unknown>
+      >
+    ).push({
+      name: "kube-api-access-xyz99",
+      mountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+      readOnly: true,
+    });
+    expect(
+      evaluatePolicy(
+        rules,
+        {
+          group: "",
+          resource: "pods",
+          username: "system:serviceaccount:kube-system:job-controller",
+        },
+        routeExtPod,
+      ).allowed,
+    ).toBe(true);
+
+    // 3. Unauthorized Pod creator selecting deploy-sa -> DENIED
+    expect(
+      evaluatePolicy(rules, { group: "", resource: "pods", username: "dev-user" }, routeExtPod)
+        .allowed,
+    ).toBe(false);
+
+    // 4. Unauthorized Job creator -> DENIED
+    expect(
+      evaluatePolicy(rules, { group: "batch", resource: "jobs", username: "dev-user" }, routeExtJob)
+        .allowed,
+    ).toBe(false);
+
+    // 5. CronJob selecting deploy-sa -> DENIED
+    const rogueCronJob = {
+      metadata: { name: "sneaky-cron", labels: routeExtJob.metadata.labels },
+      spec: { jobTemplate: { spec: { template: routeExtJob.spec.template } } },
+    };
+    expect(
+      evaluatePolicy(
+        rules,
+        { group: "batch", resource: "cronjobs", username: deployer },
+        rogueCronJob,
+      ).allowed,
+    ).toBe(false);
+
+    // 6. Wrong image -> DENIED
+    const wrongImageJob = structuredClone(routeExtJob);
+    (wrongImageJob.spec.template.spec.containers as Array<Record<string, unknown>>)[0]!.image =
+      "alpine:latest";
+    expect(
+      evaluatePolicy(rules, { group: "batch", resource: "jobs", username: deployer }, wrongImageJob)
+        .allowed,
+    ).toBe(false);
+
+    // 7. Mounting a foreign ConfigMap over /config -> DENIED
+    const wrongCmJob = structuredClone(routeExtJob);
+    (
+      (wrongCmJob.spec.template.spec.volumes as Array<Record<string, unknown>>)[0]!
+        .configMap as Record<string, unknown>
+    ).name = "attacker-cm";
+    expect(
+      evaluatePolicy(rules, { group: "batch", resource: "jobs", username: deployer }, wrongCmJob)
+        .allowed,
+    ).toBe(false);
+
+    // 8. Adding an exec livenessProbe -> DENIED
+    const probeJob = structuredClone(routeExtJob);
+    (probeJob.spec.template.spec.containers as Array<Record<string, unknown>>)[0]!.livenessProbe = {
+      exec: { command: ["/bin/sh", "-c", "id"] },
+    };
+    expect(
+      evaluatePolicy(rules, { group: "batch", resource: "jobs", username: deployer }, probeJob)
+        .allowed,
+    ).toBe(false);
   });
 
   it("wraps in Helm values gate and renders toJson creator checks when helmGated is true", () => {

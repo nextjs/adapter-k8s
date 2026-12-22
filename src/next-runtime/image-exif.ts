@@ -225,7 +225,10 @@ function hasExifPrefix(buf: Buffer, offset: number, length: number): boolean {
 }
 
 function sanitizeJpegExif(buf: Buffer): Buffer {
-  const keptParts: Buffer[] = [buf.subarray(0, 2)]; // SOI
+  // Coalesce contiguous non-EXIF byte spans so files without EXIF allocate zero subarrays and
+  // files with many segments allocate only O(EXIF segments) slices.
+  const keptParts: Buffer[] = [];
+  let keptStart = 0;
   let offset = 2;
   let foundExif = false;
   let orientation: number | null = null;
@@ -234,7 +237,6 @@ function sanitizeJpegExif(buf: Buffer): Buffer {
   while (offset < buf.length) {
     // Non-marker byte means we lost framing; preserve the remainder verbatim.
     if (buf[offset] !== 0xff) {
-      keptParts.push(buf.subarray(offset));
       break;
     }
 
@@ -242,7 +244,6 @@ function sanitizeJpegExif(buf: Buffer): Buffer {
     // Skip 0xFF fill bytes
     while (offset < buf.length && buf[offset] === 0xff) offset++;
     if (offset >= buf.length) {
-      keptParts.push(buf.subarray(markerStart));
       break;
     }
 
@@ -251,24 +252,20 @@ function sanitizeJpegExif(buf: Buffer): Buffer {
 
     // EOI or SOS: stop parsing headers; keep entropy-coded scan data untouched.
     if (marker === 0xda || marker === 0xd9) {
-      keptParts.push(buf.subarray(markerStart));
       break;
     }
 
     // Standalone markers without a 2-byte length field: TEM (0x01), RST0..RST7 (0xD0..0xD7), SOI (0xD8)
     if (marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
-      keptParts.push(buf.subarray(markerStart, offset));
       continue;
     }
 
     if (offset + 2 > buf.length) {
-      keptParts.push(buf.subarray(markerStart));
       break;
     }
 
     const segLen = buf.readUInt16BE(offset);
     if (segLen < 2) {
-      keptParts.push(buf.subarray(markerStart));
       break;
     }
 
@@ -277,6 +274,9 @@ function sanitizeJpegExif(buf: Buffer): Buffer {
     const payloadLen = Math.max(0, segEnd - payloadStart);
 
     if (marker === 0xe1 && hasExifPrefix(buf, payloadStart, payloadLen)) {
+      if (markerStart > keptStart) {
+        keptParts.push(buf.subarray(keptStart, markerStart));
+      }
       foundExif = true;
       if (orientation === null) {
         orientation = extractExifOrientation(buf.subarray(payloadStart + 6, segEnd));
@@ -284,15 +284,18 @@ function sanitizeJpegExif(buf: Buffer): Buffer {
       if (insertExifAtIndex === -1) {
         insertExifAtIndex = keptParts.length;
       }
+      keptStart = segEnd;
       offset = segEnd;
       continue;
     }
 
-    keptParts.push(buf.subarray(markerStart, segEnd));
     offset = segEnd;
   }
 
   if (!foundExif) return buf;
+  if (keptStart < buf.length) {
+    keptParts.push(buf.subarray(keptStart));
+  }
 
   if (orientation !== null) {
     const minimalTiff = buildMinimalExifTiff(orientation);
@@ -308,40 +311,51 @@ function sanitizeJpegExif(buf: Buffer): Buffer {
   return Buffer.concat(keptParts);
 }
 
+// ASCII FourCC constants compared via readUInt32BE to avoid allocating per-chunk strings.
+const FOURCC_EXIF = 0x45584946; // "EXIF"
+const FOURCC_VP8X = 0x56503858; // "VP8X"
+
 function sanitizeWebpExif(buf: Buffer): Buffer {
-  const chunks: Array<{ fourCC: string; data: Buffer }> = [];
+  // Coalesce contiguous unchanged chunk spans so inputs without EXIF (including chunk-flood
+  // payloads with millions of empty chunks) allocate O(1) memory and return `buf` directly.
+  const keptParts: Buffer[] = [];
+  let keptStart = 12;
   let offset = 12;
   let foundExif = false;
   let orientation: number | null = null;
-  let firstExifIndex = -1;
+  let firstExifPartIndex = -1;
+  let vp8xChunkOffset = -1;
 
   while (offset + 8 <= buf.length) {
-    const fourCC = buf.toString("ascii", offset, offset + 4);
+    const fourCC = buf.readUInt32BE(offset);
     const size = buf.readUInt32LE(offset + 4);
     const dataStart = offset + 8;
     const dataEnd = dataStart + size;
     if (dataEnd > buf.length) {
       // Truncated chunk: if it's an EXIF chunk, drop it safely; otherwise preserve.
-      if (fourCC === "EXIF") {
+      if (fourCC === FOURCC_EXIF) {
+        if (offset > keptStart) keptParts.push(buf.subarray(keptStart, offset));
         foundExif = true;
         if (orientation === null && dataStart < buf.length) {
           orientation = extractExifOrientation(buf.subarray(dataStart));
         }
-        if (firstExifIndex === -1) firstExifIndex = chunks.length;
-      } else {
-        chunks.push({ fourCC, data: buf.subarray(dataStart) });
+        if (firstExifPartIndex === -1) firstExifPartIndex = keptParts.length;
+        keptStart = buf.length;
       }
       break;
     }
 
-    if (fourCC === "EXIF") {
+    const paddedEnd = Math.min(dataEnd + (size & 1), buf.length);
+    if (fourCC === FOURCC_EXIF) {
+      if (offset > keptStart) keptParts.push(buf.subarray(keptStart, offset));
       foundExif = true;
       if (orientation === null) {
         orientation = extractExifOrientation(buf.subarray(dataStart, dataEnd));
       }
-      if (firstExifIndex === -1) firstExifIndex = chunks.length;
-    } else {
-      chunks.push({ fourCC, data: buf.subarray(dataStart, dataEnd) });
+      if (firstExifPartIndex === -1) firstExifPartIndex = keptParts.length;
+      keptStart = paddedEnd;
+    } else if (fourCC === FOURCC_VP8X && vp8xChunkOffset === -1 && size >= 1) {
+      vp8xChunkOffset = offset;
     }
 
     // RIFF chunks are padded to an even byte boundary.
@@ -349,52 +363,69 @@ function sanitizeWebpExif(buf: Buffer): Buffer {
   }
 
   if (!foundExif) return buf;
+  if (keptStart < buf.length) {
+    keptParts.push(buf.subarray(keptStart));
+  }
 
+  // Track where VP8X lands in the rebuilt buffer if we need to clear its EXIF flag (bit 3 = 0x08).
+  let vp8xFlagsOutOffset = -1;
   if (orientation !== null) {
     const minimalTiff = buildMinimalExifTiff(orientation);
-    chunks.splice(firstExifIndex, 0, { fourCC: "EXIF", data: minimalTiff });
-  } else {
-    // Clearing EXIF requires clearing the EXIF flag (bit 3 = 0x08) in VP8X if present so
-    // libwebp does not treat the missing EXIF chunk as a malformed container.
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i]!;
-      if (chunk.fourCC === "VP8X" && chunk.data.length >= 1) {
-        const patched = Buffer.from(chunk.data);
-        patched[0] = patched[0]! & ~0x08;
-        chunks[i] = { fourCC: "VP8X", data: patched };
-        break;
-      }
-    }
+    const exifChunk = Buffer.alloc(8 + minimalTiff.length);
+    exifChunk.write("EXIF", 0, "ascii");
+    exifChunk.writeUInt32LE(minimalTiff.length, 4);
+    minimalTiff.copy(exifChunk, 8);
+    keptParts.splice(firstExifPartIndex, 0, exifChunk);
   }
 
   let bodySize = 4; // "WEBP"
-  for (const chunk of chunks) {
-    bodySize += 8 + chunk.data.length + (chunk.data.length & 1);
+  for (const part of keptParts) {
+    if (
+      orientation === null &&
+      vp8xChunkOffset !== -1 &&
+      vp8xFlagsOutOffset === -1 &&
+      part.buffer === buf.buffer
+    ) {
+      const partStartInBuf = part.byteOffset - buf.byteOffset;
+      const partEndInBuf = partStartInBuf + part.byteLength;
+      if (vp8xChunkOffset >= partStartInBuf && vp8xChunkOffset + 9 <= partEndInBuf) {
+        vp8xFlagsOutOffset = 8 + bodySize + (vp8xChunkOffset - partStartInBuf) + 8;
+      }
+    }
+    bodySize += part.byteLength;
   }
 
-  const out = Buffer.alloc(8 + bodySize);
-  out.write("RIFF", 0, "ascii");
-  out.writeUInt32LE(bodySize, 4);
-  out.write("WEBP", 8, "ascii");
-  let writeOff = 12;
-  for (const chunk of chunks) {
-    out.write(chunk.fourCC, writeOff, "ascii");
-    out.writeUInt32LE(chunk.data.length, writeOff + 4);
-    chunk.data.copy(out, writeOff + 8);
-    writeOff += 8 + chunk.data.length;
-    if ((chunk.data.length & 1) !== 0) {
-      out[writeOff] = 0;
-      writeOff += 1;
-    }
+  const header = Buffer.alloc(12);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(bodySize, 4);
+  header.write("WEBP", 8, "ascii");
+  const out = Buffer.concat([header, ...keptParts]);
+  if (vp8xFlagsOutOffset !== -1 && vp8xFlagsOutOffset < out.length) {
+    // Clearing EXIF requires clearing the EXIF flag (bit 3 = 0x08) in VP8X so libwebp does not
+    // treat the missing EXIF chunk as a malformed container.
+    out[vp8xFlagsOutOffset] = out[vp8xFlagsOutOffset]! & ~0x08;
   }
   return out;
 }
 
-function isLegacyExifTextChunk(type: string, data: Uint8Array): boolean {
-  if (type !== "tEXt" && type !== "zTXt" && type !== "iTXt") return false;
-  if (data.length < RAW_EXIF_TEXT_PREFIX.length) return false;
+const PNG_TYPE_EXIF = 0x65584966; // "eXIf"
+const PNG_TYPE_TEXT = 0x74455874; // "tEXt"
+const PNG_TYPE_ZTXT = 0x7a545874; // "zTXt"
+const PNG_TYPE_ITXT = 0x69545874; // "iTXt"
+const PNG_TYPE_IEND = 0x49454e44; // "IEND"
+
+function isLegacyExifTextChunkAt(
+  buf: Buffer,
+  typeCode: number,
+  dataStart: number,
+  length: number,
+): boolean {
+  if (typeCode !== PNG_TYPE_TEXT && typeCode !== PNG_TYPE_ZTXT && typeCode !== PNG_TYPE_ITXT) {
+    return false;
+  }
+  if (length < RAW_EXIF_TEXT_PREFIX.length) return false;
   for (let i = 0; i < RAW_EXIF_TEXT_PREFIX.length; i++) {
-    if (data[i] !== RAW_EXIF_TEXT_PREFIX[i]) return false;
+    if (buf[dataStart + i] !== RAW_EXIF_TEXT_PREFIX[i]) return false;
   }
   return true;
 }
@@ -410,7 +441,10 @@ function buildPngChunk(type: string, data: Buffer): Buffer {
 }
 
 function sanitizePngExif(buf: Buffer): Buffer {
-  const keptParts: Buffer[] = [buf.subarray(0, 8)];
+  // Coalesce contiguous non-EXIF chunk spans so PNGs without EXIF (including files with many
+  // post-IDAT chunks) allocate O(1) memory and return `buf` untouched.
+  const keptParts: Buffer[] = [];
+  let keptStart = 0;
   let offset = 8;
   let foundExif = false;
   let orientation: number | null = null;
@@ -419,15 +453,15 @@ function sanitizePngExif(buf: Buffer): Buffer {
   while (offset + 12 <= buf.length) {
     const length = buf.readUInt32BE(offset);
     if (length > 0x7fffffff || offset + 12 + length > buf.length) {
-      keptParts.push(buf.subarray(offset));
       break;
     }
-    const type = buf.toString("ascii", offset + 4, offset + 8);
+    const typeCode = buf.readUInt32BE(offset + 4);
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;
     const chunkEnd = dataEnd + 4;
 
-    if (type === "eXIf") {
+    if (typeCode === PNG_TYPE_EXIF) {
+      if (offset > keptStart) keptParts.push(buf.subarray(keptStart, offset));
       foundExif = true;
       if (orientation === null) {
         orientation = extractExifOrientation(buf.subarray(dataStart, dataEnd));
@@ -435,20 +469,23 @@ function sanitizePngExif(buf: Buffer): Buffer {
       if (insertExifAtIndex === -1) {
         insertExifAtIndex = keptParts.length;
       }
-    } else if (isLegacyExifTextChunk(type, buf.subarray(dataStart, dataEnd))) {
+      keptStart = chunkEnd;
+    } else if (isLegacyExifTextChunkAt(buf, typeCode, dataStart, length)) {
+      if (offset > keptStart) keptParts.push(buf.subarray(keptStart, offset));
       foundExif = true;
-    } else {
-      keptParts.push(buf.subarray(offset, chunkEnd));
+      keptStart = chunkEnd;
     }
 
     offset = chunkEnd;
-    if (type === "IEND") {
-      if (offset < buf.length) keptParts.push(buf.subarray(offset));
+    if (typeCode === PNG_TYPE_IEND) {
       break;
     }
   }
 
   if (!foundExif) return buf;
+  if (keptStart < buf.length) {
+    keptParts.push(buf.subarray(keptStart));
+  }
 
   if (orientation !== null && insertExifAtIndex !== -1) {
     const cleanExif = buildPngChunk("eXIf", buildMinimalExifTiff(orientation));

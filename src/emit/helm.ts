@@ -303,6 +303,7 @@ export function generateHelmChart({
       ? "envoy-native"
       : "gke-native";
 
+  let retentionImage: string | undefined;
   if (config.retention?.enabled) {
     files["templates/retention-cleanup.yaml"] = renderRetentionCleanup({
       releaseName,
@@ -314,16 +315,9 @@ export function generateHelmChart({
     });
     const retentionRepo =
       config.containerStrategy === "shared-image" ? "nextjs-app" : `nextjs-app-${defaultPool}`;
-    const retentionImage = imageDigests?.[defaultPool]
+    retentionImage = imageDigests?.[defaultPool]
       ? `${imageRegistry}/${retentionRepo}@${imageDigests[defaultPool]!}`
       : undefined;
-    files["templates/lifecycle-admission-policy.yaml"] = renderLifecycleServiceAccountAdmission({
-      releaseName,
-      namespace: resolveK8sNamespace(namespace ?? compiledTarget?.plan.metadata.namespace),
-      reserveRetentionCleanup: true,
-      ...(retentionImage ? { retentionImage } : {}),
-      helmGated: true,
-    });
   }
   for (const poolName of pools.keys()) {
     // Per-pool env merges OVER the shared map, and per-pool envFrom is appended AFTER the
@@ -453,6 +447,19 @@ export function generateHelmChart({
         }),
       );
     }
+  }
+
+  const reserveRetentionCleanup = config.retention?.enabled === true;
+  const reserveDeployJob = "templates/deploy-service-account.yaml" in files;
+  if (reserveRetentionCleanup || reserveDeployJob) {
+    files["templates/lifecycle-admission-policy.yaml"] = renderLifecycleServiceAccountAdmission({
+      releaseName,
+      namespace: resolveK8sNamespace(namespace ?? compiledTarget?.plan.metadata.namespace),
+      reserveRetentionCleanup,
+      reserveDeployJob,
+      ...(retentionImage ? { retentionImage } : {}),
+      helmGated: true,
+    });
   }
 
   // S25: a secret-bearing template that is not in SECRET_CHART_FILES would be written 0644.

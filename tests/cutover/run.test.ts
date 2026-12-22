@@ -219,6 +219,28 @@ function cluster(overrides: ClusterOverrides = {}) {
       return ok(`${args[2]}|${overrides.newBuildReplicas ?? 1}`);
     }
     if (args[1] === "hpa" || args[1] === "horizontalpodautoscalers") {
+      if (args[0] === "get" && args.includes("-o") && args[args.indexOf("-o") + 1] === "json") {
+        const hpaName = args[2]!;
+        return ok(
+          JSON.stringify({
+            metadata: {
+              name: hpaName,
+              uid: `uid-${hpaName}`,
+              labels: {
+                "adapter-k8s.dev/release": RELEASE,
+                "app.kubernetes.io/name": RELEASE,
+              },
+            },
+            spec: {
+              scaleTargetRef: {
+                apiVersion: "apps/v1",
+                kind: "Deployment",
+                name: hpaName.replace(/-hpa$/, ""),
+              },
+            },
+          }),
+        );
+      }
       if (args[0] === "delete") {
         events.push(`delete-hpa:${args[2]}`);
         return ok();

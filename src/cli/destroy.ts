@@ -3,7 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
-import { cliServiceAccountEmail, deployExtRoleId, deployServiceAccountEmail } from "./init.js";
+import {
+  cliServiceAccountEmail,
+  deployExtRoleId,
+  deployExtWriteRoleId,
+  deployServiceAccountEmail,
+} from "./init.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { INTERNAL_SECRET_COMPONENT } from "../emit/templates/internal-secret.js";
 import { ROUTING_MANIFEST_SNAPSHOT_COMPONENT } from "../emit/templates/routing-manifest-configmap.js";
@@ -362,8 +367,8 @@ export function buildReleaseScopedGcpResources(
         "--quiet",
       ],
     },
-    // The least-privilege custom role bound to the deploy SA (created by init) is
-    // release-scoped — remove it with the rest of the release teardown.
+    // The least-privilege custom roles bound to the deploy SA (created by init) are
+    // release-scoped — remove both read and write roles with the rest of the release teardown.
     {
       desc: `custom IAM role "${deployExtRoleId(releaseName)}"`,
       args: [
@@ -371,6 +376,17 @@ export function buildReleaseScopedGcpResources(
         "roles",
         "delete",
         deployExtRoleId(releaseName),
+        `--project=${projectId}`,
+        "--quiet",
+      ],
+    },
+    {
+      desc: `custom IAM write role "${deployExtWriteRoleId(releaseName)}"`,
+      args: [
+        "iam",
+        "roles",
+        "delete",
+        deployExtWriteRoleId(releaseName),
         `--project=${projectId}`,
         "--quiet",
       ],

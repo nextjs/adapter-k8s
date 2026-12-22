@@ -1,5 +1,5 @@
 // tests/manifest.test.ts
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1035,39 +1035,45 @@ describe("buildRoutingManifest public files", () => {
     ]);
   });
 
-  it("warns without throwing on potentially backtracking routeGraph has/missing conditions", () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
+  it.each([
+    "beforeMiddleware",
+    "beforeFiles",
+    "afterFiles",
+    "dynamicRoutes",
+    "onMatch",
+    "fallback",
+  ] as const)(
+    "fails the build on backtracking routeGraph.%s has/missing conditions (CWE-1333)",
+    (bucket) => {
       const outputs = mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] });
       const pools = new Map<string, PoolDefinition>([
         ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
       ]);
-      const routing = mockRouting({
-        beforeFiles: [
-          {
-            sourceRegex: "^/guarded$",
-            has: [{ type: "header", key: "x-val", value: "^(a+)+$" }],
-          },
-        ] as any,
-      });
-      expect(() =>
-        buildRoutingManifest({
-          routing,
-          outputs,
-          pools,
-          buildId: "b",
-          basePath: "",
-          i18n: null,
-          trailingSlash: false,
-          nextVersion: "16.2.0",
-          projectDir: "/app",
-        }),
-      ).not.toThrow();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("routeGraph.beforeFiles"));
-    } finally {
-      warn.mockRestore();
-    }
-  });
+      for (const field of ["has", "missing"] as const) {
+        const routing = mockRouting({
+          [bucket]: [
+            {
+              sourceRegex: "^/guarded$",
+              [field]: [{ type: "header", key: "x-val", value: "^(a+)+$" }],
+            },
+          ] as any,
+        });
+        expect(() =>
+          buildRoutingManifest({
+            routing,
+            outputs,
+            pools,
+            buildId: "b",
+            basePath: "",
+            i18n: null,
+            trailingSlash: false,
+            nextVersion: "16.5.1",
+            projectDir: "/app",
+          }),
+        ).toThrow(new RegExp(`routeGraph\\.${bucket}.*unsafe ${field}\\.header`, "i"));
+      }
+    },
+  );
 
   it("fails the build on backtracking middleware matcher sourceRegex (CWE-1333)", () => {
     const outputs = mockOutputs({

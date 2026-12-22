@@ -46,6 +46,7 @@ import {
   EMIT_METADATA_MOUNT_DIR,
   cutoverServiceAccountName,
 } from "./cutover-job.js";
+import { ROUTE_EXT_JOB_IMAGE } from "./route-ext-update-job.js";
 
 const POD_CONTROLLER_USERNAMES = [
   "system:serviceaccount:kube-system:job-controller",
@@ -65,6 +66,8 @@ export interface LifecycleServiceAccountAdmissionOptions {
   reserveRetentionCleanup?: boolean;
   /** Include the GitOps cutover-job ServiceAccount reservation rules. */
   reserveCutoverJob?: boolean;
+  /** Include the Workload-Identity deploy-sa (`<release>-deploy-sa`) reservation rules. */
+  reserveDeployJob?: boolean;
   /** Optional exact digest-pinned image reference required for the retention-cleanup container. */
   retentionImage?: string;
   /** Optional exact digest-pinned image reference required for the cutover-job container. */
@@ -80,6 +83,12 @@ export interface LifecycleServiceAccountAdmissionOptions {
    * In Helm-gated templates, `.Values.admission.allowedCutoverJobCreators` can also supply this.
    */
   allowedCutoverJobCreators?: readonly string[];
+  /**
+   * Optional static list of Kubernetes usernames authorized to create/update `batch/v1` Jobs
+   * selecting `<release>-deploy-sa` (the Workload-Identity traffic-extension registration Job).
+   * In Helm-gated templates, `.Values.admission.allowedDeployJobCreators` can also supply this.
+   */
+  allowedDeployJobCreators?: readonly string[];
   /**
    * Wrap the emitted YAML in a Helm values gate (`admission.reserveLifecycleServiceAccounts`).
    * Keep false for standalone cluster-admin manifests.
@@ -182,6 +191,39 @@ function buildCutoverContainerClauses(
   return clauses;
 }
 
+function buildDeployJobContainerClauses(
+  specPath: string,
+  releaseName: string,
+  allowProjectedServiceAccountVolume = false,
+): string[] {
+  const c = `${specPath}.containers[0]`;
+  const allowedMounts = [
+    `(m.name == 'config' && m.mountPath == '/config' && has(m.readOnly) && m.readOnly == true)`,
+    `(m.name == 'tmp' && m.mountPath == '/tmp')`,
+    ...(allowProjectedServiceAccountVolume ? [KUBE_API_ACCESS_MOUNT_CLAUSE] : []),
+  ];
+  const allowedVolumes = [
+    `(v.name == 'config' && has(v.configMap) && v.configMap.name == ${celStringLiteral(`${releaseName}-route-ext-config`)})`,
+    `(v.name == 'tmp' && has(v.emptyDir))`,
+    ...(allowProjectedServiceAccountVolume ? [KUBE_API_ACCESS_VOLUME_CLAUSE] : []),
+  ];
+  return [
+    `(!has(${specPath}.initContainers) || size(${specPath}.initContainers) == 0)`,
+    `size(${specPath}.containers) == 1`,
+    `${c}.name == 'update-ext'`,
+    `${c}.image == ${celStringLiteral(ROUTE_EXT_JOB_IMAGE)}`,
+    `${c}.command == ['/bin/sh', '-c']`,
+    `(!has(${c}.env) || ${c}.env.all(e, e.name in ['CLOUDSDK_CORE_PROJECT', 'CLOUDSDK_CONFIG']))`,
+    `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
+    `!has(${c}.lifecycle)`,
+    `!has(${c}.livenessProbe)`,
+    `!has(${c}.readinessProbe)`,
+    `!has(${c}.startupProbe)`,
+    `(!has(${c}.volumeMounts) || ${c}.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr) && (${allowedMounts.join(" || ")})))`,
+    `(!has(${specPath}.volumes) || ${specPath}.volumes.all(v, ${allowedVolumes.join(" || ")}))`,
+  ];
+}
+
 /**
  * Render a Kubernetes `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy +
  * ValidatingAdmissionPolicyBinding that binds the adapter's lifecycle ServiceAccounts strictly to
@@ -197,10 +239,12 @@ export function renderLifecycleServiceAccountAdmission(
     namespace,
     reserveRetentionCleanup = false,
     reserveCutoverJob = false,
+    reserveDeployJob = false,
     retentionImage,
     cutoverImage,
     emitMetadataConfigMapName,
     allowedCutoverJobCreators,
+    allowedDeployJobCreators,
     helmGated = false,
   } = options;
   assertSafeReleaseName(releaseName);
@@ -208,7 +252,7 @@ export function renderLifecycleServiceAccountAdmission(
   if (emitMetadataConfigMapName !== undefined) {
     assertSafeKubernetesObjectName(emitMetadataConfigMapName, "emit-metadata ConfigMap");
   }
-  if (!reserveRetentionCleanup && !reserveCutoverJob) {
+  if (!reserveRetentionCleanup && !reserveCutoverJob && !reserveDeployJob) {
     return "";
   }
 
@@ -357,6 +401,76 @@ export function renderLifecycleServiceAccountAdmission(
         `!has(object.spec.jobTemplate.spec.template.spec.serviceAccountName) || ` +
         `object.spec.jobTemplate.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)}`,
       message: `ServiceAccount ${sa} may not be selected on CronJobs; release ${releaseName}'s cutover workflow runs only as a per-build Job.`,
+    });
+  }
+
+  if (reserveDeployJob) {
+    const sa = `${releaseName}-deploy-sa`;
+    const podClauses = [
+      `request.userInfo.username in ${podControllersList}`,
+      `has(object.metadata.labels)`,
+      `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
+      `object.metadata.labels['app.kubernetes.io/component'] == 'route-ext-job'`,
+      ...buildDeployJobContainerClauses("object.spec", releaseName, true),
+    ];
+    validations.push({
+      expression:
+        `!(${isPodCreateOrUpdate}) || object.spec.serviceAccountName != ${celStringLiteral(sa)} || (` +
+        podClauses.join(" && ") +
+        `)`,
+      message: `ServiceAccount ${sa} may only be used by job-controller Pods running release ${releaseName}'s route-ext-job contract.`,
+    });
+    validations.push({
+      expression: `!(${isPodEphemeralContainers}) || object.spec.serviceAccountName != ${celStringLiteral(sa)}`,
+      message: `Ephemeral containers may not be attached to Pods using ServiceAccount ${sa}.`,
+    });
+
+    const jobContract = [
+      `has(object.metadata.labels)`,
+      `object.metadata.labels['app.kubernetes.io/name'] == ${celStringLiteral(releaseName)}`,
+      `object.metadata.labels['app.kubernetes.io/component'] == 'route-ext-job'`,
+      ...buildDeployJobContainerClauses("object.spec.template.spec", releaseName, false),
+    ].join(" && ");
+    if (allowedDeployJobCreators && allowedDeployJobCreators.length > 0) {
+      const list = `[${allowedDeployJobCreators.map(celStringLiteral).join(", ")}]`;
+      validations.push({
+        expression:
+          `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+          `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
+          `(request.userInfo.username in ${list} && ${jobContract})`,
+        message: `ServiceAccount ${sa} may only be selected on route-ext Jobs created by an authorized deployer identity.`,
+      });
+    } else if (helmGated) {
+      const prefix =
+        `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+        `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || (`;
+      const helmCreatorCheck =
+        `{{- if and .Values.admission .Values.admission.allowedDeployJobCreators }}` +
+        `request.userInfo.username in [` +
+        `{{- range $i, $u := .Values.admission.allowedDeployJobCreators }}` +
+        `{{- if $i }}, {{ end }}{{ $u | toJson }}` +
+        `{{- end }}] && {{- end }}`;
+      validations.push({
+        expression: `${escapeHelmActions(prefix)}${helmCreatorCheck}${escapeHelmActions(`${jobContract})`)}`,
+        message: `ServiceAccount ${sa} may only be selected on route-ext Jobs matching release ${releaseName}'s contract and authorized creator policy.`,
+        rawExpression: true,
+      });
+    } else {
+      validations.push({
+        expression:
+          `!(${isBatchJob}) || !has(object.spec.template.spec.serviceAccountName) || ` +
+          `object.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)} || ` +
+          `(${jobContract})`,
+        message: `ServiceAccount ${sa} may only be selected on route-ext Jobs matching release ${releaseName}'s contract.`,
+      });
+    }
+
+    validations.push({
+      expression:
+        `!(${isBatchCronJob}) || ` +
+        `!has(object.spec.jobTemplate.spec.template.spec.serviceAccountName) || ` +
+        `object.spec.jobTemplate.spec.template.spec.serviceAccountName != ${celStringLiteral(sa)}`,
+      message: `ServiceAccount ${sa} may not be selected on CronJobs; release ${releaseName}'s route-ext registration runs only as a per-build Job.`,
     });
   }
 

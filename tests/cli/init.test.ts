@@ -5,8 +5,13 @@ import {
   runInit,
   cliServiceAccountEmail,
   deployExtRoleId,
+  deployExtWriteRoleId,
+  deployExtWriteIamCondition,
   deployServiceAccountEmail,
+  DEPLOY_EXT_READ_PERMISSIONS,
+  DEPLOY_EXT_WRITE_PERMISSIONS,
   DEPLOY_EXT_ROLE_PERMISSIONS,
+  LEGACY_DEPLOY_PROJECT_ROLES,
 } from "../../src/cli/init.js";
 import { renderDeployServiceAccount } from "../../src/emit/templates/deploy-service-account.js";
 import { gcpDnsAuthorizationName } from "../../src/emit/templates/utils.js";
@@ -142,23 +147,50 @@ describe("buildInitGcloudCommands", () => {
     expect(writerGrants[0]!.args).not.toContain("projects");
   });
 
-  it("M9: binds the release-scoped custom role instead of the broad admin roles", () => {
+  it("M9 / C-01 / C-02: binds split read + resource-conditioned write custom roles and revokes legacy admin roles", () => {
     const commands = buildInitGcloudCommands({
       projectId: "my-project",
       region: "us-central1",
       bucket: "my-project-nextjs-static",
       releaseName: "my-app",
     });
-    const flat = commands.map((c) => c.args.join(" ")).join("\n");
+    const addFlat = commands
+      .filter((c) => c.args.includes("add-iam-policy-binding"))
+      .map((c) => c.args.join(" "))
+      .join("\n");
 
-    expect(flat).not.toContain("roles/networkservices.admin");
-    expect(flat).not.toContain("roles/compute.loadBalancerAdmin");
+    expect(addFlat).not.toContain("roles/networkservices.admin");
+    expect(addFlat).not.toContain("roles/compute.loadBalancerAdmin");
+    expect(addFlat).not.toContain("roles/compute.viewer");
+    expect(addFlat).not.toContain("roles/artifactregistry.repoAdmin");
 
-    const customBinding = commands.find((c) =>
-      c.args.some((a) => a.includes(`projects/my-project/roles/${deployExtRoleId("my-app")}`)),
+    const readBinding = commands.find(
+      (c) =>
+        c.args.includes("add-iam-policy-binding") &&
+        c.args.some((a) => a.includes(`projects/my-project/roles/${deployExtRoleId("my-app")}`)),
     );
-    expect(customBinding).toBeDefined();
-    expect(customBinding!.args).toContain("add-iam-policy-binding");
+    expect(readBinding).toBeDefined();
+
+    const writeBinding = commands.find(
+      (c) =>
+        c.args.includes("add-iam-policy-binding") &&
+        c.args.some((a) =>
+          a.includes(`projects/my-project/roles/${deployExtWriteRoleId("my-app")}`),
+        ),
+    );
+    expect(writeBinding).toBeDefined();
+    expect(writeBinding!.args.join(" ")).toContain(
+      `--condition=expression=${deployExtWriteIamCondition("my-app", "my-project")}`,
+    );
+    expect(writeBinding!.args).not.toContain("--condition=None");
+
+    // C-02: all legacy privileged roles are explicitly revoked on re-init.
+    for (const legacyRole of [...LEGACY_DEPLOY_PROJECT_ROLES, "roles/artifactregistry.repoAdmin"]) {
+      const revoke = commands.find(
+        (c) => c.args.includes("remove-iam-policy-binding") && c.args.includes(legacyRole),
+      );
+      expect(revoke, `expected revocation for ${legacyRole}`).toBeDefined();
+    }
   });
 
   it("NetworkPolicy: Autopilot clusters never get --enable-network-policy (it is rejected)", () => {
@@ -241,15 +273,20 @@ describe("S6: the deploy GSA is split from the CLI GSA", () => {
     }
   });
 
-  it("leaves the deploy SA with the release-scoped traffic-extension role only", () => {
+  it("leaves the deploy SA with the split read + resource-conditioned write traffic-extension roles only", () => {
     const deployGrants = commands.filter(
       (c) => c.args.includes("add-iam-policy-binding") && c.args.includes(DEPLOY_SA),
     );
-    // Exactly one grant TO the deploy SA: the custom role. (The Workload Identity binding is
-    // a grant ON it, with the KSA as the member — asserted separately below.)
-    expect(deployGrants).toHaveLength(1);
+    // Exactly two grants TO the deploy SA: read-only discovery role + resource-conditioned write role.
+    expect(deployGrants).toHaveLength(2);
     expect(deployGrants[0]!.args).toContain(
       `projects/my-project/roles/${deployExtRoleId("my-app")}`,
+    );
+    expect(deployGrants[1]!.args).toContain(
+      `projects/my-project/roles/${deployExtWriteRoleId("my-app")}`,
+    );
+    expect(deployGrants[1]!.args.join(" ")).toContain(
+      `expression=${deployExtWriteIamCondition("my-app", "my-project")}`,
     );
   });
 
@@ -420,7 +457,9 @@ describe("runInit", () => {
       const revokes = execCapture.mock.calls
         .map(([, args]) => args)
         .filter((a) => a.includes("remove-iam-policy-binding"));
-      expect(revokes).toHaveLength(2);
+      // 2 moved grants (storage.objectAdmin, artifactregistry.writer) + 4 legacy privileged grants
+      // (networkservices.admin, compute.loadBalancerAdmin, compute.viewer, artifactregistry.repoAdmin).
+      expect(revokes).toHaveLength(6);
       const deploySa = `serviceAccount:${deployServiceAccountEmail(VALID.releaseName, VALID.projectId)}`;
       for (const argv of revokes) expect(argv).toContain(deploySa);
       // ...and the grants went to the CLI SA in the same run.
@@ -448,7 +487,7 @@ describe("runInit", () => {
       const revokeAttempts = execCapture.mock.calls
         .map(([, args]) => args)
         .filter((a) => a.includes("remove-iam-policy-binding"));
-      expect(revokeAttempts).toHaveLength(2);
+      expect(revokeAttempts).toHaveLength(6);
       expect(scaffold.generateInfrastructureJson).toHaveBeenCalled();
     });
 
@@ -463,7 +502,7 @@ describe("runInit", () => {
     });
   });
 
-  it("creates the custom traffic-extension role and binds it (never the admin roles)", async () => {
+  it("creates both custom traffic-extension roles (read + write) and binds them (never granting admin roles)", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
     mockScaffold();
     execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
@@ -471,18 +510,33 @@ describe("runInit", () => {
     await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
 
     const calls = execCapture.mock.calls.map(([, args]) => args);
-    const roleCreate = calls.find((a) => a.includes("roles") && a.includes("create"));
-    expect(roleCreate).toBeDefined();
-    expect(roleCreate!).toContain(deployExtRoleId(VALID.releaseName));
-    for (const perm of DEPLOY_EXT_ROLE_PERMISSIONS) {
-      expect(roleCreate!.join(" ")).toContain(perm);
+    const roleCreates = calls.filter((a) => a.includes("roles") && a.includes("create"));
+    expect(roleCreates).toHaveLength(2);
+    const readCreate = roleCreates.find((a) => a.includes(deployExtRoleId(VALID.releaseName)));
+    const writeCreate = roleCreates.find((a) =>
+      a.includes(deployExtWriteRoleId(VALID.releaseName)),
+    );
+    expect(readCreate).toBeDefined();
+    expect(writeCreate).toBeDefined();
+    for (const perm of DEPLOY_EXT_READ_PERMISSIONS) {
+      expect(readCreate!.join(" ")).toContain(perm);
+      expect(writeCreate!.join(" ")).not.toContain(perm);
     }
-    const flat = calls.map((a) => a.join(" ")).join("\n");
-    expect(flat).not.toContain("roles/networkservices.admin");
-    expect(flat).not.toContain("roles/compute.loadBalancerAdmin");
+    for (const perm of DEPLOY_EXT_WRITE_PERMISSIONS) {
+      expect(writeCreate!.join(" ")).toContain(perm);
+      expect(readCreate!.join(" ")).not.toContain(perm);
+    }
+    const addFlat = calls
+      .filter((a) => a.includes("add-iam-policy-binding"))
+      .map((a) => a.join(" "))
+      .join("\n");
+    expect(addFlat).not.toContain("roles/networkservices.admin");
+    expect(addFlat).not.toContain("roles/compute.loadBalancerAdmin");
+    expect(addFlat).not.toContain("roles/compute.viewer");
+    expect(addFlat).not.toContain("roles/artifactregistry.repoAdmin");
   });
 
-  it("updates the custom role when it already exists (idempotent)", async () => {
+  it("updates both custom roles when they already exist (idempotent)", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
     mockScaffold();
     execCapture.mockImplementation(async (_cmd, args) => {
@@ -495,11 +549,19 @@ describe("runInit", () => {
     await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
 
     const calls = execCapture.mock.calls.map(([, args]) => args);
-    const roleUpdate = calls.find((a) => a.includes("roles") && a.includes("update"));
-    expect(roleUpdate).toBeDefined();
-    expect(roleUpdate!).toContain(deployExtRoleId(VALID.releaseName));
-    for (const perm of DEPLOY_EXT_ROLE_PERMISSIONS) {
-      expect(roleUpdate!.join(" ")).toContain(perm);
+    const roleUpdates = calls.filter((a) => a.includes("roles") && a.includes("update"));
+    expect(roleUpdates).toHaveLength(2);
+    const readUpdate = roleUpdates.find((a) => a.includes(deployExtRoleId(VALID.releaseName)));
+    const writeUpdate = roleUpdates.find((a) =>
+      a.includes(deployExtWriteRoleId(VALID.releaseName)),
+    );
+    expect(readUpdate).toBeDefined();
+    expect(writeUpdate).toBeDefined();
+    for (const perm of DEPLOY_EXT_READ_PERMISSIONS) {
+      expect(readUpdate!.join(" ")).toContain(perm);
+    }
+    for (const perm of DEPLOY_EXT_WRITE_PERMISSIONS) {
+      expect(writeUpdate!.join(" ")).toContain(perm);
     }
   });
 
@@ -755,26 +817,39 @@ describe("runInit", () => {
   it("undeletes a soft-deleted custom IAM role before retrying update", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
     mockScaffold();
-    let undeleted = false;
+    const undeletedRoles = new Set<string>();
     execCapture.mockImplementation(async (_cmd, args) => {
       if (args[0] === "iam" && args[1] === "roles" && args[2] === "create") {
         return { exitCode: 1, stdout: "", stderr: "ERROR: ALREADY_EXISTS in a deleted state" };
       }
-      if (args[0] === "iam" && args[1] === "roles" && args[2] === "update" && !undeleted) {
-        return { exitCode: 1, stdout: "", stderr: "ERROR: Cannot update a deleted role" };
+      if (args[0] === "iam" && args[1] === "roles" && args[2] === "update") {
+        const roleId = args[3]!;
+        if (!undeletedRoles.has(roleId)) {
+          return { exitCode: 1, stdout: "", stderr: "ERROR: Cannot update a deleted role" };
+        }
       }
       if (args[0] === "iam" && args[1] === "roles" && args[2] === "undelete") {
-        undeleted = true;
+        undeletedRoles.add(args[3]!);
         return { exitCode: 0, stdout: "", stderr: "" };
       }
       return { exitCode: 0, stdout: "", stderr: "" };
     });
 
     await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-    expect(undeleted).toBe(true);
+    expect(undeletedRoles.has(deployExtRoleId(VALID.releaseName))).toBe(true);
+    expect(undeletedRoles.has(deployExtWriteRoleId(VALID.releaseName))).toBe(true);
     const roleCalls = execCapture.mock.calls
       .filter(([, args]) => args[0] === "iam" && args[1] === "roles")
       .map(([, args]) => args[2]);
-    expect(roleCalls).toEqual(["create", "update", "undelete", "update"]);
+    expect(roleCalls).toEqual([
+      "create",
+      "update",
+      "undelete",
+      "update",
+      "create",
+      "update",
+      "undelete",
+      "update",
+    ]);
   });
 });

@@ -117,12 +117,12 @@ function assertSafeRouteGraphSources(
 }
 
 /**
- * Advisory ReDoS check for `next.config` rewrites/redirects/headers `has`/`missing` conditions.
- * Unlike middleware matchers (which throw because degrading silently narrows auth coverage),
- * `routeGraph` conditions are evaluated inside `@next/routing` and valid `next start` apps may
- * carry complex patterns — warn so authors see the hazard without breaking builds.
+ * Fail-closed ReDoS check for `next.config` rewrites/redirects/headers `has`/`missing` conditions
+ * across all routeGraph buckets. `@next/routing` evaluates these regexes synchronously against
+ * client-controlled headers/cookies/queries/hosts on the routing event loop, so an unsafe pattern
+ * lets a single small request stall unrelated traffic and health checks (CWE-1333).
  */
-function warnUnsafeRouteGraphConditions(routing: BuildCompleteContext["routing"]): void {
+function assertSafeRouteGraphConditions(routing: BuildCompleteContext["routing"]): void {
   for (const bucket of ROUTE_GRAPH_CONDITION_BUCKETS) {
     const routes = routing[bucket] as
       | Array<{
@@ -132,18 +132,21 @@ function warnUnsafeRouteGraphConditions(routing: BuildCompleteContext["routing"]
         }>
       | undefined;
     if (!Array.isArray(routes)) continue;
-    for (const route of routes) {
+    for (let i = 0; i < routes.length; i++) {
+      const route = routes[i];
+      if (!route) continue;
       for (const field of ["has", "missing"] as const) {
         for (const cond of route[field] ?? []) {
           if (cond.value === undefined) continue;
           const unsafe = unsafeConditionPattern(cond.value);
           if (!unsafe) continue;
-          console.warn(
-            `[adapter-k8s] Route rule in routeGraph.${bucket} (${JSON.stringify(route.sourceRegex ?? "")}) ` +
-              `has a potentially backtracking ${field}.${cond.type} condition` +
+          throw new Error(
+            `Route rule in routeGraph.${bucket}[${i}] (${JSON.stringify(route.sourceRegex ?? "")}) ` +
+              `has an unsafe ${field}.${cond.type} condition` +
               `${cond.key ? ` on ${JSON.stringify(cond.key)}` : ""}: ` +
-              `${JSON.stringify(cond.value)} — ${unsafe}. Consider rewriting it without nested ` +
-              `quantifiers or repeated alternation to avoid per-request ReDoS.`,
+              `${JSON.stringify(cond.value)} — ${unsafe}. Route conditions run synchronously ` +
+              `against public request inputs in both routing and pool tiers; rewrite the ` +
+              `condition without nested quantifiers or ambiguous alternation.`,
           );
         }
       }
@@ -631,7 +634,7 @@ export function buildRoutingManifest({
   }
 
   assertSafeRouteGraphSources(routing, caseSensitive);
-  warnUnsafeRouteGraphConditions(routing);
+  assertSafeRouteGraphConditions(routing);
 
   const previewIdentity = readPreviewIdentity(resolvedDistDir);
   const htmlLimitedBotsSource =

@@ -18,6 +18,7 @@ import {
   gcpServiceAccountId,
   defaultGkeClusterName,
   resolveK8sNamespace,
+  routingServiceResourceNames,
 } from "../emit/templates/utils.js";
 
 export interface InitOptions {
@@ -45,30 +46,75 @@ export interface GcloudCommand {
   args: string[];
 }
 
-// M9: least-privilege stand-in for the project-level roles/networkservices.admin and
-// roles/compute.loadBalancerAdmin grants. Covers exactly the gcloud calls made by the
-// traffic-extension update Job (src/emit/templates/route-ext-update-job.ts).
-export const DEPLOY_EXT_ROLE_PERMISSIONS = [
+// M9 / C-01: least-privilege split for the Workload-Identity-bound deploy SA.
+// Discovery/read-only permissions stay on `deployExtRoleId(releaseName)` (project-level read-only,
+// since `list` calls cannot carry a single-resource name condition; updating this existing role
+// in-place also drops writes from any pre-existing unconditional binding on re-init).
+export const DEPLOY_EXT_READ_PERMISSIONS = [
   "compute.addresses.get",
   "compute.forwardingRules.list",
   "compute.networkEndpointGroups.list",
   "compute.backendServices.get",
-  "compute.backendServices.update",
   "compute.healthChecks.get",
+  "compute.healthChecks.useReadOnly",
+  "networkservices.lbTrafficExtensions.get",
+] as const;
+
+// Write permissions live on a separate custom role (`deployExtWriteRoleId(releaseName)`) bound
+// ONLY with a GCP IAM Condition (`deployExtWriteIamCondition`) restricting `resource.name` to this
+// release's exact backend service, readiness health check, and traffic extension.
+export const DEPLOY_EXT_WRITE_PERMISSIONS = [
+  "compute.backendServices.update",
   "compute.healthChecks.create",
   "compute.healthChecks.update",
-  "compute.healthChecks.useReadOnly",
   "networkservices.lbTrafficExtensions.create",
   "networkservices.lbTrafficExtensions.update",
-  "networkservices.lbTrafficExtensions.get",
+] as const;
+
+// Full union of permissions required by the traffic-extension update Job
+// (src/emit/templates/route-ext-update-job.ts).
+export const DEPLOY_EXT_ROLE_PERMISSIONS = [
+  ...DEPLOY_EXT_READ_PERMISSIONS,
+  ...DEPLOY_EXT_WRITE_PERMISSIONS,
+] as const;
+
+// C-02: historical over-privileged project-level IAM roles that earlier releases bound to
+// `<release>-deploy`. Re-running `init` explicitly revokes them after binding the replacement
+// least-privilege roles so upgraded installations converge instead of retaining admin grants.
+export const LEGACY_DEPLOY_PROJECT_ROLES = [
+  "roles/networkservices.admin",
+  "roles/compute.loadBalancerAdmin",
+  "roles/compute.viewer",
 ] as const;
 
 // GCP custom role IDs forbid hyphens (^[a-zA-Z0-9_]{3,64}$), so derive the id from the
 // release name with `-` → `_`. Validate here since init creates the role before
-// deriving the service accounts. The prefix and validated release fit in 64 chars.
+// deriving the service accounts. Both prefixes + 40-char release fit within 64 chars.
 export function deployExtRoleId(releaseName: string): string {
   assertSafeReleaseName(releaseName);
   return `nextjs_deploy_ext_${releaseName.replace(/-/g, "_")}`;
+}
+
+export function deployExtWriteRoleId(releaseName: string): string {
+  assertSafeReleaseName(releaseName);
+  return `nextjs_deploy_ext_w_${releaseName.replace(/-/g, "_")}`;
+}
+
+/**
+ * GCP IAM CEL condition scoping the deploy SA's write custom role strictly to this release's
+ * global routing backend service, readiness health check, and LB traffic extension.
+ */
+export function deployExtWriteIamCondition(releaseName: string, projectId: string): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeProjectId(projectId);
+  const backendService = routingServiceResourceNames(releaseName).service;
+  const healthCheck = `${releaseName}-routing-ready-hc`;
+  const trafficExtension = `${releaseName}-traffic-ext`;
+  return (
+    `resource.name == "//compute.googleapis.com/projects/${projectId}/global/backendServices/${backendService}" || ` +
+    `resource.name == "//compute.googleapis.com/projects/${projectId}/global/healthChecks/${healthCheck}" || ` +
+    `resource.name == "//networkservices.googleapis.com/projects/${projectId}/locations/global/lbTrafficExtensions/${trafficExtension}"`
+  );
 }
 
 /**
@@ -364,12 +410,11 @@ export function buildInitGcloudCommands(options: {
   // identity.
 
   // --- Deploy Service Account (Workload Identity for Helm hook Jobs) ---
-  // M9: the route-ext update Job gets a release-scoped CUSTOM role (created/updated
-  // imperatively in runInit before these commands run) bound at project level, instead
-  // of the broad networkservices.admin + compute.loadBalancerAdmin roles it used to
-  // receive. compute.viewer remains for generic read-only diagnostics.
+  // M9 / C-01: bind discovery reads on `deployExtRoleId` unconditionally at project level, and
+  // bind write permissions on `deployExtWriteRoleId` with a strict GCP IAM Condition scoping
+  // `resource.name` to this release's exact backend service, health check, and traffic extension.
   commands.push({
-    description: "Grant deploy SA release-scoped traffic-extension role",
+    description: "Grant deploy SA release-scoped traffic-extension read role",
     command: "gcloud",
     args: [
       "projects",
@@ -383,12 +428,64 @@ export function buildInitGcloudCommands(options: {
       "--quiet",
     ],
   });
+  commands.push({
+    description:
+      "Grant deploy SA release-scoped traffic-extension write role (resource-conditioned)",
+    command: "gcloud",
+    args: [
+      "projects",
+      "add-iam-policy-binding",
+      projectId,
+      "--member",
+      `serviceAccount:${deploySa}`,
+      "--role",
+      `projects/${projectId}/roles/${deployExtWriteRoleId(releaseName)}`,
+      `--condition=expression=${deployExtWriteIamCondition(releaseName, projectId)},title=adapter-k8s-${releaseName}-ext-writes,description=Scope traffic-extension writes to release ${releaseName} resources`,
+      "--quiet",
+    ],
+  });
 
-  // S6/S27 (SECURITY). The project-wide `roles/compute.viewer` grant that used to sit here has
-  // been removed. Its stated purpose — forwarding-rule discovery — is already covered by the
-  // release-scoped custom role's own `compute.forwardingRules.list`; what the broad role added
-  // was project-wide get/list on EVERY compute resource, which is pure reconnaissance value for
-  // anyone who impersonates this SA through the Workload Identity binding below.
+  // C-02 (SECURITY). Explicitly revoke historical over-privileged bindings from `<release>-deploy`
+  // AFTER the narrowed replacement roles above are bound, so re-running `init` on an older
+  // installation converges instead of preserving admin/viewer/repoAdmin grants. Absent bindings are
+  // skipped cleanly by `runInit` (`isIamRemoval && bindingAbsent`).
+  for (const legacyRole of LEGACY_DEPLOY_PROJECT_ROLES) {
+    commands.push({
+      description: `Revoke legacy ${legacyRole} from the deploy SA`,
+      command: "gcloud",
+      args: [
+        "projects",
+        "remove-iam-policy-binding",
+        projectId,
+        "--member",
+        `serviceAccount:${deploySa}`,
+        "--role",
+        legacyRole,
+        "--condition=None",
+        "--quiet",
+      ],
+    });
+  }
+  commands.push({
+    description: "Revoke legacy Artifact Registry repoAdmin from the deploy SA",
+    command: "gcloud",
+    args: [
+      "artifacts",
+      "repositories",
+      "remove-iam-policy-binding",
+      "nextjs",
+      "--location",
+      region,
+      "--member",
+      `serviceAccount:${deploySa}`,
+      "--role",
+      "roles/artifactregistry.repoAdmin",
+      "--project",
+      projectId,
+      "--condition=None",
+      "--quiet",
+    ],
+  });
 
   // Allow the K8s SA to impersonate the GCP deploy SA via Workload Identity.
   // S6: this binding is why the deploy SA must stay minimal — it is what makes the identity
@@ -677,77 +774,90 @@ export async function runInit(options: InitOptions): Promise<void> {
 
   console.log(`\nInitializing @next-community/adapter-k8s for project: ${projectId}\n`);
 
-  // 0. Ensure the least-privilege custom IAM role for the traffic-extension Job exists
-  // BEFORE the command loop binds it. Fail loudly — never fall back to broad admin
-  // roles. Idempotent: create, and on "already exists" update with the same set.
-  const extRoleId = deployExtRoleId(releaseName);
-  const extRoleTitle = `Next.js deploy traffic-extension (${releaseName})`;
-  const extRoleArgs = [
-    "--project",
-    projectId,
-    "--title",
-    extRoleTitle,
-    "--permissions",
-    DEPLOY_EXT_ROLE_PERMISSIONS.join(","),
-    "--quiet",
+  // 0. Ensure both least-privilege custom IAM roles for the traffic-extension Job exist
+  // BEFORE the command loop binds them: read-only discovery (`deployExtRoleId`) and
+  // resource-conditioned writes (`deployExtWriteRoleId`). Fail loudly — never fall back to
+  // broad admin roles. Idempotent: create, and on "already exists" update with the exact set.
+  const customRoles = [
+    {
+      roleId: deployExtRoleId(releaseName),
+      title: `Next.js deploy traffic-extension read (${releaseName})`,
+      permissions: DEPLOY_EXT_READ_PERMISSIONS,
+    },
+    {
+      roleId: deployExtWriteRoleId(releaseName),
+      title: `Next.js deploy traffic-extension write (${releaseName})`,
+      permissions: DEPLOY_EXT_WRITE_PERMISSIONS,
+    },
   ];
-  console.log(`  → Ensuring custom IAM role ${extRoleId} (traffic-extension Job)`);
-  if (dryRun) {
-    console.log(`    [dry-run] gcloud iam roles create ${extRoleId} ${extRoleArgs.join(" ")}`);
-    console.log(
-      `    [dry-run]   (on "already exists": gcloud iam roles update ${extRoleId} with the same permissions; ` +
-        `if soft-deleted: gcloud iam roles undelete ${extRoleId} --project ${projectId} --quiet first)`,
-    );
-  } else {
-    const created = await execCapture(
-      "gcloud",
-      ["iam", "roles", "create", extRoleId, ...extRoleArgs],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (created.exitCode !== 0) {
-      if (/already exists|ALREADY_EXISTS|deleted state/i.test(created.stderr)) {
-        let updated = await execCapture(
-          "gcloud",
-          ["iam", "roles", "update", extRoleId, ...extRoleArgs],
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
-        );
-        // GCP custom IAM roles stay soft-deleted for 7 days after `destroy`, during which
-        // `roles create` returns ALREADY_EXISTS and `roles update` refuses a deleted role.
-        // Undelete it automatically and retry the update so destroy -> re-init works cleanly.
-        // Note: after 7 days GCP purges the role and reserves its role ID for ~30 more days
-        // (up to 37 days total), during which undelete also fails.
-        if (
-          updated.exitCode !== 0 &&
-          /deleted role|is deleted|deleted state|undelete/i.test(updated.stderr)
-        ) {
-          const undeleted = await execCapture(
-            "gcloud",
-            ["iam", "roles", "undelete", extRoleId, "--project", projectId, "--quiet"],
-            { timeoutMs: EXEC_TIMEOUTS.kubectl },
-          );
-          if (undeleted.exitCode !== 0) {
-            throw new Error(
-              `Undeleting custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(undeleted.stderr)}\n` +
-                `Note: GCP reserves a deleted custom role ID for up to 37 days (7 days soft-deleted + ` +
-                `~30 days post-purge). Wait for the reservation to expire, or re-run init with a different ` +
-                `--release-name.`,
-            );
-          }
-          updated = await execCapture(
+  for (const { roleId: extRoleId, title: extRoleTitle, permissions } of customRoles) {
+    const extRoleArgs = [
+      "--project",
+      projectId,
+      "--title",
+      extRoleTitle,
+      "--permissions",
+      permissions.join(","),
+      "--quiet",
+    ];
+    console.log(`  → Ensuring custom IAM role ${extRoleId} (traffic-extension Job)`);
+    if (dryRun) {
+      console.log(`    [dry-run] gcloud iam roles create ${extRoleId} ${extRoleArgs.join(" ")}`);
+      console.log(
+        `    [dry-run]   (on "already exists": gcloud iam roles update ${extRoleId} with the same permissions; ` +
+          `if soft-deleted: gcloud iam roles undelete ${extRoleId} --project ${projectId} --quiet first)`,
+      );
+    } else {
+      const created = await execCapture(
+        "gcloud",
+        ["iam", "roles", "create", extRoleId, ...extRoleArgs],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (created.exitCode !== 0) {
+        if (/already exists|ALREADY_EXISTS|deleted state/i.test(created.stderr)) {
+          let updated = await execCapture(
             "gcloud",
             ["iam", "roles", "update", extRoleId, ...extRoleArgs],
             { timeoutMs: EXEC_TIMEOUTS.kubectl },
           );
-        }
-        if (updated.exitCode !== 0) {
+          // GCP custom IAM roles stay soft-deleted for 7 days after `destroy`, during which
+          // `roles create` returns ALREADY_EXISTS and `roles update` refuses a deleted role.
+          // Undelete it automatically and retry the update so destroy -> re-init works cleanly.
+          // Note: after 7 days GCP purges the role and reserves its role ID for ~30 more days
+          // (up to 37 days total), during which undelete also fails.
+          if (
+            updated.exitCode !== 0 &&
+            /deleted role|is deleted|deleted state|undelete/i.test(updated.stderr)
+          ) {
+            const undeleted = await execCapture(
+              "gcloud",
+              ["iam", "roles", "undelete", extRoleId, "--project", projectId, "--quiet"],
+              { timeoutMs: EXEC_TIMEOUTS.kubectl },
+            );
+            if (undeleted.exitCode !== 0) {
+              throw new Error(
+                `Undeleting custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(undeleted.stderr)}\n` +
+                  `Note: GCP reserves a deleted custom role ID for up to 37 days (7 days soft-deleted + ` +
+                  `~30 days post-purge). Wait for the reservation to expire, or re-run init with a different ` +
+                  `--release-name.`,
+              );
+            }
+            updated = await execCapture(
+              "gcloud",
+              ["iam", "roles", "update", extRoleId, ...extRoleArgs],
+              { timeoutMs: EXEC_TIMEOUTS.kubectl },
+            );
+          }
+          if (updated.exitCode !== 0) {
+            throw new Error(
+              `Updating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(updated.stderr)}`,
+            );
+          }
+        } else {
           throw new Error(
-            `Updating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(updated.stderr)}`,
+            `Creating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(created.stderr)}`,
           );
         }
-      } else {
-        throw new Error(
-          `Creating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(created.stderr)}`,
-        );
       }
     }
   }
