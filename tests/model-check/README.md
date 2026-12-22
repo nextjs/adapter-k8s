@@ -43,3 +43,9 @@ These models split API reads and writes that the larger lifecycle model groups
 into one action. The cache model requires operator-confirmed resolution after an
 ambiguous cloud write. It does not establish liveness or safety with older CLIs
 that do not participate in the operation lock.
+
+
+The retention-read model splits file capture, projection publication, cache-drain
+time, standby retirement, and read completion. It checks that a stalled read cannot
+authorize a retired peer after the start-anchored TTL. Its generated counterexample
+is replayed by retention-slow-read.test.ts.

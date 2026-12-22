@@ -1,5 +1,18 @@
 // Each supported invariant has a saved TLC schedule for offline Vitest runs.
 export const scenarios = {
+  "retention-read": {
+    invariant: "retiredStandbyIsNeverAuthorized",
+    file: "tests/pool-server/retention-slow-read.test.ts",
+    mutation: ["checkReadAge = true", "checkReadAge = false"],
+    steps: [
+      "startRead",
+      "publishShorterIndex",
+      "advance",
+      "advance",
+      "retireStandby",
+      "finishRead",
+    ],
+  },
   "gc-secret": {
     invariant: "newDeploymentKeepsSecret",
     file: "tests/cutover/stateful-cutover.properties.test.ts",
