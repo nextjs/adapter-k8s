@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { prepareRetention } from "./retention.js";
 import { protectRetentionBuild, syncRetentionCleanupScaleTargets } from "./retention-expiry.js";
 // src/cutover/run.ts
@@ -41,7 +42,6 @@ import {
 import {
   scaleDownPreviousBuild,
   gcSupersededResources,
-  scaleDownCurrentBuild,
   planRollbackCapacity,
   readLiveCapacity,
   ROLLBACK_MIN_REPLICAS,
@@ -83,11 +83,21 @@ async function cleanupStillCurrent(
 }
 
 async function armStandbyCleanup(
-  { releaseName, namespace }: Pick<CutoverInputs, "releaseName" | "namespace">,
+  { releaseName, namespace, state }: Pick<CutoverInputs, "releaseName" | "namespace" | "state">,
   scaleTargets: string[],
 ) {
-  const status = await syncRetentionCleanupScaleTargets({ releaseName, namespace, scaleTargets });
-  if (status !== "patched") {
+  const generation = (state?.generation ?? 0) + 1;
+  const status = await syncRetentionCleanupScaleTargets({
+    releaseName,
+    namespace,
+    scaleTargets,
+    fence: { generation, phase: "arm" },
+  });
+  if (status === "stale") {
+    console.warn(
+      "  ! Standby cleanup Role was superseded by a newer generation or rollback. Leaving unchanged.",
+    );
+  } else if (status !== "patched") {
     console.warn(
       "  ! Could not schedule expired standby cleanup. Standby replicas may remain running until the next deployment.",
     );
@@ -490,6 +500,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
   // E5 (7f). Park the rollback target at zero, or one standby replica for retention.
   await scaleDownPreviousBuild({
     stillCurrent,
+    expectedGeneration: (state?.generation ?? 0) + 1,
     releaseName,
     namespace,
     buildId,
@@ -538,7 +549,13 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     registry,
   } = inputs;
 
-  await protectRetentionBuild(releaseName, namespace, previousBuildId, poolNames);
+  await protectRetentionBuild(
+    releaseName,
+    namespace,
+    previousBuildId,
+    poolNames,
+    state.generation ?? 0,
+  );
   // 1. Scale up every pool's previous deployment — to at least the capacity the CURRENT
   // build is running (N26), never the old hardcoded 2. Done BEFORE any selector flip so
   // the target is already at size when traffic arrives.
@@ -607,7 +624,6 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
   // the default max 3 would drag a 20-replica workload back down mid-incident. An HPA that
   // already exists is WIDENED (its min/max could be the parked build's stale values).
   for (const previousDeploy of previousDeploys) {
-    if (inputs.resume) continue;
     const hpaName = previousDeploy.hpa;
     const scaling = scalingByPool.get(previousDeploy.pool) ?? { min: 1, max: 3, targetCPU: 80 };
     const plan = capacityByPool.get(previousDeploy.pool) ?? {
@@ -615,28 +631,19 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
       min: scaling.min,
       max: scaling.max,
     };
-    const hpa = await execCapture(
-      "kubectl",
-      ["get", "hpa", hpaName, "-n", namespace, "--ignore-not-found", "-o", "name"],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (!hpa.stdout.trim()) {
-      await execOrThrow(
+    const exists = async () => {
+      const hpa = await execCapture(
         "kubectl",
-        [
-          "autoscale",
-          "deployment",
-          previousDeploy.name,
-          "-n",
-          namespace,
-          `--name=${hpaName}`,
-          `--min=${plan.min}`,
-          `--max=${plan.max}`,
-          `--cpu=${scaling.targetCPU}%`,
-        ],
+        ["get", "hpa", hpaName, "-n", namespace, "--ignore-not-found", "-o", "name"],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-    } else {
+      if (hpa.exitCode !== 0)
+        throw new Error(
+          `Cannot verify rollback HPA ${hpaName}: ${sanitizeForTerminal(hpa.stderr.trim())}`,
+        );
+      return !!hpa.stdout.trim();
+    };
+    if (await exists()) {
       const widen = await execCapture(
         "kubectl",
         [
@@ -649,19 +656,48 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
           // Same field-manager rationale as the Service/Deployment patches: helm owns the
           // chart-rendered HPA, so the next `helm upgrade` must not conflict here.
           "--field-manager=helm",
+          "-o",
+          "jsonpath={.metadata.deletionTimestamp}",
           "-p",
-          JSON.stringify({ spec: { minReplicas: plan.min, maxReplicas: plan.max } }),
+          JSON.stringify({
+            // A no-op bounds patch need not change resourceVersion. Force a
+            // new version so stale cleanup's DeleteOptions cannot match, even
+            // on warm-up resume where scaling would invalidate pod labels.
+            metadata: { annotations: { "adapter-k8s.io/rollback-hpa-fence": randomUUID() } },
+            ...(inputs.resume ? {} : { spec: { minReplicas: plan.min, maxReplicas: plan.max } }),
+          }),
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
-      if (widen.exitCode !== 0) {
-        console.warn(
-          `  ! Could not raise ${hpaName} to min=${plan.min}/max=${plan.max}: ` +
-            `${sanitizeForTerminal(widen.stderr.trim()) || `exit ${widen.exitCode}`} — the rollback target may ` +
-            `autoscale back below the capacity the current build was serving.`,
+      if (widen.exitCode === 0) {
+        if (widen.stdout.trim())
+          throw new Error(`Rollback HPA ${hpaName} is terminating. Retry after deletion.`);
+        continue;
+      }
+      // Cleanup may have won before our patch. Recreate only after confirming
+      // absence. A failed patch on a live HPA leaves stale deletes unfenced.
+      if (await exists()) {
+        throw new Error(
+          `Could not protect rollback HPA ${hpaName}: ${sanitizeForTerminal(widen.stderr.trim()) || `exit ${widen.exitCode}`}`,
         );
       }
     }
+    if (inputs.resume) throw new Error(`Cannot resume warm-up without rollback HPA ${hpaName}`);
+    await execOrThrow(
+      "kubectl",
+      [
+        "autoscale",
+        "deployment",
+        previousDeploy.name,
+        "-n",
+        namespace,
+        `--name=${hpaName}`,
+        `--min=${plan.min}`,
+        `--max=${plan.max}`,
+        `--cpu=${scaling.targetCPU}%`,
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
   }
 
   // 2. Wait for every previous pool's pods to be ready
@@ -909,10 +945,15 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
         currentDeploys.map((d) => d.name),
       );
     }
-    await scaleDownCurrentBuild({
+    // Reversing traffic has the same stale HPA delete race as promotion.
+    await scaleDownPreviousBuild({
+      releaseName,
+      buildId: previousBuildId,
+      previousBuildId: currentBuildId,
+      previousPools: currentDeploys.map((deploy) => deploy.pool),
       stillCurrent,
+      expectedGeneration: (state.generation ?? 0) + 1,
       namespace,
-      currentDeploys,
       replicas: retainCurrent ? 1 : 0,
     });
   }

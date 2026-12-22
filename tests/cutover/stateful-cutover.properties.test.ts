@@ -1,3 +1,4 @@
+import { replaySteps } from "../verification/model-mutations/replay.js";
 // tests/cutover/stateful-cutover.properties.test.ts
 //
 // Track 1: Stateful property testing (fast-check `fc.commands` / `fc.asyncModelRun`) for
@@ -42,7 +43,7 @@ import {
 } from "../../src/cli/state.js";
 import { runCutover, runRevert } from "../../src/cutover/run.js";
 import { switchTrafficToNewBuild } from "../../src/cutover/traffic.js";
-import { gcSupersededResources } from "../../src/cutover/gc.js";
+import { scaleDownPreviousBuild, gcSupersededResources } from "../../src/cutover/gc.js";
 import { inspectSelectorPromotionState } from "../../src/cutover/from-cluster.js";
 import { createEdgeRecovery, revertRoutingServiceToBuild } from "../../src/cutover/edge.js";
 import {
@@ -1292,6 +1293,8 @@ class InMemoryK8sCluster {
         const merged = deepMergePatch(existing as unknown as Record<string, unknown>, patchObj);
         const saved = this.put(store, merged as unknown as K8sObject);
         this.opLog.push(`patch(merge) ${store}/${name} rv=${saved.metadata.resourceVersion}`);
+        if (args.includes("jsonpath={.metadata.deletionTimestamp}"))
+          return { exitCode: 0, stdout: "", stderr: "" };
         return { exitCode: 0, stdout: `${singularKind(store)}/${name} patched\n`, stderr: "" };
       }
 
@@ -1337,6 +1340,17 @@ class InMemoryK8sCluster {
       const existing = this.get<K8sDeployment>("deployments", argNamespace, name);
       if (!existing) {
         return { exitCode: 1, stdout: "", stderr: `deployment "${name}" not found` };
+      }
+      const rvArg = args.find((a) => a.startsWith("--resource-version="));
+      if (rvArg) {
+        const expectedRv = rvArg.slice("--resource-version=".length);
+        if (existing.metadata.resourceVersion !== expectedRv) {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: `Error from server (Conflict): resourceVersion mismatch (${expectedRv} vs ${existing.metadata.resourceVersion})`,
+          };
+        }
       }
       existing.spec.replicas = replicas;
       existing.status.replicas = replicas;
@@ -1384,6 +1398,27 @@ class InMemoryK8sCluster {
         stdout: `horizontalpodautoscaler.autoscaling/${nameArg} autoscaled\n`,
         stderr: "",
       };
+    }
+
+    if (verb === "delete" && args[1] === "--raw") {
+      const match =
+        /^\/apis\/autoscaling\/v2\/namespaces\/([^/]+)\/horizontalpodautoscalers\/([^/]+)$/.exec(
+          args[2] ?? "",
+        );
+      if (!match || !stdin || args[3] !== "-f" || args[4] !== "-")
+        throw new Error("Unsupported raw DELETE");
+      const [, namespace, name] = match;
+      const existing = this.get("hpas", namespace!, name!);
+      if (!existing) return { exitCode: 1, stdout: "", stderr: "NotFound" };
+      const { preconditions } = JSON.parse(stdin);
+      if (
+        preconditions.uid !== existing.metadata.uid ||
+        preconditions.resourceVersion !== existing.metadata.resourceVersion
+      )
+        return { exitCode: 1, stdout: "", stderr: "Conflict" };
+      this.stores.hpas.delete(this.key(namespace!, name!));
+      this.opLog.push(`delete hpas/${name}`);
+      return { exitCode: 0, stdout: "", stderr: "" };
     }
 
     if (verb === "delete") {
@@ -3515,6 +3550,57 @@ describe("GC referential integrity properties (src/cutover/gc.ts)", () => {
     );
   });
 
+  it("TLA replay: gc-secret GC preserves a dispatch Secret installed after its workload snapshot", async () => {
+    const cluster = new InMemoryK8sCluster();
+    cluster.wireMocks();
+    const pools = ["ssr"];
+    for (const buildId of ["build-a", "build-b"])
+      cluster.installBuild({
+        releaseName: RELEASE,
+        namespace: NS,
+        buildId,
+        pools,
+        defaultPool: "ssr",
+        hasPortableOrigin: false,
+        hasRoutingTier: false,
+        createActiveServicesPointingTo: "build-b",
+      });
+    const steps = replaySteps("gc-secret");
+    let installed = false;
+    cluster.beforeOp = ({ verb, args }) => {
+      if (verb === "get" && args[1] === "secrets" && !installed) {
+        steps.take("readReferences");
+        steps.take("installC");
+        installed = true;
+        cluster.installBuild({
+          releaseName: RELEASE,
+          namespace: NS,
+          buildId: "build-c",
+          pools,
+          defaultPool: "ssr",
+          hasPortableOrigin: false,
+          hasRoutingTier: false,
+        });
+      }
+    };
+    await gcSupersededResources({
+      displacedBuildId: null,
+      releaseName: RELEASE,
+      namespace: NS,
+      buildId: "build-b",
+      previousBuildId: "build-a",
+      pools,
+      previousPools: pools,
+      hasPortableOrigin: false,
+      hasHealthCheckPolicy: false,
+    });
+    steps.take("listSecrets");
+    steps.take("prune");
+    steps.done();
+    expect(installed).toBe(true);
+    expect(cluster.get("secrets", NS, internalSecretName(RELEASE, "build-c"))).toBeDefined();
+  });
+
   it("GC never deletes a routing-manifest snapshot ConfigMap still mounted by the live routing-service Deployment", async () => {
     const cluster = new InMemoryK8sCluster();
     cluster.wireMocks();
@@ -3565,6 +3651,303 @@ describe("GC referential integrity properties (src/cutover/gc.ts)", () => {
       cluster.get("configmaps", NS, mountedSnapshot),
       `GC deleted ConfigMap "${mountedSnapshot}" while live Deployment "${routingDeploy.metadata.name}" still mounts it!`,
     ).toBeDefined();
+  });
+
+  for (const order of ["before", "after"]) {
+    it(
+      (order === "before" ? "TLA replay: rollback-hpa " : "") +
+        "delete " +
+        order +
+        " rollback PATCH cannot strip the serving autoscaler",
+      async () => {
+        const steps = order === "before" ? replaySteps("rollback-hpa") : undefined;
+        const tmp = mkdtempSync(path.join(os.tmpdir(), "adapter-hpa-race-"));
+        try {
+          const cluster = new InMemoryK8sCluster();
+          cluster.wireMocks();
+          const pools = ["ssr"];
+          const a = "build-a",
+            b = "build-b";
+          const { hpa, deployment } = poolResourceNames(RELEASE, "ssr", a);
+          for (const buildId of [a, b])
+            cluster.installBuild({
+              releaseName: RELEASE,
+              namespace: NS,
+              buildId,
+              pools,
+              defaultPool: "ssr",
+              hasPortableOrigin: false,
+              hasRoutingTier: false,
+              createActiveServicesPointingTo: b,
+            });
+          await writeState(
+            tmp,
+            { buildId: b, previousBuildId: a, basedOnGeneration: null },
+            RELEASE,
+            NS,
+            { clusterOnly: true },
+          );
+          const state = (await readState(tmp, RELEASE, { namespace: NS, clusterOnly: true }))!;
+          const api = cluster.runKubectl.bind(cluster);
+          let deletion: ExecCaptureResult | undefined;
+          cluster.beforeOp = async ({ verb, args, stdin: body }) => {
+            if (verb === "get" && args[1] === "hpa" && args[2] === hpa) steps?.take("readOwnedHpa");
+            if (verb !== "delete" || args[1] !== "--raw" || !args[2]?.endsWith("/" + hpa)) return;
+            steps?.take("sendDeleteAfterStateCheck");
+            // Hold the DELETE while the rollback takes ownership of the Deployment.
+            cluster.beforeOp = undefined;
+            cluster.runKubectl = async (inner, stdin) => {
+              if (inner[0] === "scale" && inner[1] === "deployment/" + deployment)
+                steps?.take("protectAndWakeA");
+              if (inner[0] === "patch" && inner[1] === "service") steps?.take("switchToA");
+              if (inner[0] !== "patch" || inner[1] !== "hpa" || inner[2] !== hpa)
+                return api(inner, stdin);
+              steps?.take("lookupAutoscaler");
+              if (order === "before") {
+                steps?.take("applyDelete");
+                deletion = await api(args, body);
+              }
+              steps?.take("widenAutoscaler");
+              const patch = await api(inner, stdin);
+              if (order === "after") deletion = await api(args, body);
+              return patch;
+            };
+            await runRevert({
+              projectDir: tmp,
+              releaseName: RELEASE,
+              namespace: NS,
+              currentBuildId: b,
+              previousBuildId: a,
+              poolNames: pools,
+              currentPoolNames: pools,
+              previousDeploys: makePoolDeploys(RELEASE, pools, a),
+              currentDeploys: makePoolDeploys(RELEASE, pools, b),
+              scalingByPool: new Map([["ssr", { min: 1, max: 3, targetCPU: 80 }]]),
+              state,
+              targetComposition: null,
+              registry: REGISTRY,
+              projectId: undefined,
+              outputDir: tmp,
+              cdnEnabled: false,
+            });
+            return deletion;
+          };
+          await scaleDownPreviousBuild({
+            releaseName: RELEASE,
+            namespace: NS,
+            buildId: b,
+            previousBuildId: a,
+            previousPools: pools,
+            expectedGeneration: state.generation!,
+            stillCurrent: async () => cluster.getCommittedState(RELEASE, NS)?.state.buildId === b,
+          });
+          steps?.done();
+          expect(deletion?.exitCode, cluster.opLog.join("\n")).toBe(order === "before" ? 0 : 1);
+          if (order === "after")
+            expect(
+              cluster.get("hpas", NS, hpa)?.metadata.annotations?.[
+                "adapter-k8s.io/rollback-hpa-fence"
+              ],
+            ).toBeTruthy();
+          expect(cluster.getCommittedState(RELEASE, NS)?.state.buildId).toBe(a);
+          expect(
+            cluster.getActiveServices(RELEASE, NS, pools, false)[0]?.spec.selector[
+              "app.kubernetes.io/version"
+            ],
+          ).toBe(a);
+          expect(cluster.get("hpas", NS, hpa), cluster.opLog.join("\n")).toBeDefined();
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
+      },
+    );
+  }
+  it("TLA replay: selector-undo delayed undo cannot strand a retry's active Service", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "adapter-selector-race-"));
+    try {
+      const cluster = new InMemoryK8sCluster();
+      cluster.wireMocks();
+      const pools = ["ssr", "api"];
+      const a = "build-a",
+        b = "build-b";
+
+      for (const buildId of [a, b])
+        cluster.installBuild({
+          releaseName: RELEASE,
+          namespace: NS,
+          buildId,
+          pools,
+          defaultPool: "ssr",
+          hasPortableOrigin: false,
+          hasRoutingTier: false,
+          createActiveServicesPointingTo: b,
+        });
+      await writeState(
+        tmp,
+        { buildId: b, previousBuildId: a, basedOnGeneration: null },
+        RELEASE,
+        NS,
+        { clusterOnly: true },
+      );
+      const state = (await readState(tmp, RELEASE, { namespace: NS, clusterOnly: true }))!;
+      const rollback = () =>
+        runRevert({
+          projectDir: tmp,
+          releaseName: RELEASE,
+          namespace: NS,
+          currentBuildId: b,
+          previousBuildId: a,
+          poolNames: pools,
+          currentPoolNames: pools,
+          previousDeploys: makePoolDeploys(RELEASE, pools, a),
+          currentDeploys: makePoolDeploys(RELEASE, pools, b),
+          scalingByPool: new Map(pools.map((pool) => [pool, { min: 1, max: 3, targetCPU: 80 }])),
+          state,
+          targetComposition: null,
+          registry: REGISTRY,
+          projectId: undefined,
+          outputDir: tmp,
+          cdnEnabled: false,
+        });
+
+      const steps = replaySteps("selector-undo");
+      let patches = 0;
+      cluster.beforeOp = async ({ verb, args }) => {
+        if (verb !== "patch" || args[1] !== "service") return undefined;
+        patches++;
+        if (patches === 1) steps.take("switchFirstPool");
+        if (patches === 2) {
+          steps.take("secondPatchFailsAndUndoSent");
+          return { exitCode: 1, stdout: "", stderr: "second Service unavailable" };
+        }
+        if (patches === 3) {
+          // The first command has sent its undo. Let the retry finish first.
+          steps.take("retrySnapshotsMixedSelectors");
+          cluster.beforeOp = ({ verb, args }) => {
+            if (verb === "patch" && args[1] === "service") {
+              steps.take(
+                args[2] === "rel-ssr" ? "retryAdoptsFirstPool" : "retrySwitchesSecondPool",
+              );
+            }
+          };
+          await rollback();
+          steps.take("retryCommitsAndScalesDown");
+          expect(cluster.getCommittedState(RELEASE, NS)?.state.buildId).toBe(a);
+          const outgoing = poolResourceNames(RELEASE, "ssr", b).deployment;
+          expect(cluster.get<K8sDeployment>("deployments", NS, outgoing)?.spec.replicas).toBe(0);
+          steps.take("delayedUndo");
+        }
+        return undefined;
+      };
+      await expect(rollback()).rejects.toBeInstanceOf(CutoverExitError);
+      steps.done();
+      expect(patches).toBe(3);
+      expect(cluster.getCommittedState(RELEASE, NS)?.state.buildId).toBe(a);
+      cluster.assertClusterInvariants({
+        releaseName: RELEASE,
+        namespace: NS,
+        activePools: pools,
+        hasPortableOrigin: false,
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("delayed recovery keeps the routing tier on the committed retry", async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "adapter-selector-race-"));
+    try {
+      const cluster = new InMemoryK8sCluster();
+      cluster.wireMocks();
+      const pools = ["ssr", "api"];
+      const a = "build-a",
+        b = "build-b";
+
+      for (const buildId of [a, b])
+        cluster.installBuild({
+          releaseName: RELEASE,
+          namespace: NS,
+          buildId,
+          pools,
+          defaultPool: "ssr",
+          hasPortableOrigin: false,
+          hasRoutingTier: true,
+          createActiveServicesPointingTo: b,
+        });
+      await writeState(
+        tmp,
+        { buildId: b, previousBuildId: a, basedOnGeneration: null },
+        RELEASE,
+        NS,
+        { clusterOnly: true },
+      );
+      const state = (await readState(tmp, RELEASE, { namespace: NS, clusterOnly: true }))!;
+      const rollback = () =>
+        runRevert({
+          projectDir: tmp,
+          releaseName: RELEASE,
+          namespace: NS,
+          currentBuildId: b,
+          previousBuildId: a,
+          poolNames: pools,
+          currentPoolNames: pools,
+          previousDeploys: makePoolDeploys(RELEASE, pools, a),
+          currentDeploys: makePoolDeploys(RELEASE, pools, b),
+          scalingByPool: new Map(pools.map((pool) => [pool, { min: 1, max: 3, targetCPU: 80 }])),
+          state,
+          targetComposition: null,
+          registry: REGISTRY,
+          projectId: undefined,
+          outputDir: tmp,
+          cdnEnabled: false,
+        });
+
+      const steps = replaySteps("selector-undo");
+      let patches = 0;
+      cluster.beforeOp = async ({ verb, args }) => {
+        if (verb !== "patch" || args[1] !== "service") return undefined;
+        patches++;
+        if (patches === 1) steps.take("switchFirstPool");
+        if (patches === 2) {
+          steps.take("secondPatchFailsAndUndoSent");
+          return { exitCode: 1, stdout: "", stderr: "second Service unavailable" };
+        }
+        if (patches === 3) {
+          // The first command has sent its undo. Let the retry finish first.
+          steps.take("retrySnapshotsMixedSelectors");
+          cluster.beforeOp = ({ verb, args }) => {
+            if (verb === "patch" && args[1] === "service") {
+              steps.take(
+                args[2] === "rel-ssr" ? "retryAdoptsFirstPool" : "retrySwitchesSecondPool",
+              );
+            }
+          };
+          await rollback();
+          steps.take("retryCommitsAndScalesDown");
+          expect(cluster.getCommittedState(RELEASE, NS)?.state.buildId).toBe(a);
+          const outgoing = poolResourceNames(RELEASE, "ssr", b).deployment;
+          expect(cluster.get<K8sDeployment>("deployments", NS, outgoing)?.spec.replicas).toBe(0);
+          steps.take("delayedUndo");
+        }
+        return undefined;
+      };
+      await expect(rollback()).rejects.toBeInstanceOf(CutoverExitError);
+      steps.done();
+      expect(patches).toBe(3);
+      expect(cluster.getCommittedState(RELEASE, NS)?.state.buildId).toBe(a);
+      expect(
+        cluster.get<K8sDeployment>("deployments", NS, routingServiceDeploymentName(RELEASE))?.spec
+          .template.metadata.labels["app.kubernetes.io/version"],
+      ).toBe(a);
+      cluster.assertClusterInvariants({
+        releaseName: RELEASE,
+        namespace: NS,
+        activePools: pools,
+        hasPortableOrigin: false,
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("rollback state write preserves valid poolScaling schema (isAdapterState) even when prior state carries extra poolScaling keys", async () => {

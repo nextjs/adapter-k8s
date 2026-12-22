@@ -13,9 +13,11 @@ import {
   maxExpiration,
   maxTagLength,
   parseTagState,
+  TAG_MANIFEST_CLOCK_FIELD,
   TAG_MANIFEST_EPOCH_FIELD,
   TAG_MANIFEST_TTL_SECONDS,
   UPDATE_TAGS_SCRIPT,
+  entryEpochScript,
   warnOnClockSkewClamp,
   type TagManifest,
   type TagState,
@@ -176,13 +178,30 @@ describe("UPDATE_TAGS_SCRIPT (M11: the manifest key itself is TTL-bounded)", () 
   });
 });
 
-describe("UPDATE_TAGS_SCRIPT request preflight epoch", () => {
+describe("UPDATE_TAGS_SCRIPT request preflight epoch and monotonic clock", () => {
   it("increments one reserved scalar in the same atomic manifest update", () => {
     expect(UPDATE_TAGS_SCRIPT).toContain("redis.call('HINCRBY', KEYS[1]");
     expect(UPDATE_TAGS_SCRIPT).toContain(TAG_MANIFEST_EPOCH_FIELD);
-    expect(filterManifestTags([TAG_MANIFEST_EPOCH_FIELD, "app-tag", "app-tag"])).toEqual([
-      "app-tag",
-    ]);
+    expect(UPDATE_TAGS_SCRIPT).toContain(TAG_MANIFEST_CLOCK_FIELD);
+    expect(entryEpochScript(3, 8, "storedTimestamp")).toContain(TAG_MANIFEST_CLOCK_FIELD);
+    expect(
+      filterManifestTags([
+        TAG_MANIFEST_EPOCH_FIELD,
+        TAG_MANIFEST_CLOCK_FIELD,
+        "app-tag",
+        "app-tag",
+      ]),
+    ).toEqual(["app-tag"]);
+  });
+
+  it("anchors new tag invalidations to manifestClock across backward Valkey clock steps", () => {
+    expect(UPDATE_TAGS_SCRIPT).toContain(
+      `local manifestClock = tonumber(redis.call('HGET', KEYS[1], '${TAG_MANIFEST_CLOCK_FIELD}')) or 0`,
+    );
+    expect(UPDATE_TAGS_SCRIPT).toContain(
+      "if manifestClock > maxEffNow then maxEffNow = manifestClock end",
+    );
+    expect(UPDATE_TAGS_SCRIPT).toContain("local effNow = maxEffNow");
   });
 });
 
@@ -194,6 +213,14 @@ describe("UPDATE_TAGS_SCRIPT (M12: per-dimension merge, not whole-field replace)
     expect(UPDATE_TAGS_SCRIPT).toContain("nw.expired == nil or nw.expired == cjson.null");
     // Backward Valkey clock steps advance to effNow rather than dropping the invalidation.
     expect(UPDATE_TAGS_SCRIPT).not.toContain("if now < curAt then");
+  });
+
+  it("uses epoch order for same-ms hard invalidations even after a backward clock step", () => {
+    // A write can advance the manifest clock just before failover. The next invalidation
+    // then ties its timestamp even though the new server's wall clock is behind.
+    const tags = manifest({ t: { at: NOW, expired: NOW, expiredEpoch: 8 } });
+    expect(areTagsExpired(["t"], NOW, tags, NOW - 1, 7)).toBe(true);
+    expect(areTagsExpired(["t"], NOW, tags, NOW - 1, 8)).toBe(false);
   });
 
   it("keeps hard invalidations immediately expired when Valkey wall time steps backward below state.at", () => {

@@ -145,6 +145,31 @@ Always use `npx adapter-k8s rollback`, not `helm rollback`. Helm revisions captu
 
 Every Kubernetes object in the composition plan is verified for release ownership labels before deletion. Pass `--dry-run` to preview actions without deleting anything.
 
+### Managed cache recovery
+
+`deploy` and `destroy` serialize managed cache provisioning and cleanup with a
+`<release>-cache-operation` ConfigMap in the release namespace. Both need
+permission to create and delete ConfigMaps there. Cleanup requires an existing
+namespace. If it was removed, restore it before retrying. Upgrade every deploy host
+before relying on this coordination. If another operation owns the ConfigMap,
+wait for it to finish and retry. A lock covers the cache operation only.
+
+An interrupted command or failed cloud write can leave this ConfigMap in
+place. It has no automatic expiry because a paused client can resume or a
+provider request can finish after a timeout. Follow these steps to recover an abandoned lock.
+
+1. Pause every deploy and destroy job for the release. Verify the cluster and
+   namespace, then inspect the operation ConfigMap and record its UID.
+2. Confirm the original process has stopped and check Memorystore operations
+   for the recorded project, region and instance. Wait until every create or
+   delete is terminal. A missing instance alone cannot rule out a pending create.
+3. With jobs still paused, verify the operation UID is unchanged and delete
+   only the abandoned `<release>-cache-operation` ConfigMap. Preserve
+   `<release>-cache-identity` and the local infrastructure file.
+4. Retry the interrupted command with the original coordinates before
+   resuming other jobs. If you cannot confirm the operation has settled,
+   leave the lock in place.
+
 ## Doctor
 
 `npx adapter-k8s doctor` runs checks derived from the composition plan: CLI prerequisites (`kubectl`, `helm`, container runtime, `gcloud` for GKE), config and deploy state, cloud resources, Kubernetes workloads and active Service endpoints, `ext_proc` wiring, load-balancer backend health, and per-host DNS/TLS. If the release uses HPAs, it warns when `metrics.k8s.io/v1beta1` is missing. Failed checks print a concrete `Fix:` command where available.

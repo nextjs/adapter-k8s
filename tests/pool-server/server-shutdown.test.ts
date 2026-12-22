@@ -10,6 +10,7 @@
 //     waited out `terminationGracePeriodSeconds` and died to SIGKILL.
 // `stop()` is the settle-always form the signal handler now uses. Real sockets throughout: the
 // bug only exists at the socket layer, so a mock could not have caught it.
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import net from "node:net";
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from "node:http";
@@ -333,7 +334,7 @@ describe("createPoolServer().stop()", () => {
     pool = null;
   });
 
-  it("counts an SSE stream whose EOF never flushed once, not as both sseEnded and httpForced", async () => {
+  it("TLA replay: pool-drain counts a stalled SSE stream exactly once", async () => {
     // A client that stops reading closes its TCP receive window, so the drain's res.end() sits in
     // the socket buffer past the 250ms flush window and the response is still active when the
     // final destroy loop runs. That loop used to credit the same stream to httpForced on top of
@@ -341,9 +342,23 @@ describe("createPoolServer().stop()", () => {
     // Tracked through the public writable contract rather than a sleep: `drain` firing would mean
     // the buffers absorbed everything, and the wait below then fails loudly instead of asserting
     // the fixed counts against a response that actually flushed.
+    const steps = replaySteps("pool-drain");
+    const observed: string[] = [];
     let backpressured = false;
     pool = createPoolServer({
       onRequest: (_req: IncomingMessage, res: ServerResponse) => {
+        // Observe the server's actual terminal actions without changing
+        // backpressure, timers or the return values of the stream methods.
+        const end = res.end.bind(res);
+        const destroy = res.destroy.bind(res);
+        vi.spyOn(res, "end").mockImplementation(() => {
+          observed.push("enterTerminalPhase");
+          return end();
+        });
+        vi.spyOn(res, "destroy").mockImplementation((error) => {
+          observed.push("forceCloseSurvivors");
+          return destroy(error);
+        });
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.flushHeaders();
         res.on("drain", () => (backpressured = false));
@@ -366,8 +381,11 @@ describe("createPoolServer().stop()", () => {
     while (!backpressured) await new Promise<void>((resolve) => setTimeout(resolve, 10));
 
     const readDrainLog = captureDrainLog();
+    steps.take("startDrain");
     await pool.stop({ graceMs: 120 });
     const counts = readDrainLog();
+    for (const action of observed) steps.take(action);
+    steps.done();
 
     expect(counts.http).toBe(1);
     expect(counts.sseForced).toBe(1);
@@ -596,6 +614,103 @@ describe("createPoolServer().stop()", () => {
 
     expect(counts.webSockets).toBe(1);
     expect(counts.peerClosed).toBe(0);
+    pool = null;
+  });
+
+  it("does not report a throwing upgrade handler as a voluntary peer close (pool-drain.tla.ts)", async () => {
+    let failUpgrade!: (err: Error) => void;
+    const disposition = new Promise<"accepted-local">((_resolve, reject) => {
+      failUpgrade = reject;
+    });
+    let upgradeEntered!: () => void;
+    const entered = new Promise<void>((resolve) => (upgradeEntered = resolve));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      pool = createPoolServer({
+        onRequest: () => undefined,
+        onUpgrade: () => {
+          upgradeEntered();
+          return disposition;
+        },
+        port: 0,
+      });
+      const { port } = await pool.start();
+
+      const socket = net.createConnection({ host: "127.0.0.1", port });
+      socket.on("data", () => undefined);
+      socket.on("error", () => undefined);
+      const clientClosed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+      await new Promise<void>((resolve) => socket.once("connect", resolve));
+      socket.write(
+        "GET /socket HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n" +
+          "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+          "Sec-WebSocket-Version: 13\r\n\r\n",
+      );
+      await entered;
+
+      const readDrainLog = captureDrainLog();
+      const drain = pool.stop({ graceMs: 400 });
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      failUpgrade(new Error("boom during upgrade"));
+      await clientClosed;
+      await drain;
+      const counts = readDrainLog();
+
+      expect(counts.webSockets).toBe(1);
+      expect(counts.peerClosed).toBe(0);
+      pool = null;
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("classifies an already-ended stalled SSE stream as sseForced, not httpForced (pool-drain.tla.ts)", async () => {
+    let backpressured = false;
+    let endStream!: () => void;
+    pool = createPoolServer({
+      onRequest: (_req: IncomingMessage, res: ServerResponse) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        res.on("drain", () => (backpressured = false));
+        // Fill past the loopback socket buffer while the client is paused.
+        const chunk = `: ${"x".repeat(256 * 1024)}\n\n`;
+        for (let index = 0; index < 96; index += 1) {
+          if (!res.write(chunk)) backpressured = true;
+        }
+        endStream = () => res.end();
+      },
+      port: 0,
+    });
+    const { port } = await pool.start();
+
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    socket.on("error", () => undefined);
+    await new Promise<void>((resolve) => socket.once("connect", resolve));
+    socket.write("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    socket.pause();
+    while (!backpressured) await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+    const readDrainLog = captureDrainLog();
+    // Exact pool-drain.tla.ts trace: startDrain -> handler calls res.end() during grace while
+    // backpressured (writableEnded=true, writableFinished=false) -> terminal phase -> force close.
+    const drain = pool.stop({ graceMs: 120 });
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    endStream();
+    await drain;
+    const counts = readDrainLog();
+
+    expect(counts.http).toBe(1);
+    expect(counts.sseForced).toBe(1);
+    expect(counts.sseEnded).toBe(0);
+    expect(counts.httpForced).toBe(0);
+    expect(
+      (counts.completed ?? 0) +
+        (counts.clientClosed ?? 0) +
+        (counts.sseEnded ?? 0) +
+        (counts.sseForced ?? 0) +
+        (counts.httpForced ?? 0),
+    ).toBe(counts.http);
+    socket.destroy();
     pool = null;
   });
 

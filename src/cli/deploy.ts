@@ -45,6 +45,7 @@ import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { MIN_GKE_VERSION_FOR_CDN } from "./gke-version.js";
 import {
   claimManagedCacheIdentity,
+  withManagedCacheOperation,
   readManagedCacheIdentity,
   type ManagedCacheIdentity,
 } from "./cache-identity.js";
@@ -1665,44 +1666,53 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         );
       }
     }
-    await claimManagedCacheIdentity(releaseName, namespace, {
-      projectId,
-      region: cacheRegion,
-    });
-    console.log("\n  → Provisioning managed cache (Memorystore)...");
-    if (!infra.cacheRegion) {
-      // Record intent before the cloud call. Instance creation is asynchronous: the command may
-      // time out while GCP finishes successfully, and credential/CA retrieval happens after the
-      // instance is already billable. Leaving this pending marker makes retry and destroy target
-      // the only coordinates this deploy was authorized to create.
-      infra.cacheRegion = cacheRegion;
-      infra.cacheProjectId = projectId;
-      infra.cacheProvisioningPending = "true";
-      writeFileSync(infraPath, JSON.stringify(infra, null, 2));
-    }
-    const endpoint = await provisionMemorystore({
-      projectId,
-      region: cacheRegion,
+    const endpoint = await withManagedCacheOperation(
       releaseName,
-      ...(cacheClusterName ? { clusterName: cacheClusterName } : {}),
       namespace,
-      ...(plannedMemorystore?.name ? { instanceName: plannedMemorystore.name } : {}),
-      ...(network ? { network } : {}),
-      ...(sizeGb ? { sizeGb } : {}),
-      ...(tier ? { tier } : {}),
-      // S8: AUTH/TLS default ON — only an explicit `false` opts out (provisionMemorystore
-      // distinguishes explicit-true from defaulted-true so an existing instance is tolerated).
-      ...(auth === undefined ? {} : { auth }),
-      log: (m: string) => console.log(m),
-    });
-    // Successful endpoint and credential verification promotes the pending identity to the
-    // durable managed-cache record. Later chart/Helm failures still leave destroy enough state
-    // to find the paid instance.
-    if (infra.cacheProvisioningPending) {
-      delete infra.cacheProvisioningPending;
-      writeFileSync(infraPath, JSON.stringify(infra, null, 2));
-    }
+      "provision",
+      async (setWritePending) => {
+        await claimManagedCacheIdentity(releaseName, namespace, {
+          projectId,
+          region: cacheRegion,
+        });
+        console.log("\n  → Provisioning managed cache (Memorystore)...");
+        if (!infra.cacheRegion) {
+          // Record intent before the cloud call. Instance creation is asynchronous: the command may
+          // time out while GCP finishes successfully, and credential/CA retrieval happens after the
+          // instance is already billable. Leaving this pending marker makes retry and destroy target
+          // the only coordinates this deploy was authorized to create.
+          infra.cacheRegion = cacheRegion;
+          infra.cacheProjectId = projectId;
+          infra.cacheProvisioningPending = "true";
+          writeFileSync(infraPath, JSON.stringify(infra, null, 2));
+        }
+        const provisioned = await provisionMemorystore({
+          setWritePending,
+          projectId,
+          region: cacheRegion,
+          releaseName,
+          ...(cacheClusterName ? { clusterName: cacheClusterName } : {}),
+          namespace,
+          ...(plannedMemorystore?.name ? { instanceName: plannedMemorystore.name } : {}),
+          ...(network ? { network } : {}),
+          ...(sizeGb ? { sizeGb } : {}),
+          ...(tier ? { tier } : {}),
+          // S8: AUTH/TLS default ON — only an explicit `false` opts out (provisionMemorystore
+          // distinguishes explicit-true from defaulted-true so an existing instance is tolerated).
+          ...(auth === undefined ? {} : { auth }),
+          log: (m: string) => console.log(m),
+        });
+        // Successful endpoint and credential verification promotes the pending identity to the
+        // durable managed-cache record. Later chart/Helm failures still leave destroy enough state
+        // to find the paid instance.
+        if (infra.cacheProvisioningPending) {
+          delete infra.cacheProvisioningPending;
+          writeFileSync(infraPath, JSON.stringify(infra, null, 2));
+        }
 
+        return provisioned;
+      },
+    );
     // AUTH mode ⇒ TLS endpoint (Memorystore requires in-transit encryption for AUTH).
     const url = `${endpoint.authString ? "rediss" : "redis"}://${endpoint.host}:${endpoint.port}`;
     const secretPath = path.join(outputDir, "chart", "templates", "valkey-secret.yaml");
@@ -2713,14 +2723,14 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       } else if (result.status === "cloud-delete-failed") {
         console.warn(
           `    Warning: could not delete ${del.desc} in ${cleanup.region} — it may still be ` +
-            `billed. Delete it manually or run \`adapter-k8s destroy\`.\n    ` +
+            `billed. Check for an active cache operation before retrying.\n    ` +
             result.detail,
         );
       } else {
         console.warn(
           `    Warning: the cache was deleted, but its coordination ConfigMap could not be ` +
-            `removed. Local cache coordinates were preserved for retry. Delete ` +
-            `${releaseName}-cache-identity before choosing a new cache project or region.\n    ` +
+            `removed. Local cache coordinates were preserved for retry. Resolve the error ` +
+            `before choosing a new cache project or region.\n    ` +
             result.detail,
         );
       }

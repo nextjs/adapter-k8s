@@ -21,6 +21,9 @@ const COMPONENT = "app.kubernetes.io/component";
 const WARMUP_MS = 300_000;
 const STABLE_MS = 30_000;
 const RECOVERY_PATH = "/metadata/annotations/adapter-k8s.io~1backend-warmup";
+const WRITER = "adapter-k8s.io/selector-writer";
+const WRITER_PATH = "/metadata/annotations/adapter-k8s.io~1selector-writer";
+const FENCE_PATH = "/metadata/annotations/adapter-k8s.io~1backend-warmup-fence";
 
 export interface WarmupResume {
   label: string;
@@ -143,6 +146,8 @@ export async function replaceServiceSelector(opts: {
   annotations?: Record<string, string> | undefined;
   projectId?: string | undefined;
   resume?: WarmupResume | undefined;
+  writer: string;
+  undo?: boolean;
   confirmRouting?: (() => Promise<void>) | undefined;
   confirmState?: (() => Promise<void>) | undefined;
 }): Promise<ExecCaptureResult & { uncertain?: boolean }> {
@@ -156,6 +161,9 @@ export async function replaceServiceSelector(opts: {
   if (blocked) return { exitCode: 1, stdout: "", stderr: blocked };
   labelSelector(original);
   labelSelector(next);
+  // Helm annotates the active Services. Stamp even an A → A retry so a
+  // delayed undo from the previous attempt cannot route to a scaled-down B.
+  const ownership = { op: opts.undo ? "test" : "add", path: WRITER_PATH, value: opts.writer };
   const switchDirectly = async () => {
     try {
       await opts.confirmRouting?.();
@@ -166,7 +174,7 @@ export async function replaceServiceSelector(opts: {
         stderr: error instanceof Error ? error.message : "Routing readiness check failed",
       };
     }
-    const result = await replace(namespace, service, original, next);
+    const result = await replace(namespace, service, original, next, [ownership]);
     if (result.exitCode === 0) return result;
     // The API server may have committed a PATCH before kubectl lost the reply.
     // Compare the complete selector, including any topology changes, before undoing peers.
@@ -180,8 +188,14 @@ export async function replaceServiceSelector(opts: {
         const live = JSON.parse(read.stdout);
         const current = live.spec.selector;
         if (!unfinishedWarmup(service, current, live.metadata?.annotations)) {
+          // A retry can adopt a selector that's already at its destination.
+          // Only the writer annotation distinguishes success from a rejected PATCH.
+          if (
+            isDeepStrictEqual(current, next) &&
+            live.metadata?.annotations?.[WRITER] === opts.writer
+          )
+            return { exitCode: 0, stdout: "", stderr: "" };
           if (isDeepStrictEqual(current, original)) return result;
-          if (isDeepStrictEqual(current, next)) return { exitCode: 0, stdout: "", stderr: "" };
         }
       } catch {
         /* Preserve capacity when readback is inconclusive. */
@@ -225,11 +239,17 @@ export async function replaceServiceSelector(opts: {
   const recovery = resume
     ? verifyWarmup(resume, original, next, annotations, overlap)
     : JSON.stringify({ original, next, label: key });
-  const clearRecovery = [
-    ...(resume ? [{ op: "test", path: "/metadata/uid", value: resume.uid }] : []),
-    { op: "test", path: RECOVERY_PATH, value: recovery },
-    { op: "remove", path: RECOVERY_PATH },
-  ];
+  let stageUid: string | undefined;
+  let stageRv: string | undefined;
+  let stageSucceeded = false;
+  const clearRecovery = () => {
+    const expectedUid = resume?.uid ?? stageUid;
+    return [
+      ...(expectedUid ? [{ op: "test", path: "/metadata/uid", value: expectedUid }] : []),
+      { op: "test", path: RECOVERY_PATH, value: recovery },
+      { op: "remove", path: RECOVERY_PATH },
+    ];
+  };
   let overlapAttempted = false;
   let finalAttempted = false;
   let mayCleanLabels = !resume;
@@ -336,12 +356,58 @@ export async function replaceServiceSelector(opts: {
       // Discovery and pod labelling can be slow. Recheck immediately before
       // the first mutation that can send traffic to the incoming revision.
       await opts.confirmRouting?.();
-      overlapAttempted = true;
-      const staged = await replace(namespace, service, original, overlap, [
+      // Read the live Service right before staging so the staging PATCH is fenced by
+      // metadata.resourceVersion (and uid when present). If the staging PATCH later times
+      // out with an ambiguous outcome, cleanup can prove no delayed staging PATCH can still
+      // commit before stripping overlap pod labels (otherwise a late commit would leave the
+      // Service selecting zero pods).
+      const preStage = await execCapture(
+        "kubectl",
+        ["get", "service", service, "-n", namespace, "-o", "json"],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (preStage.exitCode !== 0) {
+        throw new Error(`Could not read ${service} before staging GKE backend overlap`);
+      }
+      let liveBeforeStage: {
+        metadata?: { uid?: unknown; resourceVersion?: unknown; annotations?: Selector };
+        spec?: { selector?: Selector };
+      };
+      try {
+        liveBeforeStage = JSON.parse(preStage.stdout);
+      } catch {
+        throw new Error(`Could not parse ${service} before staging GKE backend overlap`);
+      }
+      const liveSelector = liveBeforeStage.spec?.selector;
+      if (
+        !liveSelector ||
+        !isDeepStrictEqual(liveSelector, original) ||
+        unfinishedWarmup(service, liveSelector, liveBeforeStage.metadata?.annotations)
+      ) {
+        throw new Error(
+          `Service ${service} changed concurrently before staging GKE backend overlap`,
+        );
+      }
+      if (typeof liveBeforeStage.metadata?.uid === "string" && liveBeforeStage.metadata.uid) {
+        stageUid = liveBeforeStage.metadata.uid;
+      }
+      if (
+        typeof liveBeforeStage.metadata?.resourceVersion === "string" &&
+        liveBeforeStage.metadata.resourceVersion
+      ) {
+        stageRv = liveBeforeStage.metadata.resourceVersion;
+      }
+      const stageExtra: { op: string; path: string; value?: string }[] = [
+        ...(stageUid ? [{ op: "test", path: "/metadata/uid", value: stageUid }] : []),
+        ...(stageRv ? [{ op: "test", path: "/metadata/resourceVersion", value: stageRv }] : []),
+        ...(opts.undo ? [ownership] : []),
         { op: "add", path: RECOVERY_PATH, value: recovery },
-      ]);
+      ];
+      overlapAttempted = true;
+      const staged = await replace(namespace, service, original, overlap, stageExtra);
       if (staged.exitCode !== 0)
         throw new Error(`Could not stage GKE backend overlap for ${service}`);
+      stageSucceeded = true;
     }
     const deadline = Date.now() + WARMUP_MS;
     let healthySince: number | undefined;
@@ -393,7 +459,10 @@ export async function replaceServiceSelector(opts: {
         await checkIncoming();
         if (Date.now() >= deadline) break;
         finalAttempted = true;
-        const result = await replace(namespace, service, overlap, next, clearRecovery);
+        const result = await replace(namespace, service, overlap, next, [
+          ...clearRecovery(),
+          ownership,
+        ]);
         if (result.exitCode !== 0)
           throw new Error(`Could not finish GKE selector cutover for ${service}`);
         await cleanup();
@@ -407,8 +476,10 @@ export async function replaceServiceSelector(opts: {
   } catch (error) {
     let detail = error instanceof Error ? error.message : String(error);
     if (overlapAttempted || finalAttempted) {
-      // A timed-out PATCH can have succeeded. Read back before restoring, and never
-      // overwrite a third party's selector. Retain labels if recovery is uncertain.
+      // A timed-out PATCH can have succeeded — or still be in flight at the API server.
+      // Read back before restoring, fence any potentially in-flight staging PATCH by
+      // advancing resourceVersion before stripping pod labels, and never overwrite a third
+      // party's selector. Retain labels if recovery is uncertain.
       mayCleanLabels = false;
       const read = await execCapture(
         "kubectl",
@@ -422,24 +493,110 @@ export async function replaceServiceSelector(opts: {
           const equal = (a: Selector, b: Selector) =>
             Object.keys(a).length === Object.keys(b).length &&
             Object.entries(a).every(([k, v]) => b[k] === v);
+          const expectedUid = resume?.uid ?? stageUid;
+          const uidMatches = !expectedUid || live.metadata?.uid === expectedUid;
           // The final patch switches traffic and clears the marker atomically.
           // Once confirmed, switching straight back could select drained endpoints.
           // Never undo a matching destination reached by a different writer.
           if (
             finalAttempted &&
             equal(current, next) &&
+            live.metadata?.annotations?.[WRITER] === opts.writer &&
             live.metadata &&
-            (!resume || live.metadata.uid === resume.uid) &&
+            uidMatches &&
             !unfinishedWarmup(service, current, live.metadata.annotations)
           ) {
             await cleanup();
             return { exitCode: 0, stdout: "", stderr: "" };
           }
-          if (resume) mayCleanLabels = false;
-          else if (equal(current, original)) mayCleanLabels = true;
-          else if (equal(current, overlap))
+          if (resume) {
+            mayCleanLabels = false;
+          } else if (
+            equal(current, original) &&
+            !unfinishedWarmup(service, current, live.metadata?.annotations)
+          ) {
+            if (stageSucceeded) {
+              // Staging already committed and another actor reverted overlap -> original;
+              // any in-flight final PATCH tested selector === overlap and cannot commit here.
+              mayCleanLabels = true;
+            } else if (stageRv && uidMatches) {
+              const liveRv =
+                typeof live.metadata?.resourceVersion === "string" && live.metadata.resourceVersion
+                  ? live.metadata.resourceVersion
+                  : undefined;
+              if (liveRv && liveRv !== stageRv) {
+                // Service RV already advanced past the staging PATCH precondition, so a
+                // delayed staging PATCH can never commit.
+                mayCleanLabels = true;
+              } else if (liveRv === stageRv) {
+                // Service is still at stageRv, so a timed-out staging PATCH could still commit
+                // later and select zero pods if we stripped labels now. Atomically advance
+                // resourceVersion with a fence annotation before cleaning up labels.
+                const fenced = await execCapture(
+                  "kubectl",
+                  [
+                    "patch",
+                    "service",
+                    service,
+                    "-n",
+                    namespace,
+                    "--type=json",
+                    "--field-manager=helm",
+                    "-p",
+                    JSON.stringify([
+                      { op: "test", path: "/spec/selector", value: original },
+                      ...(stageUid ? [{ op: "test", path: "/metadata/uid", value: stageUid }] : []),
+                      { op: "test", path: "/metadata/resourceVersion", value: stageRv },
+                      { op: "add", path: FENCE_PATH, value: key },
+                    ]),
+                  ],
+                  { timeoutMs: EXEC_TIMEOUTS.kubectl },
+                );
+                if (fenced.exitCode === 0) {
+                  mayCleanLabels = true;
+                } else {
+                  // Fence failed (e.g. delayed staging PATCH committed right before fence, or
+                  // fence timed out). Re-read once to resolve safely.
+                  const reRead = await execCapture(
+                    "kubectl",
+                    ["get", "service", service, "-n", namespace, "-o", "json"],
+                    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+                  );
+                  if (reRead.exitCode === 0) {
+                    try {
+                      const reLive = JSON.parse(reRead.stdout);
+                      const reCurrent = reLive.spec.selector as Selector;
+                      const reRv =
+                        typeof reLive.metadata?.resourceVersion === "string" &&
+                        reLive.metadata.resourceVersion
+                          ? reLive.metadata.resourceVersion
+                          : undefined;
+                      const reUidMatches = !stageUid || reLive.metadata?.uid === stageUid;
+                      if (equal(reCurrent, overlap) && reUidMatches) {
+                        mayCleanLabels =
+                          (await replace(namespace, service, reCurrent, original, clearRecovery()))
+                            .exitCode === 0;
+                      } else if (
+                        equal(reCurrent, original) &&
+                        reUidMatches &&
+                        !unfinishedWarmup(service, reCurrent, reLive.metadata?.annotations) &&
+                        reRv &&
+                        reRv !== stageRv
+                      ) {
+                        mayCleanLabels = true;
+                      }
+                    } catch {
+                      /* Preserve labels if fence readback cannot be parsed. */
+                    }
+                  }
+                }
+              }
+            }
+          } else if (equal(current, overlap) && uidMatches) {
             mayCleanLabels =
-              (await replace(namespace, service, current, original, clearRecovery)).exitCode === 0;
+              (await replace(namespace, service, current, original, clearRecovery())).exitCode ===
+              0;
+          }
         } catch {
           /* Preserve the overlap if the live selector cannot be established. */
         }

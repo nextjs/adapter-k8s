@@ -108,8 +108,13 @@ export function proxyRetainedBuild(
 
     const upstream = request(
       origin,
-      { path: req.url, method: req.method, headers, agent: false },
+      { path: req.url ?? "/", method: req.method, headers, agent: false },
       (response) => {
+        if (settled || res.destroyed || res.writableEnded) {
+          response.destroy();
+          finish();
+          return;
+        }
         upstreamRes = response;
         clearTimeout(timer);
         // An old response must not populate the active build's CDN key, supply validators for
@@ -159,14 +164,15 @@ export function proxyRetainedBuild(
     upstream.on("error", () => {
       clearTimeout(timer);
       clearTimeout(absoluteTimer);
+      if (settled) return;
       if (res.headersSent) res.destroy();
-      else {
+      else if (!res.destroyed && !res.writableEnded) {
         res.writeHead(timedOut ? 504 : 502, { "cache-control": "no-store" });
         res.end(timedOut ? "Retained build timed out" : "Retained build unavailable");
       }
       finish();
     });
-    res.on("close", () => {
+    res.once("close", () => {
       upstreamRes?.destroy();
       upstream.destroy();
       finish();

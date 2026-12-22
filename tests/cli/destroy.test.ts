@@ -35,6 +35,9 @@ import os from "node:os";
 vi.mock("../../src/cli/exec.js");
 
 function successfulDestroyCommand(args: string[]) {
+  if (args[0] === "get" && args.includes("--ignore-not-found")) {
+    return { exitCode: 0, stdout: "", stderr: "" };
+  }
   const jsonOutput = args.includes("-o") && args[args.indexOf("-o") + 1] === "json";
   return { exitCode: 0, stdout: jsonOutput ? '{"items":[]}' : "", stderr: "" };
 }
@@ -126,7 +129,7 @@ describe("composition-plan cleanup", () => {
     });
   });
 
-  it("verifies the release ownership label before exact Kubernetes deletion", async () => {
+  it("verifies the release ownership label and UID precondition before exact Kubernetes deletion", async () => {
     const owned = {
       ref: {
         apiVersion: "networking.k8s.io/v1",
@@ -140,27 +143,44 @@ describe("composition-plan cleanup", () => {
         helmRelease: { name: "my-app", namespace: "apps" },
       },
     };
-    vi.mocked(exec.execCapture)
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify({
-          metadata: { labels: { "adapter-k8s.dev/release": "my-app" } },
-        }),
-        stderr: "",
-      })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+    vi.mocked(exec.execCapture).mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        metadata: {
+          uid: "uid-custom-entry-1",
+          labels: { "adapter-k8s.dev/release": "my-app" },
+        },
+      }),
+      stderr: "",
+    });
+    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
     await expect(removePlannedKubernetesObject(owned, false)).resolves.toBeNull();
-    expect(vi.mocked(exec.execCapture).mock.calls[1]).toEqual([
+    expect(vi.mocked(exec.execCaptureStdin)).toHaveBeenCalledWith(
       "kubectl",
-      ["delete", "ingresses", "custom-entry", "-n", "apps", "--ignore-not-found"],
+      [
+        "delete",
+        "--raw",
+        "/apis/networking.k8s.io/v1/namespaces/apps/ingresses/custom-entry",
+        "-f",
+        "-",
+      ],
+      JSON.stringify({
+        kind: "DeleteOptions",
+        apiVersion: "v1",
+        preconditions: { uid: "uid-custom-entry-1" },
+      }),
       expect.objectContaining({ timeoutMs: expect.any(Number) }),
-    ]);
+    );
 
     vi.mocked(exec.execCapture).mockReset();
+    vi.mocked(exec.execCaptureStdin).mockReset();
     vi.mocked(exec.execCapture).mockResolvedValue({
       exitCode: 0,
       stdout: JSON.stringify({
-        metadata: { labels: { "adapter-k8s.dev/release": "another-app" } },
+        metadata: {
+          uid: "uid-another-app",
+          labels: { "adapter-k8s.dev/release": "another-app" },
+        },
       }),
       stderr: "",
     });
@@ -168,6 +188,66 @@ describe("composition-plan cleanup", () => {
       /ownership label.*does not match/i,
     );
     expect(vi.mocked(exec.execCapture)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(exec.execCaptureStdin)).not.toHaveBeenCalled();
+
+    // Missing metadata.uid must fail closed without issuing an unpreconditioned delete.
+    vi.mocked(exec.execCapture).mockReset();
+    vi.mocked(exec.execCaptureStdin).mockReset();
+    vi.mocked(exec.execCapture).mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        metadata: { labels: { "adapter-k8s.dev/release": "my-app" } },
+      }),
+      stderr: "",
+    });
+    await expect(removePlannedKubernetesObject(owned, false)).resolves.toMatch(
+      /missing metadata\.uid/i,
+    );
+    expect(vi.mocked(exec.execCaptureStdin)).not.toHaveBeenCalled();
+
+    // 409 Conflict from a concurrent object replacement (UID changed between get and delete)
+    // must fail cleanly and never delete the replacement object.
+    vi.mocked(exec.execCapture).mockReset();
+    vi.mocked(exec.execCaptureStdin).mockReset();
+    vi.mocked(exec.execCapture).mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        metadata: {
+          uid: "uid-old",
+          labels: { "adapter-k8s.dev/release": "my-app" },
+        },
+      }),
+      stderr: "",
+    });
+    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr:
+        'Error from server (Conflict): Operation cannot be fulfilled on ingresses.networking.k8s.io "custom-entry": Precondition failed: UID in precondition: uid-old, UID in object meta: uid-new',
+    });
+    await expect(removePlannedKubernetesObject(owned, false)).resolves.toMatch(
+      /Precondition failed.*uid-old.*uid-new/i,
+    );
+
+    // 404 NotFound on raw delete is treated as idempotent success.
+    vi.mocked(exec.execCapture).mockReset();
+    vi.mocked(exec.execCaptureStdin).mockReset();
+    vi.mocked(exec.execCapture).mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        metadata: {
+          uid: "uid-gone",
+          labels: { "adapter-k8s.dev/release": "my-app" },
+        },
+      }),
+      stderr: "",
+    });
+    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: 'Error from server (NotFound): ingresses.networking.k8s.io "custom-entry" not found',
+    });
+    await expect(removePlannedKubernetesObject(owned, false)).resolves.toBeNull();
   });
 });
 
@@ -339,13 +419,17 @@ describe("runDestroy — composition-plan trust boundary", () => {
         return {
           exitCode: 0,
           stdout: JSON.stringify({
-            metadata: { labels: { "adapter-k8s.dev/release": "my-app" } },
+            metadata: {
+              uid: `uid-${args[2]}`,
+              labels: { "adapter-k8s.dev/release": "my-app" },
+            },
           }),
           stderr: "",
         };
       }
       return successfulDestroyCommand(args);
     });
+    vi.mocked(exec.execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
   }
 
@@ -400,9 +484,14 @@ describe("runDestroy — composition-plan trust boundary", () => {
     expect(vi.mocked(exec.execCapture).mock.calls.some(([command]) => command === "gcloud")).toBe(
       false,
     );
-    expect(vi.mocked(exec.execCapture)).toHaveBeenCalledWith(
+    expect(vi.mocked(exec.execCaptureStdin)).toHaveBeenCalledWith(
       "kubectl",
-      ["delete", "configmaps", "custom-config", "-n", "default", "--ignore-not-found"],
+      ["delete", "--raw", "/api/v1/namespaces/default/configmaps/custom-config", "-f", "-"],
+      JSON.stringify({
+        kind: "DeleteOptions",
+        apiVersion: "v1",
+        preconditions: { uid: "uid-custom-config" },
+      }),
       expect.objectContaining({ timeoutMs: expect.any(Number) }),
     );
     const warnings = warnSpy.mock.calls.map((call) => String(call[0])).join("\n");
@@ -478,6 +567,167 @@ describe("runDestroy — composition-plan trust boundary", () => {
       '    • Certificate Manager resources prefixed "my-app": gcloud certificate-manager maps list --project project-123 --filter=name:my-app',
     );
   });
+
+  it("preserves cluster composition-plan and state ConfigMaps on earlier failure so retry succeeds", async () => {
+    const planB = plan({ buildId: "build-b", objectName: "obj-b" });
+    const planA = plan({ buildId: "build-a", objectName: "obj-a" });
+    // Only current build B is present locally; previous build A lives only in the cluster.
+    authorizeExternalCleanupLocally(planB);
+    const localStatePath = path.join(tmpDir, ".k8s-adapter", "state.json");
+    const initialState = {
+      buildId: "build-b",
+      previousBuildId: "build-a",
+      generation: 2,
+      compositionPlans: {
+        "build-b": {
+          digest: fingerprintCompositionPlan(planB),
+          targetFingerprint: targetFingerprint(planB),
+        },
+        "build-a": {
+          digest: fingerprintCompositionPlan(planA),
+          targetFingerprint: targetFingerprint(planA),
+        },
+      },
+    };
+    writeFileSync(localStatePath, JSON.stringify(initialState));
+
+    let secretDeleteFails = true;
+    let clusterStateExists = true;
+    const planConfigMaps = new Map<string, CompositionPlan>([
+      [compositionPlanConfigMapName("my-app", "build-b"), planB],
+      [compositionPlanConfigMapName("my-app", "build-a"), planA],
+    ]);
+    const plannedObjects = new Map<string, { uid: string; release: string }>([
+      ["obj-b", { uid: "uid-obj-b", release: "my-app" }],
+      ["obj-a", { uid: "uid-obj-a", release: "my-app" }],
+    ]);
+
+    vi.mocked(exec.execCapture).mockImplementation(async (command, args) => {
+      if (command === "kubectl" && args.join(" ") === "config current-context") {
+        return { exitCode: 0, stdout: "home\n", stderr: "" };
+      }
+      if (command === "kubectl" && args.at(-1) === "/version") {
+        return { exitCode: 0, stdout: JSON.stringify({ gitVersion: "v1.35.0" }), stderr: "" };
+      }
+      const discovery = new Map<string, Array<{ name: string; kind: string }>>([
+        [
+          "/api/v1",
+          [
+            { name: "services", kind: "Service" },
+            { name: "configmaps", kind: "ConfigMap" },
+          ],
+        ],
+        ["/apis/apps/v1", [{ name: "deployments", kind: "Deployment" }]],
+        [
+          "/apis/autoscaling/v2",
+          [{ name: "horizontalpodautoscalers", kind: "HorizontalPodAutoscaler" }],
+        ],
+        ["/apis/policy/v1", [{ name: "poddisruptionbudgets", kind: "PodDisruptionBudget" }]],
+        ["/apis/networking.k8s.io/v1", [{ name: "networkpolicies", kind: "NetworkPolicy" }]],
+        ["/apis/discovery.k8s.io/v1", [{ name: "endpointslices", kind: "EndpointSlice" }]],
+      ]);
+      if (command === "kubectl" && discovery.has(args.at(-1)!)) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ resources: discovery.get(args.at(-1)!) }),
+          stderr: "",
+        };
+      }
+      if (command === "kubectl" && args[0] === "get" && args[1] === "configmap") {
+        if (args[2] === "my-app-adapter-state") {
+          return clusterStateExists
+            ? {
+                exitCode: 0,
+                stdout: JSON.stringify({ data: { "state.json": JSON.stringify(initialState) } }),
+                stderr: "",
+              }
+            : { exitCode: 0, stdout: "", stderr: "" };
+        }
+        const planValue = planConfigMaps.get(args[2]!);
+        return planValue
+          ? { exitCode: 0, stdout: planConfigMap(planValue), stderr: "" }
+          : { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (command === "kubectl" && args[0] === "get" && args[1] === "configmaps") {
+        const obj = plannedObjects.get(args[2]!);
+        return obj
+          ? {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                metadata: { uid: obj.uid, labels: { "adapter-k8s.dev/release": obj.release } },
+              }),
+              stderr: "",
+            }
+          : { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (command === "kubectl" && args[0] === "delete" && args[1] === "secret") {
+        if (secretDeleteFails) return { exitCode: 1, stdout: "", stderr: "transient API error" };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (
+        command === "kubectl" &&
+        args[0] === "delete" &&
+        args[1] === "configmap" &&
+        args.some((a) => a.includes("app.kubernetes.io/managed-by=adapter-k8s"))
+      ) {
+        clusterStateExists = false;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (
+        command === "kubectl" &&
+        args[0] === "delete" &&
+        args[1] === "configmap" &&
+        args.some((a) => a.includes("app.kubernetes.io/component=composition-plan"))
+      ) {
+        planConfigMaps.clear();
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return successfulDestroyCommand(args);
+    });
+    vi.mocked(exec.execCaptureStdin).mockImplementation(async (_command, args, stdin) => {
+      const rawPath = args[args.indexOf("--raw") + 1]!;
+      const name = rawPath.split("/").pop()!;
+      const opts = JSON.parse(stdin) as { preconditions?: { uid?: string } };
+      const obj = plannedObjects.get(name);
+      if (!obj)
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: `Error from server (NotFound): configmaps "${name}" not found`,
+        };
+      if (obj.uid !== opts.preconditions?.uid) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Error from server (Conflict): Precondition failed",
+        };
+      }
+      plannedObjects.delete(name);
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+      throw new Error(`process.exit(${code})`);
+    }) as never);
+
+    // Attempt 1 fails on Secret deletion. Both cluster state and composition-plan ConfigMaps
+    // must remain untouched so retry does not deadlock on missing build-a plan!
+    await expect(
+      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
+    ).rejects.toThrow("process.exit(1)");
+    expect(clusterStateExists).toBe(true);
+    expect(planConfigMaps.size).toBe(2);
+    expect(existsSync(localStatePath)).toBe(true);
+
+    // Attempt 2 succeeds after transient Secret error clears.
+    secretDeleteFails = false;
+    await expect(
+      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
+    ).resolves.toBeUndefined();
+    expect(clusterStateExists).toBe(false);
+    expect(planConfigMaps.size).toBe(0);
+    expect(plannedObjects.size).toBe(0);
+    expect(existsSync(localStatePath)).toBe(false);
+  });
 });
 
 describe("runDestroy — confirmation gate (L12)", () => {
@@ -495,6 +745,11 @@ describe("runDestroy — confirmation gate (L12)", () => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
     mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
     writeFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), JSON.stringify(INFRA));
+    vi.mocked(exec.execCaptureStdin).mockImplementation(async (_, args) => ({
+      exitCode: 0,
+      stdout: args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : "",
+      stderr: "",
+    }));
     vi.clearAllMocks();
     vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
       successfulDestroyCommand(args),
@@ -676,13 +931,44 @@ describe("runDestroy — confirmation gate (L12)", () => {
       }
       if (
         cmd === "kubectl" &&
-        args[0] === "delete" &&
+        args[0] === "get" &&
         args[1] === "configmap" &&
         args[2] === "my-app-cache-identity"
       ) {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            metadata: {
+              name: "my-app-cache-identity",
+              uid: "uid-cache-claim-1",
+              resourceVersion: "7",
+              labels: {
+                "app.kubernetes.io/name": "my-app",
+                "app.kubernetes.io/component": "managed-cache-identity",
+                "adapter-k8s.dev/release": "my-app",
+              },
+            },
+            data: { projectId: "cache-project", region: "europe-west1" },
+          }),
+          stderr: "",
+        };
       }
       return successfulDestroyCommand(args);
+    });
+    vi.mocked(exec.execCaptureStdin).mockImplementation(async (cmd, args) => {
+      if (
+        cmd === "kubectl" &&
+        args[0] === "delete" &&
+        args.includes("--raw") &&
+        args.some((arg) => arg.includes("my-app-cache-identity"))
+      ) {
+        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
+      }
+      return {
+        exitCode: 0,
+        stdout: args.includes("jsonpath={.metadata.uid}") ? "operation-uid" : "",
+        stderr: "",
+      };
     });
     vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
       throw new Error(`process.exit(${code})`);
@@ -1018,7 +1304,11 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
 
     const calls = vi.mocked(exec.execCapture).mock.calls;
     const cmDelete = calls.find(
-      ([cmd, args]) => cmd === "kubectl" && args.includes("delete") && args.includes("configmap"),
+      ([cmd, args]) =>
+        cmd === "kubectl" &&
+        args.includes("delete") &&
+        args.includes("configmap") &&
+        args.some((arg) => arg.includes("app.kubernetes.io/managed-by=adapter-k8s")),
     );
     expect(cmDelete).toBeDefined();
     expect(cmDelete![1].join(" ")).toContain(
@@ -1026,9 +1316,14 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
     );
     expect(cmDelete![1]).toContain("--ignore-not-found");
     expect(cmDelete![1]).toContain("default");
-    // Ordered after helm uninstall (cluster is pinned, release removed first).
+    // Ordered after helm uninstall and after retained resource cleanup (state + plan ConfigMaps
+    // are deleted last so retries after earlier failures never deadlock).
     const helmIdx = calls.findIndex(([cmd]) => cmd === "helm");
+    const secretIdx = calls.findIndex(
+      ([cmd, args]) => cmd === "kubectl" && args[0] === "delete" && args[1] === "secret",
+    );
     expect(calls.indexOf(cmDelete!)).toBeGreaterThan(helmIdx);
+    expect(calls.indexOf(cmDelete!)).toBeGreaterThan(secretIdx);
   });
 
   it("counts an adapter state ConfigMap delete failure and preserves local state", async () => {

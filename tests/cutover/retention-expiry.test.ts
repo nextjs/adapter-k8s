@@ -19,8 +19,8 @@ it("renews the cleanup fence before a rollback target wakes, even if the CLI lat
     JSON.parse(args[args.indexOf("-p") + 1]!).metadata.annotations[RETENTION_EXPIRY_ANNOTATION],
   );
   expect(marker.buildId).toBe("old");
-  expect(marker.expiresAt).toBeGreaterThanOrEqual(start + 3_600_000);
-  expect(marker.expiresAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+  expect(marker.expiresAt).toBeGreaterThanOrEqual(start + 3_720_000);
+  expect(marker.expiresAt).toBeLessThanOrEqual(Date.now() + 3_720_000);
 });
 it("permits a plain GitOps Job to start before the target Deployment exists", async () => {
   vi.mocked(execCapture).mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "not found" });

@@ -1,3 +1,4 @@
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../src/cli/exec.js");
 vi.mock("../../src/cutover/gke-backends.js");
@@ -17,6 +18,7 @@ const annotations = {
   }),
 };
 const opts = {
+  writer: "attempt-1",
   namespace: "default",
   service: "app-web",
   original,
@@ -33,11 +35,23 @@ const newPod = {
   status: { podIP: "10.0.0.2", conditions: [{ type: "Ready", status: "True" }] },
 };
 let selector: Record<string, string>;
+let serviceUid: string | undefined;
+let serviceRv: number | undefined;
+let writer: string | undefined;
+let fenceAnnotation: string | undefined;
 let patches: Record<string, string>[];
+let fencePatches: unknown[];
 let labels: Map<string, Set<string>>;
 let health: ReturnType<typeof vi.fn>;
 let failFinal: boolean;
 let failRestore: boolean;
+let failFence: boolean;
+let stageOutcome:
+  | "ok"
+  | "timeout-inflight"
+  | "timeout-then-commit-before-fence"
+  | "rv-bumped-reject";
+let delayedStagePatch: { op: string; path: string; value?: unknown }[] | undefined;
 let missingPod: boolean;
 let recovery: string | undefined;
 let unlabelled: boolean;
@@ -49,14 +63,73 @@ const ok = (value: unknown = "") => ({
   stderr: "",
 });
 
+function applyServiceJsonPatch(patch: { op: string; path: string; value?: unknown }[]): boolean {
+  let nextSelector = selector;
+  let nextRecovery = recovery;
+  let nextFence = fenceAnnotation;
+  let nextWriter = writer;
+  for (const op of patch) {
+    if (op.path === "/spec/selector") {
+      if (op.op === "test") {
+        if (JSON.stringify(op.value) !== JSON.stringify(selector)) return false;
+      } else if (op.op === "replace") {
+        nextSelector = op.value as Record<string, string>;
+      }
+      continue;
+    }
+    if (op.path === "/metadata/annotations/adapter-k8s.io~1selector-writer") {
+      if (op.op === "add") nextWriter = op.value as string;
+      else if (op.op === "test" && nextWriter !== op.value) return false;
+      continue;
+    }
+    if (op.path === "/metadata/uid") {
+      if (op.op === "test" && op.value !== serviceUid) return false;
+      continue;
+    }
+    if (op.path === "/metadata/resourceVersion") {
+      if (
+        op.op === "test" &&
+        op.value !== (serviceRv === undefined ? undefined : String(serviceRv))
+      )
+        return false;
+      continue;
+    }
+    if (op.path === "/metadata/annotations/adapter-k8s.io~1backend-warmup") {
+      if (op.op === "add") nextRecovery = op.value as string;
+      else if (op.op === "test" && nextRecovery !== op.value) return false;
+      else if (op.op === "remove") nextRecovery = undefined;
+      continue;
+    }
+    if (op.path === "/metadata/annotations/adapter-k8s.io~1backend-warmup-fence") {
+      if (op.op === "add") nextFence = op.value as string;
+      continue;
+    }
+    throw new Error(`Unexpected Service JSON patch path: ${op.path}`);
+  }
+  selector = nextSelector;
+  writer = nextWriter;
+  recovery = nextRecovery;
+  fenceAnnotation = nextFence;
+  if (serviceRv !== undefined) serviceRv += 1;
+  return true;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.useFakeTimers();
   selector = { ...original };
+  serviceUid = "service-uid";
+  serviceRv = 1;
+  fenceAnnotation = undefined;
+  writer = undefined;
   patches = [];
+  fencePatches = [];
   labels = new Map();
   failFinal = false;
   failRestore = false;
+  failFence = false;
+  stageOutcome = "ok";
+  delayedStagePatch = undefined;
   missingPod = false;
   recovery = undefined;
   unlabelled = false;
@@ -82,14 +155,26 @@ beforeEach(() => {
       }
       return ok({ items: target ? (missingPod ? [] : [newPod]) : [oldPod] });
     }
-    if (args[0] === "get" && args[1] === "service")
+    if (args[0] === "get" && args[1] === "service") {
+      const serviceAnnotations: Record<string, string> = {};
+      if (writer !== undefined) serviceAnnotations["adapter-k8s.io/selector-writer"] = writer;
+      if (recovery !== undefined) serviceAnnotations["adapter-k8s.io/backend-warmup"] = recovery;
+      if (fenceAnnotation !== undefined)
+        serviceAnnotations["adapter-k8s.io/backend-warmup-fence"] = fenceAnnotation;
       return ok({
         metadata: {
-          annotations: recovery === undefined ? {} : { "adapter-k8s.io/backend-warmup": recovery },
+          ...(serviceUid !== undefined ? { uid: serviceUid } : {}),
+          ...(serviceRv !== undefined ? { resourceVersion: String(serviceRv) } : {}),
+          annotations: serviceAnnotations,
         },
         spec: { selector },
       });
-    const patch = JSON.parse(args[args.indexOf("-p") + 1]!);
+    }
+    const patch = JSON.parse(args[args.indexOf("-p") + 1]!) as {
+      op: string;
+      path: string;
+      value?: unknown;
+    }[];
     if (args[1] === "pod") {
       const name = args[2]!;
       expect(patch[0]).toEqual({
@@ -97,17 +182,43 @@ beforeEach(() => {
         path: "/metadata/uid",
         value: name === "old-pod" ? "old-uid" : "new-uid",
       });
-      const operation = patch.at(-1);
+      const operation = patch.at(-1)!;
       const set = labels.get(name) ?? new Set<string>();
       if (operation.op === "add") set.add(operation.path);
       else set.delete(operation.path);
       labels.set(name, set);
       return ok();
     }
+    const isFencePatch = patch.some(
+      (op) => op.path === "/metadata/annotations/adapter-k8s.io~1backend-warmup-fence",
+    );
+    if (isFencePatch) {
+      fencePatches.push(patch);
+      if (stageOutcome === "timeout-then-commit-before-fence" && delayedStagePatch) {
+        expect(applyServiceJsonPatch(delayedStagePatch)).toBe(true);
+        delayedStagePatch = undefined;
+      }
+      if (failFence) return { exitCode: 1, stdout: "", stderr: "fence patch failed" };
+      if (!applyServiceJsonPatch(patch))
+        return { exitCode: 1, stdout: "", stderr: "fence precondition conflict" };
+      return ok();
+    }
     expect(patch[0]).toEqual({ op: "test", path: "/spec/selector", value: selector });
-    const proposed = patch[1].value;
+    const proposed = patch[1]!.value as Record<string, string>;
+    const isStagingPatch = patch.some(
+      (op) => op.op === "add" && op.path === "/metadata/annotations/adapter-k8s.io~1backend-warmup",
+    );
+    if (isStagingPatch && stageOutcome !== "ok") {
+      if (stageOutcome === "rv-bumped-reject") {
+        if (serviceRv !== undefined) serviceRv += 1;
+        return { exitCode: 1, stdout: "", stderr: "resourceVersion conflict" };
+      }
+      delayedStagePatch = patch;
+      return { exitCode: 1, stdout: "", stderr: "client timeout while staging patch in flight" };
+    }
     if (competingSelector && proposed["app.kubernetes.io/version"] === "new") {
       selector = { ...next };
+      if (serviceRv !== undefined) serviceRv += 1;
       return { exitCode: 1, stdout: "", stderr: "selector changed concurrently" };
     }
     if (
@@ -115,17 +226,8 @@ beforeEach(() => {
       (failRestore && proposed["app.kubernetes.io/version"] === "old")
     )
       return { exitCode: 1, stdout: "", stderr: "patch failed" };
-    selector = proposed;
-    for (const operation of patch.slice(2)) {
-      if (operation.path === "/metadata/uid") {
-        expect(operation).toEqual({ op: "test", path: "/metadata/uid", value: "service-uid" });
-        continue;
-      }
-      expect(operation.path).toBe("/metadata/annotations/adapter-k8s.io~1backend-warmup");
-      if (operation.op === "add") recovery = operation.value;
-      else if (operation.op === "test") expect(recovery).toBe(operation.value);
-      else if (operation.op === "remove") recovery = undefined;
-    }
+    if (!applyServiceJsonPatch(patch))
+      return { exitCode: 1, stdout: "", stderr: "selector precondition conflict" };
     patches.push(proposed);
     if (loseFinalResponse && proposed["app.kubernetes.io/version"] === "new")
       return { exitCode: 1, stdout: "", stderr: "response lost after applying patch" };
@@ -138,6 +240,35 @@ afterEach(() => {
 });
 
 describe("GKE Service cutover", () => {
+  it("recognizes an adopted selector after losing the reply to a no-op retry", async () => {
+    selector = { ...next };
+    writer = "older-attempt";
+    loseFinalResponse = true;
+    const result = await replaceServiceSelector({ ...opts, annotations: {}, original: next });
+    expect(result.exitCode).toBe(0);
+    expect(writer).toBe(opts.writer);
+  });
+
+  it("does not claim another writer's matching destination on a direct patch failure", async () => {
+    competingSelector = true;
+    writer = "other-attempt";
+    const result = await replaceServiceSelector({ ...opts, annotations: {} });
+    expect(result.uncertain).toBe(true);
+    expect(selector).toEqual(next);
+    expect(writer).toBe("other-attempt");
+  });
+
+  it("rejects stale undo before admitting the old build into NEG overlap", async () => {
+    writer = "later-attempt";
+    const result = await replaceServiceSelector({ ...opts, undo: true });
+    expect(result.exitCode).toBe(1);
+    expect(patches).toHaveLength(0);
+    expect(selector).toEqual(original);
+    expect(recovery).toBeUndefined();
+    expect(writer).toBe("later-attempt");
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
   it("does not invent a backend for GKE's automatic ingress annotation on an internal Service", async () => {
     const result = await replaceServiceSelector({
       ...opts,
@@ -163,8 +294,36 @@ describe("GKE Service cutover", () => {
     expect(selector).toEqual(original);
   });
 
-  it("retains old endpoints until incoming backend health is stable, then removes temporary labels", async () => {
+  it("TLA replay: gke-neg-warmup keeps both builds after one healthy observation", async () => {
+    const steps = replaySteps("gke-neg-warmup");
+    const capture = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args, options) => {
+      if (args[0] === "get" && args[1] === "service" && steps.peek() === "cliLabelPods") {
+        expect(labels.get("old-pod")?.size).toBe(1);
+        expect(labels.get("new-pod")?.size).toBe(1);
+        steps.take("cliLabelPods");
+        steps.take("cliReadServiceBeforeStage");
+      }
+      const staging = args[0] === "patch" && args[1] === "service" && !recovery;
+      if (staging) steps.take("cliSendStagingPatch");
+      const reply = await capture(cmd, args, options);
+      if (staging && reply.exitCode === 0) steps.take("apiApplyStageReplyOk");
+      return reply;
+    });
+    health.mockImplementationOnce(async () => {
+      steps.take("gkeEnableDrainingAndHealth");
+      steps.take("cliPollHealth");
+      return new Set(["10.0.0.2"]);
+    });
     const result = replaceServiceSelector(opts);
+    await vi.advanceTimersByTimeAsync(0);
+    // At the mutant's final PATCH boundary, the real Service must still
+    // overlap. Continue the clock to ensure the real promotion also succeeds.
+    steps.take("cliSendFinalPatch");
+    steps.take("apiApplyFinalReplyOk");
+    steps.done();
+    expect(health).toHaveBeenCalledTimes(1);
+    expect(patches).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(29_999);
     expect(patches).toHaveLength(1);
     expect(selector["app.kubernetes.io/version"]).toBeUndefined();
@@ -326,6 +485,65 @@ describe("GKE Service cutover", () => {
     expect(execCapture).toHaveBeenCalledTimes(1);
     expect(selector).toEqual(next);
     expect(GkeBackends).not.toHaveBeenCalled();
+  });
+
+  it("fences a timed-out staging PATCH by advancing resourceVersion before stripping pod labels", async () => {
+    stageOutcome = "timeout-inflight";
+    const result = await replaceServiceSelector(opts);
+    expect(result.exitCode).toBe(1);
+    expect(result.uncertain).toBe(false);
+    expect(fencePatches).toHaveLength(1);
+    expect(selector).toEqual(original);
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+    // If the delayed staging PATCH arrives after cleanup, its RV precondition MUST fail
+    // so the Service can never flip to an unlabelled overlap selector selecting zero pods.
+    expect(delayedStagePatch).toBeDefined();
+    expect(applyServiceJsonPatch(delayedStagePatch!)).toBe(false);
+    expect(selector).toEqual(original);
+  });
+
+  it("restores overlap cleanly if a delayed staging PATCH commits right before the fence PATCH", async () => {
+    stageOutcome = "timeout-then-commit-before-fence";
+    const result = await replaceServiceSelector(opts);
+    expect(result.exitCode).toBe(1);
+    expect(result.uncertain).toBe(false);
+    expect(fencePatches).toHaveLength(1);
+    expect(selector).toEqual(original);
+    expect(recovery).toBeUndefined();
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
+  });
+
+  it("retains pod labels and returns uncertain if the fence PATCH fails while RV has not moved", async () => {
+    stageOutcome = "timeout-inflight";
+    failFence = true;
+    const result = await replaceServiceSelector(opts);
+    expect(result.exitCode).toBe(1);
+    expect(result.uncertain).toBe(true);
+    expect(result.stderr).toContain("leaving warm-up labels");
+    expect([...labels.values()].every((s) => s.size === 1)).toBe(true);
+    // Even if the delayed staging PATCH later commits, both pods still carry the overlap label.
+    expect(applyServiceJsonPatch(delayedStagePatch!)).toBe(true);
+    expect([...labels.values()].every((s) => s.size === 1)).toBe(true);
+  });
+
+  it("retains pod labels and returns uncertain if staging PATCH had no resourceVersion fence", async () => {
+    serviceRv = undefined;
+    stageOutcome = "timeout-inflight";
+    const result = await replaceServiceSelector(opts);
+    expect(result.exitCode).toBe(1);
+    expect(result.uncertain).toBe(true);
+    expect(fencePatches).toHaveLength(0);
+    expect([...labels.values()].every((s) => s.size === 1)).toBe(true);
+  });
+
+  it("skips the fence PATCH and cleans up labels when readback proves RV already moved past stageRv", async () => {
+    stageOutcome = "rv-bumped-reject";
+    const result = await replaceServiceSelector(opts);
+    expect(result.exitCode).toBe(1);
+    expect(result.uncertain).toBe(false);
+    expect(fencePatches).toHaveLength(0);
+    expect(selector).toEqual(original);
+    expect([...labels.values()].every((s) => s.size === 0)).toBe(true);
   });
 });
 

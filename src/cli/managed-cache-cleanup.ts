@@ -1,5 +1,10 @@
 import { writeFileSync } from "node:fs";
-import { deleteManagedCacheIdentityArgs } from "./cache-identity.js";
+import {
+  deleteManagedCacheIdentity,
+  readManagedCacheIdentity,
+  withManagedCacheOperation,
+  type ManagedCacheIdentity,
+} from "./cache-identity.js";
 import { isAlreadyGoneError } from "./deletion-outcome.js";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { verifyMemorystoreOwnershipForDelete } from "./provision-cache.js";
@@ -37,7 +42,7 @@ export type ManagedCacheCleanupResult =
  * coordination claim is gone. Repeating this sequence is safe because provider absence counts as
  * a confirmed cloud deletion.
  */
-export async function cleanupManagedCache(options: {
+interface CleanupOptions {
   releaseName: string;
   namespace: string;
   deletion: ManagedCacheDeleteCommand;
@@ -54,7 +59,50 @@ export async function cleanupManagedCache(options: {
   };
   infrastructure?: ManagedCacheInfrastructureState;
   infrastructurePath?: string;
-}): Promise<ManagedCacheCleanupResult> {
+}
+
+export async function cleanupManagedCache(
+  options: CleanupOptions,
+): Promise<ManagedCacheCleanupResult> {
+  try {
+    return await withManagedCacheOperation(
+      options.releaseName,
+      options.namespace,
+      "cleanup",
+      (setWritePending) => cleanupUnderLock(options, setWritePending),
+    );
+  } catch (error) {
+    return {
+      status: "cloud-delete-failed",
+      detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
+    };
+  }
+}
+
+async function cleanupUnderLock(
+  options: CleanupOptions,
+  setWritePending: (pending: boolean) => void,
+): Promise<ManagedCacheCleanupResult> {
+  // Snapshot before even describing the instance. A NOT_FOUND reply can race a new
+  // same-coordinate claim. Reading the claim afterward would authorize deleting it. UID and
+  // resourceVersion bind the subsequent preconditioned delete strictly to this claim generation.
+  // If a replacement claim is created while GCP is deleting the old instance, the stale
+  // precondition (409 Conflict) or null snapshot leaves the replacement claim intact.
+  let claimSnapshot:
+    | { ok: true; identity: ManagedCacheIdentity | null }
+    | { ok: false; detail: string };
+  try {
+    claimSnapshot = {
+      ok: true,
+      identity: await readManagedCacheIdentity(options.releaseName, options.namespace),
+    };
+  } catch (error) {
+    claimSnapshot = {
+      ok: false,
+      detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
+    };
+  }
+
   const check = await verifyMemorystoreOwnershipForDelete(options.ownership);
   if (!check.ok) {
     return {
@@ -88,6 +136,7 @@ export async function cleanupManagedCache(options: {
   }
 
   if (!cloudAlreadyAbsent) {
+    setWritePending(true);
     const cloudDelete = await execCapture(activeDeletion.command, activeDeletion.args, {
       timeoutMs: EXEC_TIMEOUTS.cloudOperation,
     });
@@ -98,18 +147,29 @@ export async function cleanupManagedCache(options: {
         detail: sanitizeForTerminal(cloudDelete.stderr.trim()) || `exit ${cloudDelete.exitCode}`,
       };
     }
+    setWritePending(false);
   }
 
-  const identityDelete = await execCapture(
-    "kubectl",
-    deleteManagedCacheIdentityArgs(options.releaseName, options.namespace),
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  if (identityDelete.exitCode !== 0 && !isAlreadyGoneError(identityDelete.stderr)) {
+  if (!claimSnapshot.ok) {
     return {
       status: "identity-delete-failed",
-      detail:
-        sanitizeForTerminal(identityDelete.stderr.trim()) || `exit ${identityDelete.exitCode}`,
+      detail: claimSnapshot.detail,
+    };
+  }
+
+  const identityDelete = await deleteManagedCacheIdentity({
+    releaseName: options.releaseName,
+    namespace: options.namespace,
+    expected: {
+      projectId: options.ownership.projectId,
+      region: options.ownership.region,
+    },
+    snapshot: claimSnapshot.identity,
+  });
+  if (!identityDelete.ok) {
+    return {
+      status: "identity-delete-failed",
+      detail: identityDelete.detail,
     };
   }
 

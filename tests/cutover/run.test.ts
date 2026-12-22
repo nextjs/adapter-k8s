@@ -10,6 +10,7 @@
 // The named cases: the exact-version rollout wait (the 12-char-prefix false pass), the N64
 // capacity gate, the generation-guarded EnvoyExtensionPolicy poll (stale Accepted=True),
 // and the poison pill (design §8 risk 4).
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -139,6 +140,7 @@ interface ClusterOverrides {
   routeExtJobFails?: boolean;
   servicePatchFailsFor?: string;
   serviceVersion?: string;
+  serviceWriter?: string;
   /** Names the emit-metadata ConfigMap listing reports (job-mode GC sweep). */
   emitMetaConfigMaps?: string[];
   /** Deployment objects returned to the post-cutover ownership-aware GC sweep. */
@@ -226,6 +228,7 @@ function cluster(overrides: ClusterOverrides = {}) {
             metadata: {
               name: hpaName,
               uid: `uid-${hpaName}`,
+              resourceVersion: "33",
               labels: {
                 "adapter-k8s.dev/release": RELEASE,
                 "app.kubernetes.io/name": RELEASE,
@@ -270,7 +273,10 @@ function cluster(overrides: ClusterOverrides = {}) {
     if (args[0] === "get" && args[1] === "service") {
       return ok(
         JSON.stringify({
-          metadata: { name: args[2] },
+          metadata: {
+            name: args[2],
+            annotations: { "adapter-k8s.io/selector-writer": overrides.serviceWriter },
+          },
           spec: {
             selector: {
               "app.kubernetes.io/name": RELEASE,
@@ -390,6 +396,11 @@ function poolHealthCheckPolicy(name: string, serviceName: string, pool: string, 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(execOrThrow).mockReset();
+  vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args) => {
+    if (args[0] === "delete" && args[1] === "--raw")
+      events.push(`delete-hpa:${args[2]?.split("/").at(-1)}`);
+    return { exitCode: 0, stdout: "", stderr: "" };
+  });
   events = [];
   deps = {
     restoreEdgeToPreviousBuild: vi.fn(async () => ({
@@ -596,6 +607,11 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
         op: "replace",
         path: "/spec/selector",
         value: expect.objectContaining({ "app.kubernetes.io/version": newBuild }),
+      },
+      {
+        op: "add",
+        path: "/metadata/annotations/adapter-k8s.io~1selector-writer",
+        value: expect.stringMatching(/^[0-9a-f-]{36}$/),
       },
     ]);
   });
@@ -870,7 +886,12 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
     );
   });
 
-  it("does NOT cut over while fewer pods are ready than the outgoing build runs", async () => {
+  it("TLA replay: cutover blocks the first selector switch with insufficient ready capacity", async () => {
+    const steps = replaySteps("cutover");
+    // The very first action attempts the switch. No verifyB precedes it.
+    // Give B one responding pod so only the per-pool capacity gate blocks it.
+    steps.take("switchBFirst");
+    steps.done();
     // The old gate passed on `checkedCount > 0` — ONE ready pod — so a previous build
     // serving 6 cut over to a single pod with the HPA climbing from behind.
     vi.mocked(execCapture).mockImplementation(
@@ -1056,10 +1077,11 @@ describe("default cleanup fencing", () => {
   });
 
   it("rechecks the generation between HPA removal and scale even if the pair is restored", async () => {
-    const base = cluster();
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      const result = await base(cmd, args);
-      if (args[0] === "delete" && args[1] === "hpa")
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    const base = vi.mocked(execCaptureStdin).getMockImplementation()!;
+    vi.mocked(execCaptureStdin).mockImplementation(async (cmd, args, stdin) => {
+      const result = await base(cmd, args, stdin);
+      if (args[0] === "delete" && args[1] === "--raw")
         vi.mocked(readState).mockResolvedValue({
           buildId: BUILD,
           previousBuildId: PREV,
@@ -1655,11 +1677,13 @@ describe("jobMain — the poison pill", () => {
     "handles a lost service patch response with successful readback = %s",
     async (readable) => {
       let applied = false;
+      let writer = "";
       const base = cluster();
       vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
         if (args[1] === "service") {
           if (args[0] === "patch") {
             applied = true;
+            writer = JSON.parse(args.at(-1)!)[2].value;
             return { exitCode: 1, stdout: "", stderr: "timed out waiting for kubectl" };
           }
           if (args[0] === "get" && args.includes("--ignore-not-found"))
@@ -1667,7 +1691,7 @@ describe("jobMain — the poison pill", () => {
           if (args[0] === "get" && applied)
             return !readable
               ? { exitCode: 1, stdout: "", stderr: "timeout" }
-              : cluster({ serviceVersion: BUILD })(cmd, args);
+              : cluster({ serviceVersion: BUILD, serviceWriter: writer })(cmd, args);
         }
         return base(cmd, args);
       });
@@ -1947,7 +1971,7 @@ describe("rollback from a clean checkout", () => {
 });
 
 describe("retained build promotion", () => {
-  function retainedCluster(tamper = false) {
+  function retainedCluster(tamper = false, gracePeriodSeconds = 300) {
     const base = cluster();
     vi.mocked(writeState).mockImplementation(async (_dir, state) => {
       events.push("committed");
@@ -1958,7 +1982,7 @@ describe("retained build promotion", () => {
       deploymentId: buildId,
       defaultPool: "ssr",
       pools: ["ssr"],
-      gracePeriodSeconds: 300,
+      gracePeriodSeconds,
       assets: [],
       actions: [],
     });
@@ -1984,7 +2008,9 @@ describe("retained build promotion", () => {
       data: { "index.json": JSON.stringify(before) },
     };
     const publications: any[] = [];
-    vi.mocked(execCaptureStdin).mockImplementation(async (_command, _args, input) => {
+    const cleanup = vi.mocked(execCaptureStdin).getMockImplementation()!;
+    vi.mocked(execCaptureStdin).mockImplementation(async (command, args, input) => {
+      if (args[0] === "delete") return cleanup(command, args, input);
       index = JSON.parse(input);
       index.metadata.resourceVersion = String(Number(index.metadata.resourceVersion) + 1);
       publications.push(JSON.parse(index.data["index.json"]));
@@ -2172,6 +2198,21 @@ describe("retained build promotion", () => {
     ]);
     expect(expiry).toBeGreaterThan(Date.now() + 400_000);
     expect(expiry).toBeLessThanOrEqual(Date.now() + 420_000);
+  });
+
+  it("raises standby expiry BEFORE publishing a longer final index deadline (gracePeriodSeconds=3600)", async () => {
+    const { publications } = retainedCluster(false, 3600);
+    await runCutover(inputs(), deps);
+    expect(publications).toHaveLength(2);
+    // In complete(), finalExpiresAt (~now + 3720s) > provisional expiresAt (~now + 3600s),
+    // so the second expiry-arm MUST occur BEFORE the second retention-publish so a crash
+    // mid-complete() can never let retention-cleanup scale the standby to 0 while readers
+    // still honor the longer deadline.
+    const secondPublish = events.lastIndexOf("retention-publish");
+    const secondExpiryArm = events.lastIndexOf("expiry-arm");
+    expect(secondPublish).toBeGreaterThan(events.indexOf("retention-publish"));
+    expect(secondExpiryArm).toBeGreaterThan(events.indexOf("expiry-arm"));
+    expect(secondExpiryArm).toBeLessThan(secondPublish);
   });
 
   it("refuses an inventory changed by a ConfigMap writer before touching selectors", async () => {

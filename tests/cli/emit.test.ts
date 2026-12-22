@@ -843,13 +843,18 @@ describe("secret externalization: --secrets sops", () => {
     encryptExit?: number;
     encryptStderr?: string;
     decryptFails?: boolean;
+    /** Explicit age recipients to stamp in `sops.age`; defaults to reading `.sops.yaml` or `["age1example"]`. */
+    recipients?: string[];
+    /** Emit a recipientless `sops:` block (to test fail-closed reuse refusal). */
+    omitRecipients?: boolean;
   }): void {
     vi.mocked(execCapture).mockImplementation(async (cmd, args, execOpts) => {
       if (cmd === "sops") {
         if (opts?.absent) throw Object.assign(new Error("spawn sops ENOENT"), { code: "ENOENT" });
         if (args[0] === "--version") return { exitCode: 0, stdout: "sops 3.9.0", stderr: "" };
         const fileArg = args[args.length - 1]!;
-        const filePath = path.resolve((execOpts as { cwd?: string })?.cwd ?? "", fileArg);
+        const cwd = (execOpts as { cwd?: string })?.cwd ?? "";
+        const filePath = path.resolve(cwd, fileArg);
         const body = readFileSync(filePath, "utf-8");
         if (args.includes("--encrypt")) {
           if (opts?.encryptExit) {
@@ -860,9 +865,27 @@ describe("secret externalization: --secrets sops", () => {
             };
           }
           nonce++;
+          let recipients = opts?.recipients;
+          if (!recipients && !opts?.omitRecipients) {
+            const cfgPath = path.join(cwd, ".sops.yaml");
+            const cfgBody = existsSync(cfgPath) ? readFileSync(cfgPath, "utf-8") : "";
+            const ageMatch = /^\s*age:\s*(.+)$/m.exec(cfgBody);
+            recipients = ageMatch
+              ? ageMatch[1]!
+                  .split(",")
+                  .map((r) => r.trim())
+                  .filter(Boolean)
+              : ["age1example"];
+          }
+          const ageBlock =
+            opts?.omitRecipients || !recipients?.length
+              ? ""
+              : `  age:\n${recipients
+                  .map((r) => `    - recipient: ${r}\n      enc: enc-${nonce}-${r}`)
+                  .join("\n")}\n`;
           return {
             exitCode: 0,
-            stdout: `${SOPS_PREFIX}${nonce}]\n${body}\nsops:\n  mac: mac-${nonce}\n`,
+            stdout: `${SOPS_PREFIX}${nonce}]\n${body}\nsops:\n${ageBlock}  mac: mac-${nonce}\n`,
             stderr: "",
           };
         }
@@ -1111,6 +1134,114 @@ describe("secret externalization: --secrets sops", () => {
     );
     expect(secondBytes).not.toBe(firstBytes);
     expect(secondBytes).toContain("sops:");
+  });
+
+  it("RE-EMIT re-encrypts when a recipient is ADDED (A -> A+B) even though A still decrypts prior", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeInternalSecretKey();
+    writeFileSync(
+      path.join(projectDir, ".sops.yaml"),
+      `creation_rules:\n  - path_regex: .*\\.sops\\.yaml$\n    age: age1alpha\n`,
+    );
+    mockSops();
+    await runEmit({ ...sopsOptions(), firstDeploy: false, previousBuild: PREV_BUILD });
+    const firstBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+    expect(firstBytes).toContain("age1alpha");
+    expect(firstBytes).not.toContain("age1beta");
+
+    // Add age1beta to .sops.yaml while keeping age1alpha decryptable.
+    writeFileSync(
+      path.join(projectDir, ".sops.yaml"),
+      `creation_rules:\n  - path_regex: .*\\.sops\\.yaml$\n    age: age1alpha, age1beta\n`,
+    );
+    await runEmit({ ...baseOptions(), secrets: "sops" });
+    const secondBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+    expect(secondBytes).not.toBe(firstBytes);
+    expect(secondBytes).toContain("age1alpha");
+    expect(secondBytes).toContain("age1beta");
+  });
+
+  it("RE-EMIT re-encrypts when a recipient is REVOKED (A+B -> A) even though A still decrypts prior", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeInternalSecretKey();
+    writeFileSync(
+      path.join(projectDir, ".sops.yaml"),
+      `creation_rules:\n  - path_regex: .*\\.sops\\.yaml$\n    age: age1alpha, age1beta\n`,
+    );
+    mockSops();
+    await runEmit({ ...sopsOptions(), firstDeploy: false, previousBuild: PREV_BUILD });
+    const firstBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+    expect(firstBytes).toContain("age1beta");
+
+    // Revoke age1beta while age1alpha can still decrypt the prior ciphertext.
+    writeFileSync(
+      path.join(projectDir, ".sops.yaml"),
+      `creation_rules:\n  - path_regex: .*\\.sops\\.yaml$\n    age: age1alpha\n`,
+    );
+    await runEmit({ ...baseOptions(), secrets: "sops" });
+    const secondBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+    expect(secondBytes).not.toBe(firstBytes);
+    expect(secondBytes).toContain("age1alpha");
+    expect(secondBytes).not.toContain("age1beta");
+  });
+
+  it("RE-EMIT reuses prior ciphertext when identical recipients are only reordered (A,B -> B,A)", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeInternalSecretKey();
+    writeFileSync(
+      path.join(projectDir, ".sops.yaml"),
+      `creation_rules:\n  - path_regex: .*\\.sops\\.yaml$\n    age: age1alpha, age1beta\n`,
+    );
+    mockSops();
+    await runEmit({ ...sopsOptions(), firstDeploy: false, previousBuild: PREV_BUILD });
+    const firstBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+
+    writeFileSync(
+      path.join(projectDir, ".sops.yaml"),
+      `creation_rules:\n  - path_regex: .*\\.sops\\.yaml$\n    age: age1beta, age1alpha\n`,
+    );
+    await runEmit({ ...baseOptions(), secrets: "sops" });
+    const secondBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+    expect(secondBytes).toBe(firstBytes);
+  });
+
+  it("RE-EMIT fails closed (re-encrypts) when prior sops metadata lacks recognizable recipients", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeInternalSecretKey();
+    writeSopsRepoConfig();
+    mockSops({ omitRecipients: true });
+    await runEmit({ ...sopsOptions(), firstDeploy: false, previousBuild: PREV_BUILD });
+    const firstBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+
+    mockSops();
+    await runEmit({ ...baseOptions(), secrets: "sops" });
+    const secondBytes = readFileSync(
+      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
+      "utf-8",
+    );
+    expect(secondBytes).not.toBe(firstBytes);
+    expect(secondBytes).toContain("age1example");
   });
 
   it("sops: NO plaintext secret material survives anywhere in the bundle (whole-tree scan, mock-envelope aware)", async () => {

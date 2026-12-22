@@ -743,8 +743,20 @@ export async function runInit(options: InitOptions): Promise<void> {
   const namespace = resolveK8sNamespace(configuredNamespace);
 
   const infraPath = infrastructureWritePath(projectDir);
+  let preservedCacheState:
+    | {
+        cacheProjectId: string;
+        cacheRegion: string;
+        cacheProvisioningPending?: string;
+      }
+    | undefined;
   if (existsSync(infraPath)) {
-    let existing: { namespace?: unknown };
+    let existing: {
+      namespace?: unknown;
+      cacheProjectId?: unknown;
+      cacheRegion?: unknown;
+      cacheProvisioningPending?: unknown;
+    };
     try {
       existing = JSON.parse(readFileSync(infraPath, "utf-8"));
     } catch (err) {
@@ -760,6 +772,55 @@ export async function runInit(options: InitOptions): Promise<void> {
           `"${namespace}". The old namespace still contains release state and Workload ` +
           `Identity bindings. Destroy that release first, or use a new release/config variant.`,
       );
+    }
+    // Preserve durable managed-cache coordinates and pending-provision markers across re-init so
+    // re-running `init` never orphans a paid Memorystore instance or drops crash-recovery state.
+    const hasCacheProjectId = existing.cacheProjectId !== undefined;
+    const hasCacheRegion = existing.cacheRegion !== undefined;
+    if (hasCacheProjectId !== hasCacheRegion) {
+      throw new Error(
+        `Existing ${infraPath} has an incomplete managed-cache identity: ` +
+          `cacheRegion=${JSON.stringify(existing.cacheRegion)}, ` +
+          `cacheProjectId=${JSON.stringify(existing.cacheProjectId)}. ` +
+          `Fix the file before re-running init.`,
+      );
+    }
+    if (hasCacheProjectId && hasCacheRegion) {
+      if (typeof existing.cacheProjectId !== "string" || typeof existing.cacheRegion !== "string") {
+        throw new Error(
+          `Existing ${infraPath} has invalid managed-cache coordinates: ` +
+            `cacheProjectId=${JSON.stringify(existing.cacheProjectId)}, ` +
+            `cacheRegion=${JSON.stringify(existing.cacheRegion)}. ` +
+            `Fix the file before re-running init.`,
+        );
+      }
+      assertSafeProjectId(existing.cacheProjectId);
+      assertSafeRegion(existing.cacheRegion);
+    }
+    if (
+      existing.cacheProvisioningPending !== undefined &&
+      existing.cacheProvisioningPending !== "true"
+    ) {
+      throw new Error(
+        `Existing ${infraPath} has invalid cacheProvisioningPending=` +
+          `${JSON.stringify(existing.cacheProvisioningPending)} (expected "true"). ` +
+          `Fix the file before re-running init.`,
+      );
+    }
+    if (existing.cacheProvisioningPending === "true" && !hasCacheRegion) {
+      throw new Error(
+        `Existing ${infraPath} has cacheProvisioningPending="true" without ` +
+          `cacheProjectId/cacheRegion. Fix the file before re-running init.`,
+      );
+    }
+    if (hasCacheProjectId && hasCacheRegion) {
+      preservedCacheState = {
+        cacheProjectId: existing.cacheProjectId as string,
+        cacheRegion: existing.cacheRegion as string,
+        ...(existing.cacheProvisioningPending === "true"
+          ? { cacheProvisioningPending: "true" }
+          : {}),
+      };
     }
   }
 
@@ -1136,6 +1197,7 @@ export async function runInit(options: InitOptions): Promise<void> {
         routeExtensionName: `${releaseName}-route-ext`,
         releaseName,
         namespace,
+        ...preservedCacheState,
       }),
     );
   }

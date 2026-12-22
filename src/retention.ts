@@ -41,10 +41,12 @@ export function validateInventory(value: unknown): asserts value is BuildInvento
   const v = value as BuildInventory;
   if (
     !v ||
+    typeof v !== "object" ||
     typeof v.buildId !== "string" ||
     !/^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$/.test(v.buildId) ||
     typeof v.deploymentId !== "string" ||
     v.deploymentId.length > 256 ||
+    typeof v.defaultPool !== "string" ||
     !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(v.defaultPool) ||
     !Array.isArray(v.pools) ||
     !v.pools.includes(v.defaultPool) ||
@@ -100,6 +102,7 @@ export function createRetentionReader(options: {
   secret?: string;
 }) {
   let cached: IndexedRetainedBuild[] = [];
+  let lastRefreshStart = 0;
   let refreshAt = 0;
   let refreshing: Promise<void> | undefined;
   return async (
@@ -111,14 +114,31 @@ export function createRetentionReader(options: {
     const { file, secret } = options;
     if (!file || !secret) return;
     const now = Date.now();
-    if (now >= refreshAt && !refreshing) {
-      refreshing = (async () => {
+    if ((now >= refreshAt || now < lastRefreshStart) && !refreshing) {
+      const startedAt = now;
+      let current: Promise<void> | undefined;
+      let done = false;
+      current = (async () => {
         let next: IndexedRetainedBuild[] = [];
         try {
           const raw = await readBoundedUtf8(file, RETENTION_MAX_BYTES);
           if (raw === null) return;
-          const record = JSON.parse(raw)[options.buildId];
-          if (typeof record?.payload !== "string" || !/^[a-f0-9]{64}$/.test(record.signature))
+          const parsed: unknown = JSON.parse(raw);
+          if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            Array.isArray(parsed) ||
+            !Object.hasOwn(parsed, options.buildId)
+          )
+            return;
+          const record = (parsed as Record<string, { payload?: unknown; signature?: unknown }>)[
+            options.buildId
+          ];
+          if (
+            typeof record?.payload !== "string" ||
+            typeof record.signature !== "string" ||
+            !/^[a-f0-9]{64}$/.test(record.signature)
+          )
             return;
           const expected = createHmac("sha256", secret)
             .update("retention:v1\0")
@@ -154,17 +174,26 @@ export function createRetentionReader(options: {
         } catch {
           /* Missing or unverifiable state falls back to this build's full routing. */
         } finally {
+          // Anchor the 250ms TTL to when the read started (not finished) so a slow read
+          // that captured pre-projection bytes can never outlive waitForIndex's 300ms
+          // cache-drain allowance, and clear `refreshing` synchronously to avoid any
+          // microtask gap after `refreshAt` advances.
           cached = next;
-          refreshAt = Date.now() + 250;
+          lastRefreshStart = startedAt;
+          refreshAt = startedAt + 250;
+          done = true;
+          if (refreshing === current) refreshing = undefined;
         }
-      })().finally(() => {
-        refreshing = undefined;
-      });
+      })();
+      if (!done) refreshing = current;
     }
     await refreshing;
-    const own = cached.find((entry) => entry.build.buildId === options.buildId);
+    const checkNow = Date.now();
+    const own = cached.find(
+      (entry) => entry.build.buildId === options.buildId && entry.build.expiresAt > checkNow,
+    );
     const peer = cached.find(
-      (entry) => entry.build.buildId !== options.buildId && entry.build.expiresAt > Date.now(),
+      (entry) => entry.build.buildId !== options.buildId && entry.build.expiresAt > checkNow,
     );
     if (!own || !peer) return;
     const hint = deploymentId || url.searchParams.get("dpl") || undefined;

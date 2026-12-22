@@ -1,5 +1,10 @@
 // src/cli/scaffold.ts
-import { defaultGkeClusterName, K8S_NAMESPACE } from "../emit/templates/utils.js";
+import {
+  assertSafeProjectId,
+  assertSafeRegion,
+  defaultGkeClusterName,
+  K8S_NAMESPACE,
+} from "../emit/templates/utils.js";
 
 export interface ScaffoldOptions {
   projectId: string;
@@ -61,9 +66,30 @@ export interface InfrastructureConfig {
   routeExtensionName: string;
   releaseName: string;
   namespace?: string;
+  cacheProjectId?: string;
+  cacheRegion?: string;
+  cacheProvisioningPending?: string;
 }
 
 export function generateInfrastructureJson(config: InfrastructureConfig): string {
+  if (Boolean(config.cacheProjectId) !== Boolean(config.cacheRegion)) {
+    throw new Error(
+      `Incomplete managed-cache identity: cacheRegion=${JSON.stringify(config.cacheRegion)}, ` +
+        `cacheProjectId=${JSON.stringify(config.cacheProjectId)}.`,
+    );
+  }
+  if (config.cacheProjectId) assertSafeProjectId(config.cacheProjectId);
+  if (config.cacheRegion) assertSafeRegion(config.cacheRegion);
+  if (config.cacheProvisioningPending !== undefined && config.cacheProvisioningPending !== "true") {
+    throw new Error(
+      `Invalid cacheProvisioningPending=${JSON.stringify(config.cacheProvisioningPending)}: expected "true".`,
+    );
+  }
+  if (config.cacheProvisioningPending === "true" && !config.cacheRegion) {
+    throw new Error(
+      `cacheProvisioningPending="true" requires both cacheProjectId and cacheRegion.`,
+    );
+  }
   return JSON.stringify(
     {
       projectId: config.projectId,
@@ -77,6 +103,11 @@ export function generateInfrastructureJson(config: InfrastructureConfig): string
       // GKE init creates this cluster. Cache ownership requires the same identity at deploy and destroy.
       clusterName: defaultGkeClusterName(config.releaseName),
       namespace: config.namespace ?? K8S_NAMESPACE,
+      ...(config.cacheProjectId ? { cacheProjectId: config.cacheProjectId } : {}),
+      ...(config.cacheRegion ? { cacheRegion: config.cacheRegion } : {}),
+      ...(config.cacheProvisioningPending
+        ? { cacheProvisioningPending: config.cacheProvisioningPending }
+        : {}),
     },
     null,
     2,

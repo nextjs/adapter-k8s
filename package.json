@@ -50,6 +50,8 @@
   },
   "scripts": {
     "test": "vitest run",
+    "test:model": "node scripts/run-model-check.mjs",
+    "test:model:replay": "npm exec --yes --package=tla@0.0.22 -- node tests/verification/model-mutations/check.mjs --replay",
     "test:package": "npm run build && node scripts/verify-package.mjs",
     "test:schema": "bash scripts/verify-chart-schema.sh",
     "test:watch": "vitest",

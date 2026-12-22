@@ -494,12 +494,16 @@ export async function runRollback(options: {
     releaseName,
     namespace,
     scaleTargets: [],
+    fence: { generation: state.generation ?? 0, phase: "revoke" },
   });
-  if (revokeStatus === "failed") {
+  if (revokeStatus === "failed" || revokeStatus === "stale") {
     throw new Error(
-      `Could not revoke retention-cleanup deployments/scale permissions before rollback in ` +
-        `namespace "${namespace}". Aborting rollback so the restored production build is not ` +
-        `left exposed to scale-to-zero.`,
+      revokeStatus === "stale"
+        ? `Retention-cleanup Role fence in namespace "${namespace}" already advanced past generation ` +
+            `${state.generation ?? 0}. Aborting stale rollback.`
+        : `Could not revoke retention-cleanup deployments/scale permissions before rollback in ` +
+            `namespace "${namespace}". Aborting rollback so the restored production build is not ` +
+            `left exposed to scale-to-zero.`,
     );
   }
 

@@ -775,6 +775,9 @@ export function createPoolServer(options: PoolServerOptions) {
         })
         .catch((error) => {
           console.error("Unhandled WebSocket upgrade error:", error);
+          // Mark as server-initiated teardown before destroying so a throwing upgrade during
+          // drain is not misreported as a voluntary webSocketsPeerClosed (pool-drain.tla.ts).
+          socketState.serverSignalled = true;
           if (!socket.destroyed) socket.destroy();
         });
     });
@@ -891,14 +894,25 @@ export function createPoolServer(options: PoolServerOptions) {
             resolve();
           });
         });
+        const hasFlushingResponse = () => {
+          for (const res of activeResponses.keys()) {
+            if (res.writableEnded && !res.destroyed) return true;
+          }
+          return false;
+        };
+
         // An idle keep-alive socket alone is enough to keep close() pending forever, and carries no
-        // in-flight work worth preserving.
-        server.closeIdleConnections?.();
+        // in-flight work worth preserving. However, Node's closeIdleConnections() treats a socket
+        // whose response called res.end() as idle even while buffered body bytes are still draining
+        // (`writableEnded && !writableFinished`), which would truncate a slow client's response at
+        // T+0ms. Defer closeIdleConnections() whenever an active response is still flushing.
+        if (!hasFlushingResponse()) server.closeIdleConnections?.();
 
         // Wait for every tracked protocol to leave voluntarily. Polling is deliberate and bounded:
         // finish/close can race each other and Node offers no single event spanning HTTP responses,
         // half-read requests, and upgraded sockets.
         while (Date.now() < deadline) {
+          if (!hasFlushingResponse()) server.closeIdleConnections?.();
           if (activeResponses.size === 0 && upgradedSockets.size === 0 && serverClosed) break;
           await delay(Math.min(25, Math.max(1, deadline - Date.now())));
         }
@@ -907,7 +921,13 @@ export function createPoolServer(options: PoolServerOptions) {
         // halfway point. Only survivors reach this protocol-aware terminal phase.
         let terminalFlushRequired = false;
         for (const [res, state] of activeResponses) {
-          if (res.writableEnded || res.destroyed) continue;
+          if (res.destroyed) continue;
+          if (res.writableEnded) {
+            // Handler already called res.end() and bytes are still flushing to the socket. Give
+            // that queued tail the 250ms flush window instead of destroying immediately (pool-drain.tla.ts).
+            terminalFlushRequired = true;
+            continue;
+          }
           if (state.eventStream) {
             state.terminalAction = "end-sse";
             // Counted on settle (sseEnded) or in the final destroy loop (sseForced), not here: a
@@ -989,8 +1009,11 @@ export function createPoolServer(options: PoolServerOptions) {
               // category rather than in httpForced on top of the sseEnded it would otherwise also
               // be credited with. Flipping terminalAction first keeps settleResponse from
               // counting the destroy that follows a second time.
-              if (state.terminalAction === "end-sse") drainMetrics.sseForced += 1;
-              else drainMetrics.httpForceClosed += 1;
+              if (state.terminalAction === "end-sse" || state.eventStream) {
+                drainMetrics.sseForced += 1;
+              } else {
+                drainMetrics.httpForceClosed += 1;
+              }
               state.terminalAction = "force-close";
             }
             res.destroy();

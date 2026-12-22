@@ -1,8 +1,8 @@
 // src/cli/destroy.ts
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
+import { EXEC_TIMEOUTS, execCapture, execCaptureStdin } from "./exec.js";
 import {
   cliServiceAccountEmail,
   deployExtRoleId,
@@ -29,10 +29,15 @@ import {
   sanitizeK8sName,
   stablePoolResourceNames,
 } from "../emit/templates/utils.js";
-import { assertSafeInfrastructure, infrastructurePath } from "./infrastructure-validation.js";
+import {
+  assertSafeInfrastructure,
+  infrastructurePath,
+  stateFileName,
+} from "./infrastructure-validation.js";
 import { readState, removeLocalState, StateUnavailableError } from "./state.js";
 import {
   compositionPlanNeedsExplicitConfirmation,
+  kubernetesObjectPath,
   loadDeployedCompositionPlan,
   loadProjectCompositionPlan,
   preflightCompositionPlan,
@@ -633,7 +638,7 @@ export async function removePlannedKubernetesObject(
     console.log(`  [dry-run] kubectl ${getArgs.join(" ")}`);
     console.log(
       `  [dry-run] would verify ${owned.ownership.releaseLabel.key}=` +
-        `${owned.ownership.releaseLabel.value} before exact deletion`,
+        `${owned.ownership.releaseLabel.value} and object UID before exact deletion`,
     );
     return null;
   }
@@ -642,26 +647,74 @@ export async function removePlannedKubernetesObject(
     return `${ref.resource} ${ref.name}: ${sanitizeForTerminal(read.stderr.trim()) || `exit ${read.exitCode}`}`;
   }
   if (!read.stdout.trim()) return null;
-  let labels: Record<string, unknown> | undefined;
+  let parsed: { metadata?: { labels?: Record<string, unknown>; uid?: unknown } };
   try {
-    labels = JSON.parse(read.stdout)?.metadata?.labels;
+    parsed = JSON.parse(read.stdout) as {
+      metadata?: { labels?: Record<string, unknown>; uid?: unknown };
+    };
   } catch {
     return `${ref.resource} ${ref.name}: invalid Kubernetes object JSON`;
   }
+  const labels = parsed?.metadata?.labels;
   if (labels?.[owned.ownership.releaseLabel.key] !== owned.ownership.releaseLabel.value) {
     return (
       `${ref.resource} ${ref.name}: ownership label ` +
       `${owned.ownership.releaseLabel.key} does not match ${owned.ownership.releaseLabel.value}`
     );
   }
-  const deleted = await execCapture(
+  const rawUid = parsed?.metadata?.uid;
+  if (typeof rawUid !== "string" || !rawUid.trim()) {
+    return `${ref.resource} ${ref.name}: missing metadata.uid; refusing unpreconditioned deletion`;
+  }
+  // Enforce a Kubernetes DeleteOptions UID precondition so a concurrent delete+recreate
+  // under the same name (TOCTOU) cannot cause destroy to delete an unrelated replacement object.
+  const deleteOptions = JSON.stringify({
+    kind: "DeleteOptions",
+    apiVersion: "v1",
+    preconditions: { uid: rawUid },
+  });
+  const deleted = await execCaptureStdin(
     "kubectl",
-    ["delete", ref.resource, ref.name, ...namespaceArgs, "--ignore-not-found"],
+    ["delete", "--raw", kubernetesObjectPath(ref), "-f", "-"],
+    deleteOptions,
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  return deleted.exitCode === 0
+  return deleted.exitCode === 0 || isAlreadyGoneError(deleted.stderr)
     ? null
     : `${ref.resource} ${ref.name}: ${sanitizeForTerminal(deleted.stderr.trim()) || `exit ${deleted.exitCode}`}`;
+}
+
+/**
+ * Once all dependent Kubernetes/external resources AND the cluster deploy-state ConfigMap are
+ * confirmed deleted, clear build-plan pointers from the local state file (keeping an empty
+ * `compositionPlans: {}` marker so `usesCompositionPlan` stays true) before sweeping the
+ * retained composition-plan ConfigMaps. If that final ConfigMap sweep fails partially (e.g.
+ * previous build A's ConfigMap deleted before build B's fails), the next retry still finds
+ * local state preserved without deadlocking on an already-deleted cluster plan ConfigMap.
+ */
+function clearLocalCompositionPlanReferences(projectDir: string): void {
+  const target = path.join(projectDir, ".k8s-adapter", stateFileName());
+  if (!existsSync(target)) return;
+  try {
+    const parsed = JSON.parse(readFileSync(target, "utf-8")) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      !parsed.compositionPlans ||
+      typeof parsed.compositionPlans !== "object" ||
+      Array.isArray(parsed.compositionPlans) ||
+      Object.keys(parsed.compositionPlans as Record<string, unknown>).length === 0
+    ) {
+      return;
+    }
+    const updated = { ...parsed, compositionPlans: {} };
+    const tmp = `${target}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, target);
+  } catch {
+    // Best-effort: if local state is unreadable/unwritable, preserve it as-is.
+  }
 }
 
 function promptConfirmation(question: string): Promise<string> {
@@ -1164,33 +1217,10 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     }
   }
 
-  // 1b. Delete the adapter-written ConfigMaps helm doesn't own: the deploy-state
-  // ConfigMap (state.ts writes it via kubectl apply) and any retained routing-manifest
-  // snapshot ConfigMaps (rollback/deploy retention). A stale state ConfigMap otherwise
-  // survives destroy and resurrects the destroyed build as "previous" on the next
-  // deploy of this release name. This deletion is required: local state may be removed only after
-  // the cluster confirms its copy is gone.
-  const cmDeleteArgs = [
-    "delete",
-    "configmap",
-    "-n",
-    namespace,
-    "-l",
-    `app.kubernetes.io/name=${releaseName},app.kubernetes.io/managed-by=adapter-k8s`,
-    "--ignore-not-found",
-  ];
-  const clusterStateDeleted = await deleteOwnedKubernetes({
-    args: cmDeleteArgs,
-    description: "adapter state ConfigMaps",
-    warning:
-      `could not delete adapter state ConfigMaps. Delete them manually ` +
-      `(kubectl delete configmap -n ${namespace} -l app.kubernetes.io/name=${releaseName},` +
-      `app.kubernetes.io/managed-by=adapter-k8s) or the next deploy may see stale state`,
-  });
-
-  // Helm-owned per-build routing snapshots carry resource-policy: keep so an outgoing
-  // ReplicaSet and rollback target never lose the ConfigMap they mount. Helm uninstall
-  // deliberately leaves them behind; remove the release-scoped snapshots explicitly.
+  // 1b. Delete Helm-owned per-build routing snapshots and retained build inventories.
+  // Routing snapshots carry resource-policy: keep so an outgoing ReplicaSet and rollback
+  // target never lose the ConfigMap they mount. Helm uninstall deliberately leaves them
+  // behind; remove the release-scoped snapshots explicitly.
   const snapshotDeleteArgs = [
     "delete",
     "configmap",
@@ -1220,20 +1250,6 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
       "--ignore-not-found",
     ],
     description: "retained build inventories",
-  });
-
-  const compositionDeleteArgs = [
-    "delete",
-    "configmap",
-    "-n",
-    namespace,
-    "-l",
-    `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=${COMPOSITION_PLAN_COMPONENT}`,
-    "--ignore-not-found",
-  ];
-  await deleteOwnedKubernetes({
-    args: compositionDeleteArgs,
-    description: "retained composition-plan ConfigMaps",
   });
 
   // 1c. Delete the per-build internal-dispatch Secrets (N87). These carry
@@ -1548,6 +1564,57 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
           }
         }
       }
+    }
+  }
+
+  // 2b. Retire cluster deploy state and retained composition-plan ConfigMaps ONLY AFTER
+  // every dependent Kubernetes and external cleanup step above has succeeded. Deleting
+  // composition-plan ConfigMaps before Secrets / planned objects / external cleanup deadlocks
+  // retries: a failure after deleting plan ConfigMaps preserves local state referencing
+  // previous builds whose cluster plan ConfigMaps are now gone, causing retry to abort before
+  // deleting anything.
+  //
+  // Delete order within this final phase respects referential integrity:
+  //   1. Cluster deploy-state ConfigMap (referrer #1)
+  //   2. Local state's compositionPlans pointers (referrer #2; local file itself is kept until
+  //      step 3 succeeds so incomplete destroy still preserves local state)
+  //   3. Retained composition-plan ConfigMaps (referents)
+  //   4. Local state file (after step 3 succeeds)
+  let clusterStateDeleted = false;
+  if (dryRun || failures.length === 0) {
+    const cmDeleteArgs = [
+      "delete",
+      "configmap",
+      "-n",
+      namespace,
+      "-l",
+      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/managed-by=adapter-k8s`,
+      "--ignore-not-found",
+    ];
+    clusterStateDeleted = await deleteOwnedKubernetes({
+      args: cmDeleteArgs,
+      description: "adapter state ConfigMaps",
+      warning:
+        `could not delete adapter state ConfigMaps. Delete them manually ` +
+        `(kubectl delete configmap -n ${namespace} -l app.kubernetes.io/name=${releaseName},` +
+        `app.kubernetes.io/managed-by=adapter-k8s) or the next deploy may see stale state`,
+    });
+
+    if (dryRun || clusterStateDeleted) {
+      if (!dryRun) clearLocalCompositionPlanReferences(projectDir);
+      const compositionDeleteArgs = [
+        "delete",
+        "configmap",
+        "-n",
+        namespace,
+        "-l",
+        `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=${COMPOSITION_PLAN_COMPONENT}`,
+        "--ignore-not-found",
+      ];
+      await deleteOwnedKubernetes({
+        args: compositionDeleteArgs,
+        description: "retained composition-plan ConfigMaps",
+      });
     }
   }
 
