@@ -67,7 +67,9 @@ describe("gcSupersededResources", () => {
     const deleted: string[] = [];
     vi.mocked(execCaptureStdin).mockImplementation(async (_cmd, args, body) => {
       expect(JSON.parse(body).preconditions).toMatchObject({ resourceVersion: "1" });
-      deleted.push("deployment:" + args[2]!.split("/").at(-1));
+      deleted.push(
+        (args[2]!.includes("/deployments/") ? "deployment:" : "hpa:") + args[2]!.split("/").at(-1),
+      );
       return ok();
     });
 
@@ -87,6 +89,8 @@ describe("gcSupersededResources", () => {
           JSON.stringify({
             metadata: {
               name: ownedOld.hpa,
+              uid: "hpa-uid",
+              resourceVersion: "1",
               labels: {
                 [ADAPTER_RELEASE_LABEL]: "rel",
                 "app.kubernetes.io/name": "rel",
