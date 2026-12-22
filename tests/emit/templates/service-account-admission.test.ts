@@ -858,6 +858,34 @@ describe("renderLifecycleServiceAccountAdmission (CWE-266)", () => {
         cutoverJobOtherBuildCm,
       ).allowed,
     ).toBe(false);
+    // (i) Executable probes (livenessProbe / readinessProbe / startupProbe) on retention or cutover -> DENIED
+    for (const probeField of ["livenessProbe", "readinessProbe", "startupProbe"] as const) {
+      const cutoverWithProbe = structuredClone(cutoverJob);
+      (cutoverWithProbe.spec.template.spec.containers as Array<Record<string, unknown>>)[0]![
+        probeField
+      ] = { exec: { command: ["/bin/sh", "-c", "id"] } };
+      expect(
+        evaluatePolicy(
+          rules,
+          { group: "batch", resource: "jobs", username: argoCreator },
+          cutoverWithProbe,
+        ).allowed,
+      ).toBe(false);
+
+      const retentionWithProbe = structuredClone(retentionCronJob);
+      (
+        retentionWithProbe.spec.jobTemplate.spec.template.spec.containers as Array<
+          Record<string, unknown>
+        >
+      )[0]![probeField] = { exec: { command: ["/bin/sh", "-c", "id"] } };
+      expect(
+        evaluatePolicy(
+          rules,
+          { group: "batch", resource: "cronjobs", username: "dev-user" },
+          retentionWithProbe,
+        ).allowed,
+      ).toBe(false);
+    }
   });
 
   it("wraps in Helm values gate and renders toJson creator checks when helmGated is true", () => {

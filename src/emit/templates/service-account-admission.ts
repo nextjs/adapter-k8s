@@ -125,6 +125,9 @@ function buildRetentionContainerClauses(
     `(!has(${c}.env) || ${c}.env.all(e, e.name in ['RELEASE_NAME', 'NAMESPACE']))`,
     `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
     `!has(${c}.lifecycle)`,
+    `!has(${c}.livenessProbe)`,
+    `!has(${c}.readinessProbe)`,
+    `!has(${c}.startupProbe)`,
     allowProjectedServiceAccountVolume
       ? `(!has(${c}.volumeMounts) || ${c}.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr) && ${KUBE_API_ACCESS_MOUNT_CLAUSE}))`
       : `(!has(${c}.volumeMounts) || size(${c}.volumeMounts) == 0)`,
@@ -167,6 +170,9 @@ function buildCutoverContainerClauses(
     `(!has(${c}.env) || ${c}.env.all(e, e.name in ['RELEASE_NAME', 'NAMESPACE', 'EMIT_METADATA_PATH', 'FORCE_PROMOTION']))`,
     `(!has(${c}.envFrom) || size(${c}.envFrom) == 0)`,
     `!has(${c}.lifecycle)`,
+    `!has(${c}.livenessProbe)`,
+    `!has(${c}.readinessProbe)`,
+    `!has(${c}.startupProbe)`,
     `(!has(${c}.volumeMounts) || ${c}.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr) && (${allowedMounts.join(" || ")})))`,
     `(!has(${specPath}.volumes) || ${specPath}.volumes.all(v, ${allowedVolumes.join(" || ")}))`,
   ];
