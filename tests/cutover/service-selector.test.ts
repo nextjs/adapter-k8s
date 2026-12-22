@@ -1,3 +1,4 @@
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../../src/cli/exec.js");
 vi.mock("../../src/cutover/gke-backends.js");
@@ -252,8 +253,36 @@ describe("GKE Service cutover", () => {
     expect(selector).toEqual(original);
   });
 
-  it("retains old endpoints until incoming backend health is stable, then removes temporary labels", async () => {
+  it("TLA replay: gke-neg-warmup keeps both builds after one healthy observation", async () => {
+    const steps = replaySteps("gke-neg-warmup");
+    const capture = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args, options) => {
+      if (args[0] === "get" && args[1] === "service" && steps.peek() === "cliLabelPods") {
+        expect(labels.get("old-pod")?.size).toBe(1);
+        expect(labels.get("new-pod")?.size).toBe(1);
+        steps.take("cliLabelPods");
+        steps.take("cliReadServiceBeforeStage");
+      }
+      const staging = args[0] === "patch" && args[1] === "service" && !recovery;
+      if (staging) steps.take("cliSendStagingPatch");
+      const reply = await capture(cmd, args, options);
+      if (staging && reply.exitCode === 0) steps.take("apiApplyStageReplyOk");
+      return reply;
+    });
+    health.mockImplementationOnce(async () => {
+      steps.take("gkeEnableDrainingAndHealth");
+      steps.take("cliPollHealth");
+      return new Set(["10.0.0.2"]);
+    });
     const result = replaceServiceSelector(opts);
+    await vi.advanceTimersByTimeAsync(0);
+    // At the mutant's final PATCH boundary, the real Service must still
+    // overlap. Continue the clock to ensure the real promotion also succeeds.
+    steps.take("cliSendFinalPatch");
+    steps.take("apiApplyFinalReplyOk");
+    steps.done();
+    expect(health).toHaveBeenCalledTimes(1);
+    expect(patches).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(29_999);
     expect(patches).toHaveLength(1);
     expect(selector["app.kubernetes.io/version"]).toBeUndefined();

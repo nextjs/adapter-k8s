@@ -10,6 +10,7 @@
 // The named cases: the exact-version rollout wait (the 12-char-prefix false pass), the N64
 // capacity gate, the generation-guarded EnvoyExtensionPolicy poll (stale Accepted=True),
 // and the poison pill (design §8 risk 4).
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -870,7 +871,12 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
     );
   });
 
-  it("does NOT cut over while fewer pods are ready than the outgoing build runs", async () => {
+  it("TLA replay: cutover blocks the first selector switch with insufficient ready capacity", async () => {
+    const steps = replaySteps("cutover");
+    // The very first action attempts the switch. No verifyB precedes it.
+    // Give B one responding pod so only the per-pool capacity gate blocks it.
+    steps.take("switchBFirst");
+    steps.done();
     // The old gate passed on `checkedCount > 0` — ONE ready pod — so a previous build
     // serving 6 cut over to a single pod with the HPA climbing from behind.
     vi.mocked(execCapture).mockImplementation(

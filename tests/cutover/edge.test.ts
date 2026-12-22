@@ -1,4 +1,5 @@
 // tests/cutover/edge.test.ts
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/cli/exec.js");
@@ -399,25 +400,41 @@ describe("revertRoutingServiceToBuild — snapshot fail-closed & competing mutat
     expect(vi.mocked(execCapture).mock.calls.filter(([, a]) => a[0] === "patch")).toHaveLength(1);
   });
 
-  it("does not claim recovery succeeded when the restoration rollout itself fails", async () => {
+  it("TLA replay: edge-recovery never reports restoration after two failed rollouts", async () => {
+    const steps = replaySteps("edge-recovery");
+    steps.take("initSnapPresent");
     let currentDep = liveDeployment("build-new", "build-new", {
       resourceVersion: "10",
       generation: 2,
     });
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "deployment") {
+        steps.take(
+          currentDep.metadata.generation === 2 ? "w1ReadLiveAndHistory" : "w1RestoreReadLive",
+        );
         return ok(JSON.stringify(currentDep));
       }
       if (args[0] === "get" && args[1] === "replicasets") {
         return ok(JSON.stringify({ items: [ownedReplicaSet("build-old")] }));
       }
       if (args[0] === "get" && args[1] === "secret") return ok(`secret/${args[2]}`);
-      if (args[0] === "get" && args[1] === "configmap") return ok(`configmap/${args[2]}`);
+      if (args[0] === "get" && args[1] === "configmap") {
+        steps.take("w1CheckSnapshot");
+        return ok(`configmap/${args[2]}`);
+      }
       if (args[0] === "patch") {
+        const forward = currentDep.metadata.generation === 2;
+        steps.take(forward ? "w1SendForwardPatch" : "w1ApplyRestorePatch");
         const body = JSON.parse(args[args.indexOf("-p") + 1]!);
         const nextBuild = body.spec.template.spec.containers[0].env.find(
           (e: { name: string }) => e.name === "NEXT_BUILD_ID",
         ).value;
+        expect(nextBuild).toBe(forward ? "build-old" : "build-new");
+        expect(body.metadata).toMatchObject({
+          uid: UID,
+          resourceVersion: currentDep.metadata.resourceVersion,
+        });
+        if (forward) steps.take("apiProcessW1ForwardPatch");
         const nextManifest = body.spec.template.spec.volumes?.[0]?.configMap?.name;
         currentDep = liveDeployment(
           nextBuild,
@@ -431,6 +448,9 @@ describe("revertRoutingServiceToBuild — snapshot fail-closed & competing mutat
         return ok(JSON.stringify(currentDep));
       }
       if (args[0] === "rollout") {
+        steps.take(
+          currentDep.metadata.generation === 3 ? "w1ForwardRolloutFail" : "w1RestoreRolloutFail",
+        );
         return { exitCode: 1, stdout: "", stderr: "exceeded progress deadline" };
       }
       throw new Error(`unexpected kubectl ${args.join(" ")}`);
@@ -446,6 +466,7 @@ describe("revertRoutingServiceToBuild — snapshot fail-closed & competing mutat
       }),
     ).rejects.toThrow(/restoration patch was applied, but its rollout did not complete/);
 
+    steps.done();
     expect(vi.mocked(execCapture).mock.calls.filter(([, a]) => a[0] === "rollout")).toHaveLength(2);
   });
 });

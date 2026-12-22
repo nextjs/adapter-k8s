@@ -10,6 +10,7 @@
 //     waited out `terminationGracePeriodSeconds` and died to SIGKILL.
 // `stop()` is the settle-always form the signal handler now uses. Real sockets throughout: the
 // bug only exists at the socket layer, so a mock could not have caught it.
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import net from "node:net";
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from "node:http";
@@ -333,7 +334,7 @@ describe("createPoolServer().stop()", () => {
     pool = null;
   });
 
-  it("counts an SSE stream whose EOF never flushed once, not as both sseEnded and httpForced", async () => {
+  it("TLA replay: pool-drain counts a stalled SSE stream exactly once", async () => {
     // A client that stops reading closes its TCP receive window, so the drain's res.end() sits in
     // the socket buffer past the 250ms flush window and the response is still active when the
     // final destroy loop runs. That loop used to credit the same stream to httpForced on top of
@@ -341,9 +342,23 @@ describe("createPoolServer().stop()", () => {
     // Tracked through the public writable contract rather than a sleep: `drain` firing would mean
     // the buffers absorbed everything, and the wait below then fails loudly instead of asserting
     // the fixed counts against a response that actually flushed.
+    const steps = replaySteps("pool-drain");
+    const observed: string[] = [];
     let backpressured = false;
     pool = createPoolServer({
       onRequest: (_req: IncomingMessage, res: ServerResponse) => {
+        // Observe the server's actual terminal actions without changing
+        // backpressure, timers or the return values of the stream methods.
+        const end = res.end.bind(res);
+        const destroy = res.destroy.bind(res);
+        vi.spyOn(res, "end").mockImplementation(() => {
+          observed.push("enterTerminalPhase");
+          return end();
+        });
+        vi.spyOn(res, "destroy").mockImplementation((error) => {
+          observed.push("forceCloseSurvivors");
+          return destroy(error);
+        });
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.flushHeaders();
         res.on("drain", () => (backpressured = false));
@@ -366,8 +381,11 @@ describe("createPoolServer().stop()", () => {
     while (!backpressured) await new Promise<void>((resolve) => setTimeout(resolve, 10));
 
     const readDrainLog = captureDrainLog();
+    steps.take("startDrain");
     await pool.stop({ graceMs: 120 });
     const counts = readDrainLog();
+    for (const action of observed) steps.take(action);
+    steps.done();
 
     expect(counts.http).toBe(1);
     expect(counts.sseForced).toBe(1);

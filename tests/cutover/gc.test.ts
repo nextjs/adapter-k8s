@@ -1,4 +1,5 @@
 // tests/cutover/gc.test.ts
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/cli/exec.js");
@@ -8,7 +9,10 @@ vi.mock("../../src/cli/stable-pool-resources.js", () => ({
 
 import { execCapture } from "../../src/cli/exec.js";
 import { gcSupersededResources, scaleDownPreviousBuild } from "../../src/cutover/gc.js";
-import { ROLLBACK_TARGET_GEN_ANNOTATION } from "../../src/cutover/retention-expiry.js";
+import {
+  protectRetentionBuild,
+  ROLLBACK_TARGET_GEN_ANNOTATION,
+} from "../../src/cutover/retention-expiry.js";
 import { CUTOVER_JOB_COMPONENT, cutoverJobName } from "../../src/emit/templates/cutover-job.js";
 import { retentionName } from "../../src/emit/templates/retention.js";
 import {
@@ -285,26 +289,73 @@ describe("scaleDownPreviousBuild rollback-target fencing (cutover-lifecycle.tla.
     expect(mutated).toEqual([]);
   });
 
-  it("passes --resource-version CAS to kubectl scale so concurrent rollback protection conflicts cleanly", async () => {
+  it("TLA replay: cutover-lifecycle preserves capacity when rollback protects A after the scale read", async () => {
+    const steps = replaySteps("cutover-lifecycle");
+    // Project the completed promotion onto cleanup's inputs. Both Services now
+    // select B and the recovered state names A as the outgoing generation.
+    for (const action of [
+      "deployHelmUpgrade",
+      "deployWarmAndVerifyB",
+      "deploySwitchSvc1ToB",
+      "deploySwitchSvc2ToB",
+      "recoverPostSwitchCommit",
+      "deployRestoreWarmedHpaB",
+    ])
+      steps.take(action);
     const scaleArgs: string[][] = [];
+    let rv = 11;
+    let replicas = 2;
+    let hasHpa = true;
+    const deployment = ownedDeployment("rel", "ssr", "build-a");
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "deployment") {
+        const snapshot = ok(
+          JSON.stringify({ metadata: { ...deployment.metadata, resourceVersion: String(rv) } }),
+        );
+        if (!hasHpa) {
+          steps.take("deployReadAForScale");
+          if (steps.peek() === "rollbackProtectA") {
+            await protectRetentionBuild("rel", "default", "build-a", ["ssr"], 2);
+          }
+        }
+        return snapshot;
+      }
+      if (args[0] === "get" && args[1] === "hpa")
         return ok(
           JSON.stringify({
-            metadata: {
-              name: "rel-ssr-build-a",
-              resourceVersion: "11",
-              annotations: {},
+            metadata: { ...deployment.metadata, name: args[2] },
+            spec: {
+              scaleTargetRef: {
+                apiVersion: "apps/v1",
+                kind: "Deployment",
+                name: deployment.metadata.name,
+              },
             },
           }),
         );
+      if (args[0] === "delete" && args[1] === "hpa") {
+        steps.take("deployDeleteHpaA");
+        hasHpa = false;
+        return ok();
       }
-      if (args[0] === "get" && args[1] === "hpa") return ok("");
+      if (args[0] === "patch" && args[1] === "deployment") {
+        steps.take("rollbackProtectA");
+        expect(args[2]).toBe(deployment.metadata.name);
+        const body = JSON.parse(args[args.indexOf("-p") + 1]!);
+        expect(body.metadata.annotations[ROLLBACK_TARGET_GEN_ANNOTATION]).toBe("2");
+        rv++;
+        return ok();
+      }
       if (args[0] === "scale") {
+        steps.take("deployScaleAToZero");
         scaleArgs.push([...args]);
+        const required = args.find((a) => a.startsWith("--resource-version="));
+        if (required && required !== `--resource-version=${rv}`)
+          return { exitCode: 1, stdout: "", stderr: "Conflict" };
+        replicas = 0;
         return ok("scaled");
       }
-      return ok("");
+      throw new Error("unexpected cleanup call: " + args[0]);
     });
 
     await scaleDownPreviousBuild({
@@ -318,6 +369,8 @@ describe("scaleDownPreviousBuild rollback-target fencing (cutover-lifecycle.tla.
       replicas: 0,
     });
 
+    steps.done();
+    expect(replicas).toBe(2);
     expect(scaleArgs).toEqual([
       [
         "scale",

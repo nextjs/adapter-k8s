@@ -25,6 +25,7 @@ import {
   readManagedCacheIdentity,
 } from "../../src/cli/cache-identity.js";
 import { execCapture, execCaptureStdin, type ExecCaptureResult } from "../../src/cli/exec.js";
+import { replaySteps } from "../verification/model-mutations/replay.js";
 import { runInit } from "../../src/cli/init.js";
 import { cleanupManagedCache } from "../../src/cli/managed-cache-cleanup.js";
 import {
@@ -633,6 +634,80 @@ describe("managed-cache lifecycle stateful properties", () => {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  for (const name of ["managed-cache-snapshot", "managed-cache"] as const) {
+    it(`TLA replay: ${name} preserves a concurrent claim change`, async () => {
+      const steps = replaySteps(name);
+      const world = createWorld();
+      createdDirs.push(world.tmpDir);
+      const model: Model = { localCoord: null, localPending: false };
+      if (steps.peek() === "h1ClaimR1") {
+        // ProvisionCmd implements these three actions as one host operation.
+        steps.take("h1ClaimR1");
+        steps.take("h1WritePendingInfra");
+        steps.take("h1DescribeTransientError");
+        await new ProvisionCmd(COORD_A, "scoped-timeout").run(model, world);
+        expect(model.localPending).toBe(true);
+        expect(world.claim).toMatchObject(COORD_A);
+        steps.take("cleanSnapshotBeforeCloudDelete");
+      }
+
+      // Interleave the second host at the provider response boundary. The
+      // first host chooses its own snapshot point, even if the mutant read late.
+      const capture = vi.mocked(execCapture).getMockImplementation()!;
+      let concurrentClaim: SimulatedClaim | null = null;
+      vi.mocked(execCapture).mockImplementation(async (cmd, args, opts) => {
+        const reply = await capture(cmd, args, opts);
+        if (cmd === "gcloud" && args[2] === "describe") {
+          expect(reply.stderr).toContain("NOT_FOUND");
+          if (steps.peek() === "observeAbsent") {
+            steps.take("observeAbsent");
+            steps.take("claimAfterAbsence");
+            expect(world.claim).toBeNull();
+            await claimManagedCacheIdentity(RELEASE, NAMESPACE, COORD_A);
+            steps.take("readClaim"); // internal action of the faulty model
+          } else {
+            steps.take("cleanDeleteCloudR1");
+            steps.take("editClaimAfterCloudDelete");
+            world.claim!.resourceVersion = String(world.nextRv++);
+          }
+          concurrentClaim = { ...world.claim! };
+        }
+        return reply;
+      });
+
+      const tenant = {
+        projectId: COORD_A.projectId,
+        clusterName: CLUSTER,
+        namespace: NAMESPACE,
+        releaseName: RELEASE,
+      };
+      const result = await cleanupManagedCache({
+        releaseName: RELEASE,
+        namespace: NAMESPACE,
+        deletion: buildDeleteMemorystoreCommand(RELEASE, COORD_A.region, COORD_A.projectId, tenant),
+        ownership: {
+          instanceName: cacheInstanceName(RELEASE, tenant),
+          ...COORD_A,
+          expectedOwner: cacheOwnerFingerprint(tenant),
+        },
+        infrastructure: readLocalInfra(world.infraPath),
+        infrastructurePath: world.infraPath,
+      });
+      expect(concurrentClaim).not.toBeNull();
+      expect(world.claim).toEqual(concurrentClaim);
+      if (name === "managed-cache") {
+        steps.take("cleanDeleteClaimPreconditioned");
+        expect(result.status).toBe("identity-delete-failed");
+        expect(readLocalInfra(world.infraPath).cacheProvisioningPending).toBe("true");
+      } else {
+        steps.take("finishCleanup");
+        expect(result).toEqual({ status: "cleared", cloudAlreadyAbsent: true });
+      }
+      steps.done();
+      assertWorldInvariants(world);
+    });
+  }
 
   it.prop(
     [

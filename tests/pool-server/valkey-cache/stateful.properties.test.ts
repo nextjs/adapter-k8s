@@ -1,3 +1,4 @@
+import { replaySteps } from "../../verification/model-mutations/replay.js";
 import { fc, it } from "@fast-check/vitest";
 import { expect } from "vitest";
 import type { ValkeyClient } from "../../../src/pool-server/valkey-cache/client.js";
@@ -23,6 +24,7 @@ import { READ_VALKEY_TIME_SCRIPT } from "../../../src/pool-server/valkey-cache/v
  * ValkeyCacheHandler and ValkeyIncrementalCacheHandler, with a controllable server clock.
  */
 class FakeValkey {
+  rejectedEpochWrites = 0;
   serverNow: number;
   private strings = new Map<string, { value: string; expiresAt: number }>();
   private hashes = new Map<string, { fields: Map<string, Buffer>; expiresAt: number }>();
@@ -215,7 +217,17 @@ class FakeValkey {
             return -1;
           }
         }
-        const stamped = `{"timestamp":${storedTimestamp}${payload.slice(marker.length)}`;
+        // Release-scoped writes carry a third key and optionally the epoch
+        // captured at preflight. Mirror entryEpochScript before touching either hash.
+        const epoch = keys[2]
+          ? (this.liveHash(keys[2])?.get(TAG_MANIFEST_EPOCH_FIELD)?.toString() ?? "0")
+          : undefined;
+        if (epoch !== undefined && argv[7] !== undefined && argv[7] !== epoch) {
+          this.rejectedEpochWrites++;
+          return -1;
+        }
+        const epochField = epoch === undefined ? "" : `,"tagEpoch":${epoch}`;
+        const stamped = `{"timestamp":${storedTimestamp}${epochField}${payload.slice(marker.length)}`;
         const vh = this.ensureHash(versionsKey);
         vh.fields.set(slot, Buffer.from(version, "utf8"));
         const eh = this.ensureHash(entryKey);
@@ -266,6 +278,46 @@ interface ModelEntry {
   revalidate: number;
   expire: number;
 }
+
+it("TLA replay: valkey-coherence fences a slow prepared render across peer invalidation", async () => {
+  const steps = replaySteps("valkey-coherence");
+  const valkey = new FakeValkey();
+  const opts = {
+    client: valkey.client,
+    buildId: "b1",
+    scope: { namespace: "apps", releaseName: "rel" },
+    now: () => valkey.serverNow,
+  };
+  const writer = new ValkeyCacheHandler(opts);
+  const peer = new ValkeyCacheHandler(opts);
+  const commit = (body: string) =>
+    writer.set(
+      "key",
+      Promise.resolve({
+        value: bufferToStream(Buffer.from(body)),
+        tags: ["tag"],
+        timestamp: valkey.serverNow,
+        stale: 0,
+        expire: 600,
+        revalidate: 300,
+      }),
+    );
+  steps.take("r1StartPreparedRender");
+  const run = await writer.prepareForInvocation();
+  await run(async () => {
+    steps.take("hardRevalidate");
+    await peer.updateTags(["tag"]);
+    steps.take("r1CommitRender");
+    await commit("obsolete");
+  });
+  steps.done();
+  expect(valkey.rejectedEpochWrites).toBe(1);
+  expect(await peer.get("key", [])).toBeUndefined();
+  // Identical wall time, current epoch. An always-rejecting fake must fail too.
+  const retry = await writer.prepareForInvocation();
+  await retry(() => commit("replacement"));
+  expect(await peer.get("key", [])).toBeDefined();
+});
 
 interface ModelTagState {
   stale?: number;
