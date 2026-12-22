@@ -852,4 +852,50 @@ describe("runInit", () => {
       "update",
     ]);
   });
+
+  it("preserves cacheProjectId, cacheRegion, and cacheProvisioningPending across re-init", async () => {
+    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
+    const infraPath = path.join(tmpDir, ".k8s-adapter", "infrastructure.json");
+    writeFileSync(
+      infraPath,
+      JSON.stringify({
+        projectId: "old-project",
+        region: "us-central1",
+        namespace: "default",
+        cacheProjectId: "paid-cache-project",
+        cacheRegion: "europe-west1",
+        cacheProvisioningPending: "true",
+      }),
+    );
+    vi.spyOn(exec, "execCapture").mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    mockScaffold();
+
+    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
+
+    const rewritten = JSON.parse(readFileSync(infraPath, "utf-8"));
+    expect(rewritten).toMatchObject({
+      projectId: VALID.projectId,
+      region: VALID.region,
+      cacheProjectId: "paid-cache-project",
+      cacheRegion: "europe-west1",
+      cacheProvisioningPending: "true",
+    });
+  });
+
+  it("fails closed on re-init when existing infrastructure.json has incomplete cache coordinates", async () => {
+    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
+    writeFileSync(
+      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
+      JSON.stringify({
+        namespace: "default",
+        cacheRegion: "europe-west1",
+      }),
+    );
+    const execCapture = vi.spyOn(exec, "execCapture");
+
+    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
+      /incomplete managed-cache identity/i,
+    );
+    expect(execCapture).not.toHaveBeenCalled();
+  });
 });

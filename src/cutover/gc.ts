@@ -35,6 +35,7 @@ import {
   internalSecretName,
 } from "../emit/templates/internal-secret.js";
 import { cleanupRetainedStablePoolResources } from "../cli/stable-pool-resources.js";
+import { ROLLBACK_TARGET_GEN_ANNOTATION } from "./retention-expiry.js";
 import type { PoolDeploy } from "./inputs.js";
 
 type VersionedCompanionKind = "service" | "healthcheckpolicy" | "hpa";
@@ -261,8 +262,62 @@ export function verifyOwnedPoolHpa(
   };
 }
 
+/**
+ * Inspect a Deployment before scaling it down in post-cutover/post-rollback cleanup
+ * (caught by `tests/model-check/cutover-lifecycle.tla.ts`).
+ *
+ * A concurrent rollback stamps `adapter-k8s.io/rollback-target-gen` onto its target
+ * Deployments (bumping `metadata.resourceVersion`) BEFORE scaling them up or flipping
+ * Service selectors. Returning `{ fenced: true }` aborts stale cleanup; returning
+ * `resourceVersion` lets `kubectl scale --resource-version=<rv>` fail atomically if a
+ * rollback starts between this read and the scale patch.
+ */
+async function readDeploymentScaleFence(
+  name: string,
+  namespace: string,
+  expectedGeneration: number | undefined,
+): Promise<{ fenced: boolean; resourceVersion?: string; reason?: string }> {
+  if (expectedGeneration === undefined) return { fenced: false };
+  const read = await execCapture(
+    "kubectl",
+    ["get", "deployment", name, "-n", namespace, "--ignore-not-found", "-o", "json"],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  );
+  if (read.exitCode !== 0) {
+    return {
+      fenced: true,
+      reason: `could not verify rollback fence on ${name} (kubectl exited ${read.exitCode})`,
+    };
+  }
+  if (!read.stdout.trim()) return { fenced: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(read.stdout);
+  } catch {
+    return { fenced: true, reason: `malformed Deployment JSON for ${name}` };
+  }
+  const metadata = objectRecord(objectRecord(parsed)?.metadata);
+  const annotations = objectRecord(metadata?.annotations);
+  const rawTargetGen = annotations?.[ROLLBACK_TARGET_GEN_ANNOTATION];
+  if (typeof rawTargetGen === "string" && /^\d+$/.test(rawTargetGen)) {
+    const targetGen = Number(rawTargetGen);
+    if (Number.isSafeInteger(targetGen) && targetGen >= expectedGeneration) {
+      return {
+        fenced: true,
+        reason: `rollback for generation ${targetGen} is already protecting ${name}`,
+      };
+    }
+  }
+  const resourceVersion =
+    typeof metadata?.resourceVersion === "string" && metadata.resourceVersion.length > 0
+      ? metadata.resourceVersion
+      : undefined;
+  return { fenced: false, ...(resourceVersion ? { resourceVersion } : {}) };
+}
+
 export async function scaleDownPreviousBuild(opts: {
   stillCurrent: () => Promise<boolean>;
+  expectedGeneration?: number;
   releaseName: string;
   namespace: string;
   buildId: string;
@@ -286,6 +341,15 @@ export async function scaleDownPreviousBuild(opts: {
         previousBuildId,
       );
       if (!(await opts.stillCurrent())) return;
+      const preHpaFence = await readDeploymentScaleFence(
+        poolPrevName,
+        namespace,
+        opts.expectedGeneration,
+      );
+      if (preHpaFence.fenced) {
+        console.warn(`  ! Skipping stale scale-down of ${poolPrevName}: ${preHpaFence.reason}.`);
+        return;
+      }
       // C-03: read and verify the outgoing HPA's scaleTargetRef and ownership before deleting it,
       // so a same-named foreign HPA targeting another workload is never deleted by cleanup.
       const hpaRead = await execCapture(
@@ -340,11 +404,29 @@ export async function scaleDownPreviousBuild(opts: {
           }
         }
       }
-      // Another promotion may have committed while kubectl removed the HPA.
+      // Another promotion or rollback may have started while kubectl removed the HPA.
       if (!(await opts.stillCurrent())) return;
+      const preScaleFence = await readDeploymentScaleFence(
+        poolPrevName,
+        namespace,
+        opts.expectedGeneration,
+      );
+      if (preScaleFence.fenced) {
+        console.warn(`  ! Skipping stale scale-down of ${poolPrevName}: ${preScaleFence.reason}.`);
+        return;
+      }
       const scaleDown = await execCapture(
         "kubectl",
-        ["scale", `deployment/${poolPrevName}`, "-n", namespace, `--replicas=${replicas}`],
+        [
+          "scale",
+          `deployment/${poolPrevName}`,
+          "-n",
+          namespace,
+          `--replicas=${replicas}`,
+          ...(preScaleFence.resourceVersion
+            ? [`--resource-version=${preScaleFence.resourceVersion}`]
+            : []),
+        ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
       if (scaleDown.exitCode !== 0) {
@@ -1129,6 +1211,7 @@ export async function readLiveCapacity(
 // build back to minReplicas.
 export async function scaleDownCurrentBuild(opts: {
   stillCurrent: () => Promise<boolean>;
+  expectedGeneration?: number;
   namespace: string;
   currentDeploys: PoolDeploy[];
   replicas?: number;
@@ -1137,12 +1220,34 @@ export async function scaleDownCurrentBuild(opts: {
   for (const currentDeploy of currentDeploys) {
     console.log(`  → Scaling down current build: ${currentDeploy.name}`);
     if (!(await opts.stillCurrent())) return;
+    const preHpaFence = await readDeploymentScaleFence(
+      currentDeploy.name,
+      namespace,
+      opts.expectedGeneration,
+    );
+    if (preHpaFence.fenced) {
+      console.warn(
+        `  ! Skipping stale scale-down of ${currentDeploy.name}: ${preHpaFence.reason}.`,
+      );
+      return;
+    }
     await execOrThrow(
       "kubectl",
       ["delete", "hpa", currentDeploy.hpa, "-n", namespace, "--ignore-not-found"],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (!(await opts.stillCurrent())) return;
+    const preScaleFence = await readDeploymentScaleFence(
+      currentDeploy.name,
+      namespace,
+      opts.expectedGeneration,
+    );
+    if (preScaleFence.fenced) {
+      console.warn(
+        `  ! Skipping stale scale-down of ${currentDeploy.name}: ${preScaleFence.reason}.`,
+      );
+      return;
+    }
     await execOrThrow(
       "kubectl",
       [
@@ -1151,6 +1256,9 @@ export async function scaleDownCurrentBuild(opts: {
         "-n",
         namespace,
         `--replicas=${opts.replicas ?? 0}`,
+        ...(preScaleFence.resourceVersion
+          ? [`--resource-version=${preScaleFence.resourceVersion}`]
+          : []),
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );

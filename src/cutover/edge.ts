@@ -72,7 +72,13 @@ interface RoutingServingConfig {
  */
 type RoutingServingRead =
   | { status: "absent" }
-  | { status: "read"; config: RoutingServingConfig; deploymentUid: string | undefined }
+  | {
+      status: "read";
+      config: RoutingServingConfig;
+      deploymentUid: string | undefined;
+      resourceVersion?: string | undefined;
+      generation?: number | undefined;
+    }
   | { status: "failed"; reason: string };
 
 // Read what the routing tier is ACTUALLY serving (image tag + manifest source).
@@ -198,9 +204,26 @@ export async function readRoutingServingConfig(
         `so the manifest it serves cannot be identified`,
     };
   }
+  const metadata = (
+    parsed as {
+      metadata?: { uid?: unknown; resourceVersion?: unknown; generation?: unknown };
+    }
+  )?.metadata;
+  const deploymentUid =
+    typeof metadata?.uid === "string" && metadata.uid ? metadata.uid : undefined;
+  const resourceVersion =
+    typeof metadata?.resourceVersion === "string" && metadata.resourceVersion
+      ? metadata.resourceVersion
+      : undefined;
+  const generation =
+    typeof metadata?.generation === "number" && Number.isInteger(metadata.generation)
+      ? metadata.generation
+      : undefined;
   return {
     status: "read",
-    deploymentUid: (parsed as { metadata?: { uid?: string } })?.metadata?.uid,
+    deploymentUid,
+    resourceVersion,
+    generation,
     config: {
       imageTag: tag,
       image: typeof image === "string" ? image : "",
@@ -483,6 +506,9 @@ export async function revertRoutingServiceToBuild(opts: {
   // rollout can be put back (see the rollout wait below). `exists.status` is "read" here:
   // "failed" threw and "absent" returned, both above.
   const priorSpec: RoutingSpecSnapshot = {
+    deploymentUid: exists.deploymentUid,
+    resourceVersion: exists.resourceVersion,
+    generation: exists.generation,
     buildId: exists.config.imageTag || null,
     image: exists.config.image || null,
     manifestConfigMap: exists.config.manifestConfigMap || null,
@@ -503,7 +529,20 @@ export async function revertRoutingServiceToBuild(opts: {
     ["get", "configmap", targetSnapshot, "-n", namespace, "--ignore-not-found", "-o", "name"],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  const haveSnapshot = snap.exitCode === 0 && !!snap.stdout.trim();
+  // Fail closed on snapshot lookup error: `--ignore-not-found` makes genuine absence exit 0
+  // with empty stdout, so a non-zero exit is an RBAC/connectivity/timeout error, NOT absence.
+  // Falling back to image-only on a read error pairs the target image with the wrong manifest,
+  // which production routing pods reject at startup (assertManifestMatchesImage).
+  if (snap.exitCode !== 0) {
+    throw new Error(
+      `Could not verify retained routing manifest snapshot ${targetSnapshot} for build ` +
+        `${targetBuildId} (kubectl exited ${snap.exitCode}` +
+        `${snap.stderr.trim() ? `: ${sanitizeForTerminal(snap.stderr.trim())}` : ""}). ` +
+        `Refusing an image-only revert on an unreadable snapshot — a mismatched mounted ` +
+        `manifest causes routing pods to reject startup. Traffic was NOT switched.`,
+    );
+  }
+  const haveSnapshot = !!snap.stdout.trim();
   if (!haveSnapshot) {
     console.warn(
       `  ! No retained routing manifest for build ${targetBuildId} (${targetSnapshot} not ` +
@@ -538,7 +577,18 @@ export async function revertRoutingServiceToBuild(opts: {
   }
   const restoreNodeArchitecture = target.nodeArchitecture !== priorSpec.nodeArchitecture;
   const changeSecret = target.internalSecretRef !== priorSpec.internalSecretRef;
+  // Optimistic concurrency: pin the strategic-merge patch to the Deployment UID and
+  // resourceVersion we inspected so a competing mutation or recreated Deployment rejects
+  // with 409 Conflict instead of being silently overwritten.
+  const forwardMetadata =
+    exists.deploymentUid || exists.resourceVersion
+      ? {
+          ...(exists.deploymentUid ? { uid: exists.deploymentUid } : {}),
+          ...(exists.resourceVersion ? { resourceVersion: exists.resourceVersion } : {}),
+        }
+      : undefined;
   const patch = {
+    ...(forwardMetadata ? { metadata: forwardMetadata } : {}),
     spec: {
       template: {
         // Restore app.kubernetes.io/version alongside image/NEXT_BUILD_ID/manifest so
@@ -625,18 +675,84 @@ export async function revertRoutingServiceToBuild(opts: {
       // Same field-manager rationale as the Service selector patches below: helm owns this
       // Deployment, so the next `helm upgrade` must not conflict on the fields we flip here.
       "--field-manager=helm",
+      "-o",
+      "json",
       "-p",
       JSON.stringify(patch),
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
   if (patched.exitCode !== 0) {
+    // A failed PATCH can be ambiguous (e.g. client timeout after the API server applied it,
+    // or while the request is still in flight). Re-read the live Deployment instead of blindly
+    // claiming the original spec is untouched.
+    const patchErr = sanitizeForTerminal(patched.stderr.trim()) || `exit ${patched.exitCode}`;
+    const postPatch = await readRoutingServingConfig(releaseName, namespace);
+    if (postPatch.status !== "read") {
+      const verifyDetail =
+        postPatch.status === "failed" ? postPatch.reason : `Deployment ${deployName} not found`;
+      throw new Error(
+        `Failed to revert the routing service (${deployName}): ${patchErr}. ` +
+          `The patch outcome is ambiguous and live Deployment readback failed (${verifyDetail}); ` +
+          `inspect the routing Deployment before assuming the pools and edge still agree. ` +
+          `Traffic was NOT switched.`,
+      );
+    }
+    const uidUnchanged = !exists.deploymentUid || postPatch.deploymentUid === exists.deploymentUid;
+    const specUnchanged = servingConfigMatchesSpec(postPatch.config, priorSpec);
+    if (!uidUnchanged || !specUnchanged) {
+      throw new Error(
+        `Failed to revert the routing service (${deployName}): ${patchErr}. ` +
+          `The patch outcome was ambiguous and live readback shows the routing Deployment changed ` +
+          `(now serving build ${postPatch.config.imageTag}, manifest ${postPatch.config.manifestConfigMap}); ` +
+          `the pools and the edge may now be on DIFFERENT builds. Traffic was NOT switched.`,
+      );
+    }
+    if (
+      exists.resourceVersion &&
+      postPatch.resourceVersion &&
+      postPatch.resourceVersion !== exists.resourceVersion
+    ) {
+      throw new Error(
+        `Failed to revert the routing service (${deployName}): ${patchErr}. ` +
+          `Traffic was NOT switched; live readback confirmed the edge is still on build ` +
+          `${priorSpec.buildId ?? "unknown"} and the prior resourceVersion has been superseded.`,
+      );
+    }
     throw new Error(
-      `Failed to revert the routing service (${deployName}): ` +
-        `${sanitizeForTerminal(patched.stderr.trim()) || `exit ${patched.exitCode}`}. Traffic was NOT switched; ` +
-        `the pools and the edge are still on the current build.`,
+      `Failed to revert the routing service (${deployName}): ${patchErr}. ` +
+        `Live readback still shows build ${priorSpec.buildId ?? "unknown"}, but the patch ` +
+        `outcome was ambiguous (a timed-out request may still be in flight); verify the ` +
+        `routing Deployment before retrying. Traffic was NOT switched.`,
     );
   }
+  let patchedGeneration: number | undefined;
+  if (patched.stdout.trim()) {
+    try {
+      const parsedPatched = JSON.parse(patched.stdout) as {
+        metadata?: { generation?: unknown };
+      };
+      if (
+        typeof parsedPatched?.metadata?.generation === "number" &&
+        Number.isInteger(parsedPatched.metadata.generation)
+      ) {
+        patchedGeneration = parsedPatched.metadata.generation;
+      }
+    } catch {
+      /* Non-JSON patch output (e.g. text formatter) falls back to spec/UID/RV checks. */
+    }
+  }
+  const expectedTargetSpec: RoutingSpecSnapshot = {
+    deploymentUid: exists.deploymentUid,
+    buildId: targetBuildId,
+    image: target.image,
+    manifestConfigMap: haveSnapshot ? targetSnapshot : priorSpec.manifestConfigMap,
+    internalSecretRef: target.internalSecretRef,
+    nodeArchitecture: restoreNodeArchitecture
+      ? target.nodeArchitecture
+      : priorSpec.nodeArchitecture,
+    versionLabel: sanitizeK8sName(targetBuildId),
+  };
   // A stuck routing rollout is fatal (same posture as deploy's 7a-bis): with
   // maxUnavailable 0 the old ReplicaSet keeps serving, but reporting success while the
   // edge cannot roll would repeat the historical crashloop-for-months incident.
@@ -646,7 +762,8 @@ export async function revertRoutingServiceToBuild(opts: {
   // The site stayed up only because maxUnavailable 0 keeps the old ReplicaSet serving; with
   // `failureMode: closed` a routing outage in that window is 500s on every request. So a
   // failed rollout now RESTORES the edge to exactly the spec it had before this function
-  // touched it, and says which of the two states the operator is in.
+  // touched it (after verifying Deployment ownership), verifies rollout, and says which
+  // state the operator is in.
   const rollout = await execCapture(
     "kubectl",
     [
@@ -662,21 +779,42 @@ export async function revertRoutingServiceToBuild(opts: {
   if (rollout.exitCode !== 0) {
     const detail = rollout.stderr.trim() || rollout.stdout.trim() || `exit ${rollout.exitCode}`;
     const restored = await restoreRoutingSpec(
+      releaseName,
       deployName,
       priorSpec,
+      expectedTargetSpec,
       namespace,
       restoreNodeArchitecture,
+      patchedGeneration,
     );
+    let outcomeMessage: string;
+    if (restored.status === "restored") {
+      outcomeMessage =
+        `  The edge was restored to what it was serving before (${priorSpec.buildId ?? "unknown build"}), ` +
+        `so the pools and the edge still agree. Traffic was NOT switched.`;
+    } else if (restored.status === "superseded") {
+      outcomeMessage =
+        `  !! The edge could NOT be restored because a competing mutation took ownership ` +
+        `(${restored.reason}); refusing to overwrite a newer Deployment, so the pools and the ` +
+        `edge may now be on DIFFERENT builds. Check \`kubectl -n ${namespace} describe deployment ` +
+        `${deployName}\`.`;
+    } else if (restored.status === "rollout-failed") {
+      outcomeMessage =
+        `  !! The edge could NOT be restored cleanly: the restoration patch was applied, but ` +
+        `its rollout did not complete (${restored.detail}), so the pools and the edge may now ` +
+        `be on DIFFERENT builds. Check \`kubectl -n ${namespace} describe deployment ` +
+        `${deployName}\` and the routing pod logs.`;
+    } else {
+      outcomeMessage =
+        `  !! The edge could NOT be restored (${restored.reason}), so the pools and the edge ` +
+        `may now be on DIFFERENT builds. Check \`kubectl -n ${namespace} describe deployment ` +
+        `${deployName}\` and the routing pod logs — a manifest that does not match the ` +
+        `image makes the pod refuse to start on purpose.`;
+    }
     throw new Error(
       `The routing service did not roll out to build ${targetBuildId} within ` +
         `${ROUTING_ROLLOUT_TIMEOUT_SECONDS}s: ${detail}\n` +
-        (restored
-          ? `  The edge was restored to what it was serving before (${priorSpec.buildId ?? "unknown build"}), ` +
-            `so the pools and the edge still agree. Traffic was NOT switched.`
-          : `  !! The edge could NOT be restored, so the pools and the edge may now be on ` +
-            `DIFFERENT builds. Check \`kubectl -n ${namespace} describe deployment ` +
-            `${deployName}\` and the routing pod logs — a manifest that does not match the ` +
-            `image makes the pod refuse to start on purpose.`) +
+        outcomeMessage +
         `\n  Traffic was NOT switched.`,
     );
   }
@@ -693,6 +831,9 @@ const ROUTING_ROLLOUT_TIMEOUT_SECONDS = 300;
 
 /** The routing Deployment fields this module patches, captured before patching them. */
 interface RoutingSpecSnapshot {
+  deploymentUid?: string | undefined;
+  resourceVersion?: string | undefined;
+  generation?: number | undefined;
   buildId: string | null;
   image: string | null;
   manifestConfigMap: string | null;
@@ -704,21 +845,85 @@ interface RoutingSpecSnapshot {
   versionLabel: string | null;
 }
 
+function servingConfigMatchesSpec(live: RoutingServingConfig, spec: RoutingSpecSnapshot): boolean {
+  return (
+    live.imageTag === (spec.buildId ?? "") &&
+    live.image === (spec.image ?? "") &&
+    live.manifestConfigMap === (spec.manifestConfigMap ?? "") &&
+    live.internalSecretRef === spec.internalSecretRef &&
+    live.nodeArchitecture === spec.nodeArchitecture &&
+    live.versionLabel === spec.versionLabel
+  );
+}
+
+type RestoreRoutingResult =
+  | { status: "restored" }
+  | { status: "superseded"; reason: string }
+  | { status: "rollout-failed"; detail: string }
+  | { status: "failed"; reason: string };
+
 /**
- * Put the routing Deployment back to `prior` after a failed rollout. Best-effort by design —
- * the caller reports either outcome, because "restored" and "possibly split" are different
- * situations for whoever is holding the pager. Returns false when nothing could be restored.
+ * Put the routing Deployment back to `prior` after a failed rollout. Verifies Deployment
+ * ownership (UID, generation, and live spec) before patching with a resourceVersion CAS so a
+ * stale recovery can never overwrite a competing newer deployment, then confirms rollout status
+ * before reporting recovery.
  */
 async function restoreRoutingSpec(
+  releaseName: string,
   deployName: string,
   prior: RoutingSpecSnapshot,
+  expectedTarget: RoutingSpecSnapshot,
   namespace: string,
   restoreNodeArchitecture: boolean,
-): Promise<boolean> {
-  if (!prior.image) return false;
+  patchedGeneration: number | undefined,
+): Promise<RestoreRoutingResult> {
+  if (!prior.image) return { status: "failed", reason: "prior routing image is unknown" };
+  const liveRead = await readRoutingServingConfig(releaseName, namespace);
+  if (liveRead.status !== "read") {
+    return {
+      status: "failed",
+      reason:
+        liveRead.status === "failed"
+          ? liveRead.reason
+          : `routing Deployment ${deployName} is absent`,
+    };
+  }
+  if (prior.deploymentUid && liveRead.deploymentUid !== prior.deploymentUid) {
+    return {
+      status: "superseded",
+      reason: `Deployment UID changed (${liveRead.deploymentUid ?? "missing"} != ${prior.deploymentUid})`,
+    };
+  }
+  if (
+    patchedGeneration !== undefined &&
+    liveRead.generation !== undefined &&
+    liveRead.generation !== patchedGeneration
+  ) {
+    return {
+      status: "superseded",
+      reason: `Deployment generation changed (${liveRead.generation} != ${patchedGeneration})`,
+    };
+  }
+  if (
+    !servingConfigMatchesSpec(liveRead.config, expectedTarget) &&
+    !servingConfigMatchesSpec(liveRead.config, prior)
+  ) {
+    return {
+      status: "superseded",
+      reason: `Deployment is now serving build ${liveRead.config.imageTag} (manifest ${liveRead.config.manifestConfigMap})`,
+    };
+  }
   const restoredVersionLabel =
     prior.versionLabel ?? (prior.buildId ? sanitizeK8sName(prior.buildId) : null);
+  const restoreMetadata =
+    liveRead.deploymentUid || liveRead.resourceVersion
+      ? {
+          ...(liveRead.deploymentUid ? { uid: liveRead.deploymentUid } : {}),
+          ...(liveRead.resourceVersion ? { resourceVersion: liveRead.resourceVersion } : {}),
+        }
+      : undefined;
   const patch = {
+    ...(restoreMetadata ? { metadata: restoreMetadata } : {}),
     spec: {
       template: {
         ...(restoredVersionLabel
@@ -799,7 +1004,31 @@ async function restoreRoutingSpec(
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  return res.exitCode === 0;
+  if (res.exitCode !== 0) {
+    return {
+      status: "failed",
+      reason: sanitizeForTerminal(res.stderr.trim()) || `kubectl patch exited ${res.exitCode}`,
+    };
+  }
+  const restoreRollout = await execCapture(
+    "kubectl",
+    [
+      "rollout",
+      "status",
+      `deployment/${deployName}`,
+      "-n",
+      namespace,
+      `--timeout=${ROUTING_ROLLOUT_TIMEOUT_SECONDS}s`,
+    ],
+    { timeoutMs: EXEC_TIMEOUTS.rollout },
+  );
+  if (restoreRollout.exitCode !== 0) {
+    const detail =
+      sanitizeForTerminal(restoreRollout.stderr.trim() || restoreRollout.stdout.trim()) ||
+      `exit ${restoreRollout.exitCode}`;
+    return { status: "rollout-failed", detail };
+  }
+  return { status: "restored" };
 }
 
 /** The deploy-side edge recovery pair plus the flag marking that Helm was invoked. */

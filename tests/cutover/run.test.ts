@@ -1947,7 +1947,7 @@ describe("rollback from a clean checkout", () => {
 });
 
 describe("retained build promotion", () => {
-  function retainedCluster(tamper = false) {
+  function retainedCluster(tamper = false, gracePeriodSeconds = 300) {
     const base = cluster();
     vi.mocked(writeState).mockImplementation(async (_dir, state) => {
       events.push("committed");
@@ -1958,7 +1958,7 @@ describe("retained build promotion", () => {
       deploymentId: buildId,
       defaultPool: "ssr",
       pools: ["ssr"],
-      gracePeriodSeconds: 300,
+      gracePeriodSeconds,
       assets: [],
       actions: [],
     });
@@ -2172,6 +2172,21 @@ describe("retained build promotion", () => {
     ]);
     expect(expiry).toBeGreaterThan(Date.now() + 400_000);
     expect(expiry).toBeLessThanOrEqual(Date.now() + 420_000);
+  });
+
+  it("raises standby expiry BEFORE publishing a longer final index deadline (gracePeriodSeconds=3600)", async () => {
+    const { publications } = retainedCluster(false, 3600);
+    await runCutover(inputs(), deps);
+    expect(publications).toHaveLength(2);
+    // In complete(), finalExpiresAt (~now + 3720s) > provisional expiresAt (~now + 3600s),
+    // so the second expiry-arm MUST occur BEFORE the second retention-publish so a crash
+    // mid-complete() can never let retention-cleanup scale the standby to 0 while readers
+    // still honor the longer deadline.
+    const secondPublish = events.lastIndexOf("retention-publish");
+    const secondExpiryArm = events.lastIndexOf("expiry-arm");
+    expect(secondPublish).toBeGreaterThan(events.indexOf("retention-publish"));
+    expect(secondExpiryArm).toBeGreaterThan(events.indexOf("expiry-arm"));
+    expect(secondExpiryArm).toBeLessThan(secondPublish);
   });
 
   it("refuses an inventory changed by a ConfigMap writer before touching selectors", async () => {

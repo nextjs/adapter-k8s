@@ -599,6 +599,103 @@ describe("createPoolServer().stop()", () => {
     pool = null;
   });
 
+  it("does not report a throwing upgrade handler as a voluntary peer close (pool-drain.tla.ts)", async () => {
+    let failUpgrade!: (err: Error) => void;
+    const disposition = new Promise<"accepted-local">((_resolve, reject) => {
+      failUpgrade = reject;
+    });
+    let upgradeEntered!: () => void;
+    const entered = new Promise<void>((resolve) => (upgradeEntered = resolve));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      pool = createPoolServer({
+        onRequest: () => undefined,
+        onUpgrade: () => {
+          upgradeEntered();
+          return disposition;
+        },
+        port: 0,
+      });
+      const { port } = await pool.start();
+
+      const socket = net.createConnection({ host: "127.0.0.1", port });
+      socket.on("data", () => undefined);
+      socket.on("error", () => undefined);
+      const clientClosed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+      await new Promise<void>((resolve) => socket.once("connect", resolve));
+      socket.write(
+        "GET /socket HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n" +
+          "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+          "Sec-WebSocket-Version: 13\r\n\r\n",
+      );
+      await entered;
+
+      const readDrainLog = captureDrainLog();
+      const drain = pool.stop({ graceMs: 400 });
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      failUpgrade(new Error("boom during upgrade"));
+      await clientClosed;
+      await drain;
+      const counts = readDrainLog();
+
+      expect(counts.webSockets).toBe(1);
+      expect(counts.peerClosed).toBe(0);
+      pool = null;
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("classifies an already-ended stalled SSE stream as sseForced, not httpForced (pool-drain.tla.ts)", async () => {
+    let backpressured = false;
+    let endStream!: () => void;
+    pool = createPoolServer({
+      onRequest: (_req: IncomingMessage, res: ServerResponse) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.flushHeaders();
+        res.on("drain", () => (backpressured = false));
+        // Fill past the loopback socket buffer while the client is paused.
+        const chunk = `: ${"x".repeat(256 * 1024)}\n\n`;
+        for (let index = 0; index < 96; index += 1) {
+          if (!res.write(chunk)) backpressured = true;
+        }
+        endStream = () => res.end();
+      },
+      port: 0,
+    });
+    const { port } = await pool.start();
+
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    socket.on("error", () => undefined);
+    await new Promise<void>((resolve) => socket.once("connect", resolve));
+    socket.write("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    socket.pause();
+    while (!backpressured) await new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+    const readDrainLog = captureDrainLog();
+    // Exact pool-drain.tla.ts trace: startDrain -> handler calls res.end() during grace while
+    // backpressured (writableEnded=true, writableFinished=false) -> terminal phase -> force close.
+    const drain = pool.stop({ graceMs: 120 });
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    endStream();
+    await drain;
+    const counts = readDrainLog();
+
+    expect(counts.http).toBe(1);
+    expect(counts.sseForced).toBe(1);
+    expect(counts.sseEnded).toBe(0);
+    expect(counts.httpForced).toBe(0);
+    expect(
+      (counts.completed ?? 0) +
+        (counts.clientClosed ?? 0) +
+        (counts.sseEnded ?? 0) +
+        (counts.sseForced ?? 0) +
+        (counts.httpForced ?? 0),
+    ).toBe(counts.http);
+    socket.destroy();
+    pool = null;
+  });
+
   it("is idempotent — a second stop() resolves instead of rejecting ERR_SERVER_NOT_RUNNING", async () => {
     pool = createPoolServer({ onRequest: () => undefined, port: 0 });
     await pool.start();

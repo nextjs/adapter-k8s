@@ -107,3 +107,43 @@ it("records the GKE cluster identity required by managed cache deployment", () =
     releaseName: "team-test",
   });
 });
+
+it("preserves optional managed-cache coordinates and pending marker when provided", () => {
+  const infra = JSON.parse(
+    generateInfrastructureJson({
+      projectId: VALID.projectId,
+      region: VALID.region,
+      hosts: VALID.hosts,
+      gcsBucket: VALID.bucket,
+      containerRegistry: VALID.registry,
+      releaseName: "team-test",
+      namespace: "fixtures",
+      gatewayName: "team-test-gateway",
+      routeExtensionName: "team-test-route-ext",
+      cacheProjectId: "cache-proj",
+      cacheRegion: "europe-west1",
+      cacheProvisioningPending: "true",
+    }),
+  );
+  expect(infra).toMatchObject({
+    cacheProjectId: "cache-proj",
+    cacheRegion: "europe-west1",
+    cacheProvisioningPending: "true",
+  });
+});
+
+it("rejects incomplete managed-cache identity in generateInfrastructureJson", () => {
+  expect(() =>
+    generateInfrastructureJson({
+      projectId: VALID.projectId,
+      region: VALID.region,
+      hosts: VALID.hosts,
+      gcsBucket: VALID.bucket,
+      containerRegistry: VALID.registry,
+      releaseName: "team-test",
+      gatewayName: "team-test-gateway",
+      routeExtensionName: "team-test-route-ext",
+      cacheRegion: "europe-west1",
+    }),
+  ).toThrow(/Incomplete managed-cache identity/);
+});

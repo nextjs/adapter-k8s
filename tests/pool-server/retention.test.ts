@@ -374,4 +374,90 @@ describe("retained build HTTP boundary", () => {
     expect(headers["x-upstream-hop"]).toBeUndefined();
     expect(headers["cache-control"]).toBe("no-store");
   });
+
+  it("discards previously cached state when a subsequent refresh fails, is malformed, or is tampered", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "retention-evict-"));
+    dirs.push(root);
+    const file = path.join(root, "index.json");
+    let now = 1_750_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const common = {
+      defaultPool: "default",
+      pools: ["default"],
+      gracePeriodSeconds: 300,
+      assets: [],
+      actions: [],
+      origin: "http://127.0.0.1:3000",
+      expiresAt: now + 60_000,
+    };
+    const builds: RetainedBuild[] = [
+      { ...common, buildId: "new", deploymentId: "new" },
+      {
+        ...common,
+        buildId: "old",
+        deploymentId: "old",
+        assets: ["/_next/static/immutable/chunks/old.js"],
+        actions: [action],
+      },
+    ];
+    await writeFile(file, JSON.stringify({ new: signRetention(builds, "test-secret") }));
+    const reader = createRetentionReader({ file, secret: "test-secret", buildId: "new" });
+    const assetUrl = new URL("http://local/_next/static/immutable/chunks/old.js");
+
+    expect((await reader(assetUrl, "GET"))?.buildId).toBe("old");
+
+    // Corrupt the file and advance past the 250ms cache TTL: stale cache MUST be evicted.
+    await writeFile(file, "{corrupt");
+    now += 300;
+    expect(await reader(assetUrl, "GET")).toBeUndefined();
+
+    // Restore valid state, verify recovery, then unlink the file and verify eviction.
+    await writeFile(file, JSON.stringify({ new: signRetention(builds, "test-secret") }));
+    now += 300;
+    expect((await reader(assetUrl, "GET"))?.buildId).toBe("old");
+
+    await rm(file);
+    now += 300;
+    expect(await reader(assetUrl, "GET")).toBeUndefined();
+  });
+
+  it("handles early client disconnect during proxyRetainedBuild cleanly without throwing", async () => {
+    let upstreamAborted = false;
+    const slowOrigin = await listen(
+      createServer((req) => {
+        req.on("close", () => {
+          upstreamAborted = true;
+        });
+      }),
+    );
+    let settled = false;
+    let proxyError: unknown;
+    const proxy = await listen(
+      createServer(async (req, res) => {
+        try {
+          await proxyRetainedBuild(req, res, slowOrigin, 5000);
+          settled = true;
+        } catch (err) {
+          proxyError = err;
+        }
+      }),
+    );
+    const proxyUrl = new URL(proxy);
+    const req = httpRequest({
+      hostname: proxyUrl.hostname,
+      port: Number(proxyUrl.port),
+      path: "/_next/static/immutable/chunks/old.js",
+      method: "GET",
+    });
+    req.on("error", () => {});
+    req.end();
+    await new Promise((r) => setTimeout(r, 30));
+    req.destroy();
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(proxyError).toBeUndefined();
+    expect(settled).toBe(true);
+    expect(upstreamAborted).toBe(true);
+  });
 });

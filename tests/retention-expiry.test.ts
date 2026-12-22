@@ -308,3 +308,111 @@ it("syncRetentionCleanupScaleTargets arms standby resourceNames post-cutover and
     spy.mockRestore();
   }
 });
+
+it("syncRetentionCleanupScaleTargets enforces monotonic (generation, phase) fencing against stale arms", async () => {
+  const { RETENTION_SCALE_FENCE_ANNOTATION, syncRetentionCleanupScaleTargets } =
+    await import("../src/cutover/retention-expiry.js");
+  const exec = await import("../src/cli/exec.js");
+  const spy = vi.spyOn(exec, "execCapture");
+  try {
+    let role: {
+      metadata: { resourceVersion: string; annotations?: Record<string, string> };
+      rules: Array<Record<string, unknown>>;
+    } = {
+      metadata: { resourceVersion: "1" },
+      rules: [
+        {
+          apiGroups: [""],
+          resources: ["configmaps"],
+          resourceNames: ["rel-adapter-state"],
+          verbs: ["get"],
+        },
+      ],
+    };
+    let patchCount = 0;
+    spy.mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "role") {
+        return { exitCode: 0, stdout: JSON.stringify(role), stderr: "" };
+      }
+      if (args[0] === "patch" && args[1] === "role") {
+        const patch = JSON.parse(args[args.indexOf("-p") + 1]!) as {
+          metadata?: { resourceVersion?: string; annotations?: Record<string, string> };
+          rules: Array<Record<string, unknown>>;
+        };
+        if (
+          patch.metadata?.resourceVersion &&
+          patch.metadata.resourceVersion !== role.metadata.resourceVersion
+        ) {
+          return { exitCode: 1, stdout: "", stderr: "Conflict" };
+        }
+        patchCount++;
+        role = {
+          metadata: {
+            resourceVersion: String(Number(role.metadata.resourceVersion) + 1),
+            annotations: {
+              ...role.metadata.annotations,
+              ...patch.metadata?.annotations,
+            },
+          },
+          rules: patch.rules,
+        };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    // 1. Deploy A->B (gen=1) arms standby A.
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: ["rel-web-a"],
+        fence: { generation: 1, phase: "arm" },
+      }),
+    ).toBe("patched");
+    expect(role.metadata.annotations?.[RETENTION_SCALE_FENCE_ANNOTATION]).toBe("1:arm");
+
+    // 2. Rollback B->A (at gen=1) revokes scale authority before touching traffic.
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: [],
+        fence: { generation: 1, phase: "revoke" },
+      }),
+    ).toBe("patched");
+    expect(role.metadata.annotations?.[RETENTION_SCALE_FENCE_ANNOTATION]).toBe("1:revoke");
+
+    // 3. Stale post-cutover arm at gen=1 (the retention-expiry.tla.ts counterexample) MUST be refused.
+    const patchesBeforeStale = patchCount;
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: ["rel-web-a"],
+        fence: { generation: 1, phase: "arm" },
+      }),
+    ).toBe("stale");
+    expect(patchCount).toBe(patchesBeforeStale);
+
+    // 4. Rollback commits gen=2 and arms standby B; a stale gen=1 revoke is refused.
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: ["rel-web-b"],
+        fence: { generation: 2, phase: "arm" },
+      }),
+    ).toBe("patched");
+    expect(
+      await syncRetentionCleanupScaleTargets({
+        releaseName: "rel",
+        namespace: "prod",
+        scaleTargets: [],
+        fence: { generation: 1, phase: "revoke" },
+      }),
+    ).toBe("stale");
+  } finally {
+    spy.mockRestore();
+  }
+});

@@ -721,4 +721,125 @@ describe("tenant-scoped Memorystore binding and ownership enforcement (CWE-862)"
         ),
     ).toBe(true);
   });
+
+  it.each([
+    ["timeout", { exitCode: 1, stdout: "", stderr: "ERROR: DEADLINE_EXCEEDED: timed out" }],
+    ["permission denied", { exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED: forbidden" }],
+    ["network failure", { exitCode: 1, stdout: "", stderr: "dial tcp: i/o timeout" }],
+    ["empty stdout on exit 0", { exitCode: 0, stdout: "   \n", stderr: "" }],
+    ["bare error without not-found", { exitCode: 1, stdout: "", stderr: "INTERNAL: 503" }],
+  ])(
+    "fails closed on transient scoped describe failure (%s) instead of creating a duplicate instance",
+    async (_label, describeResult) => {
+      vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
+        const joined = args.join(" ");
+        if (joined.includes("services enable")) return ok();
+        if (joined.includes("--format=value(state,host,port)")) return describeResult;
+        return ok();
+      });
+
+      await expect(provisionMemorystore(OPTS)).rejects.toThrow(
+        /Could not check existing Memorystore instance.*Refusing to create/i,
+      );
+      expect(
+        vi.mocked(exec.execCapture).mock.calls.some(([, args]) => args.includes("create")),
+      ).toBe(false);
+    },
+  );
+
+  it("fails closed on transient legacy describe failure after scoped NOT_FOUND (never creates duplicate)", async () => {
+    const scopedName = cacheInstanceName(TENANT_A.releaseName, TENANT_A);
+    const legacyName = cacheInstanceName(TENANT_A.releaseName);
+    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
+      const joined = args.join(" ");
+      if (joined.includes("services enable")) return ok();
+      if (joined.includes(`describe ${scopedName}`)) {
+        return { exitCode: 1, stdout: "", stderr: "NOT_FOUND: instance not found" };
+      }
+      if (joined.includes(`describe ${legacyName}`)) {
+        return { exitCode: 1, stdout: "", stderr: "DEADLINE_EXCEEDED: operation timed out" };
+      }
+      return ok();
+    });
+
+    await expect(
+      provisionMemorystore({
+        ...OPTS,
+        releaseName: TENANT_A.releaseName,
+        clusterName: TENANT_A.clusterName,
+        namespace: TENANT_A.namespace,
+      }),
+    ).rejects.toThrow(/Could not check legacy Memorystore instance.*Refusing to create/i);
+    expect(vi.mocked(exec.execCapture).mock.calls.some(([, args]) => args.includes("create"))).toBe(
+      false,
+    );
+  });
+
+  it("snapshots the claim before cloud delete and refuses to delete a concurrent replacement claim (409 Conflict)", async () => {
+    const ownerA = cacheOwnerFingerprint(TENANT_A);
+    const scopedName = cacheInstanceName(TENANT_A.releaseName, TENANT_A);
+    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+      const joined = args.join(" ");
+      if (cmd === "gcloud" && joined.includes(`describe ${scopedName}`)) {
+        return ok(JSON.stringify({ labels: { [CACHE_OWNER_LABEL_KEY]: ownerA } }));
+      }
+      if (cmd === "gcloud" && joined.includes(`delete ${scopedName}`)) {
+        return ok();
+      }
+      if (cmd === "kubectl" && args[0] === "get" && args[1] === "configmap") {
+        return ok(
+          JSON.stringify({
+            metadata: {
+              uid: "uid-original",
+              resourceVersion: "11",
+              labels: {
+                "app.kubernetes.io/name": TENANT_A.releaseName,
+                "app.kubernetes.io/component": "managed-cache-identity",
+                "adapter-k8s.dev/release": TENANT_A.releaseName,
+              },
+            },
+            data: { projectId: OPTS.projectId, region: OPTS.region },
+          }),
+        );
+      }
+      return ok();
+    });
+    vi.mocked(exec.execCaptureStdin).mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: "",
+      stderr: "Error from server (Conflict): UID precondition failed",
+    });
+
+    const result = await cleanupManagedCache({
+      releaseName: TENANT_A.releaseName,
+      namespace: TENANT_A.namespace,
+      deletion: buildDeleteMemorystoreCommand(
+        TENANT_A.releaseName,
+        OPTS.region,
+        OPTS.projectId,
+        scopedName,
+      ),
+      ownership: {
+        instanceName: scopedName,
+        region: OPTS.region,
+        projectId: OPTS.projectId,
+        expectedOwner: ownerA,
+      },
+    });
+
+    expect(result.status).toBe("identity-delete-failed");
+    const stdinCall = vi.mocked(exec.execCaptureStdin).mock.calls[0];
+    expect(stdinCall?.[1]).toEqual([
+      "delete",
+      "--raw",
+      `/api/v1/namespaces/${TENANT_A.namespace}/configmaps/${TENANT_A.releaseName}-cache-identity`,
+      "-f",
+      "-",
+    ]);
+    expect(JSON.parse(stdinCall?.[2] ?? "{}")).toEqual({
+      apiVersion: "v1",
+      kind: "DeleteOptions",
+      preconditions: { uid: "uid-original", resourceVersion: "11" },
+    });
+  });
 });

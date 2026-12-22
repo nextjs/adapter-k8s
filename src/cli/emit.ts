@@ -457,6 +457,545 @@ export function findSopsConfig(startDir: string): string | null {
  * compared against the prior file's decrypt output — both sides normalized by the same
  * serializer. A false mismatch merely costs one re-encryption, never correctness.
  */
+const SOPS_VOLATILE_TOP_KEYS = new Set(["lastmodified", "mac", "version"]);
+const SOPS_VOLATILE_RECIPIENT_KEYS = new Set(["enc", "created_at"]);
+const SOPS_KNOWN_PROVIDER_KEYS = new Set(["kms", "gcp_kms", "azure_kv", "hc_vault", "age", "pgp"]);
+const SOPS_POLICY_SCALAR_KEYS = new Set([
+  "shamir_threshold",
+  "encrypted_regex",
+  "unencrypted_regex",
+  "encrypted_suffix",
+  "unencrypted_suffix",
+  "encrypted_comment_regex",
+  "unencrypted_comment_regex",
+  "mac_only_encrypted",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stripYamlComment(raw: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote === '"') {
+      if (ch === "\\") {
+        i++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'" && raw[i + 1] === "'") {
+        i++;
+        continue;
+      }
+      if (ch === "'") quote = null;
+    } else {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]!))) {
+        return raw.slice(0, i).trimEnd();
+      }
+    }
+  }
+  return raw.trimEnd();
+}
+
+function splitYamlMappingLine(content: string): { key: string; rest: string } | null {
+  let i = 0;
+  let key: string;
+  if (content[0] === '"') {
+    i = 1;
+    let escaped = false;
+    while (i < content.length) {
+      const ch = content[i]!;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        break;
+      }
+      i++;
+    }
+    if (i >= content.length || content[i] !== '"') return null;
+    try {
+      key = JSON.parse(content.slice(0, i + 1)) as string;
+    } catch {
+      return null;
+    }
+    i++;
+    while (i < content.length && content[i] === " ") i++;
+    if (content[i] !== ":") return null;
+  } else if (content[0] === "'") {
+    i = 1;
+    let out = "";
+    while (i < content.length) {
+      if (content[i] === "'" && content[i + 1] === "'") {
+        out += "'";
+        i += 2;
+        continue;
+      }
+      if (content[i] === "'") break;
+      out += content[i]!;
+      i++;
+    }
+    if (i >= content.length || content[i] !== "'") return null;
+    key = out;
+    i++;
+    while (i < content.length && content[i] === " ") i++;
+    if (content[i] !== ":") return null;
+  } else {
+    let colonIdx = -1;
+    for (let j = 0; j < content.length; j++) {
+      if (content[j] === ":" && (j + 1 === content.length || /\s/.test(content[j + 1]!))) {
+        colonIdx = j;
+        break;
+      }
+    }
+    if (colonIdx <= 0) return null;
+    key = content.slice(0, colonIdx).trim();
+    if (!key || key.startsWith("&") || key.startsWith("*") || key.startsWith("!")) return null;
+    i = colonIdx;
+  }
+  const afterColon = content.slice(i + 1);
+  if (afterColon.length > 0 && !/^\s/.test(afterColon)) return null;
+  return { key, rest: stripYamlComment(afterColon.trim()) };
+}
+
+function parseYamlScalar(raw: string): { ok: true; value: unknown } | { ok: false } {
+  const s = stripYamlComment(raw).trim();
+  if (s === "" || s === "null" || s === "~" || s === "Null" || s === "NULL") {
+    return { ok: true, value: null };
+  }
+  if (s === "[]") return { ok: true, value: [] };
+  if (s === "{}") return { ok: true, value: {} };
+  // Reject YAML anchors, aliases, and explicit tags — fail closed to force re-encryption.
+  if (s.startsWith("&") || s.startsWith("*") || s.startsWith("!")) return { ok: false };
+  if (s === "true" || s === "True" || s === "TRUE") return { ok: true, value: true };
+  if (s === "false" || s === "False" || s === "FALSE") return { ok: true, value: false };
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) return { ok: true, value: Number(s) };
+  if (s.startsWith('"')) {
+    if (!s.endsWith('"') || s.length < 2) return { ok: false };
+    try {
+      return { ok: true, value: JSON.parse(s) };
+    } catch {
+      return { ok: false };
+    }
+  }
+  if (s.startsWith("'")) {
+    if (!s.endsWith("'") || s.length < 2) return { ok: false };
+    const inner = s.slice(1, -1);
+    let out = "";
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === "'") {
+        if (inner[i + 1] === "'") {
+          out += "'";
+          i++;
+          continue;
+        }
+        return { ok: false };
+      }
+      out += inner[i]!;
+    }
+    return { ok: true, value: out };
+  }
+  if (s.startsWith("[") || s.startsWith("{")) {
+    try {
+      return { ok: true, value: JSON.parse(s) };
+    } catch {
+      return { ok: false };
+    }
+  }
+  return { ok: true, value: s };
+}
+
+function isBlockScalarHeader(s: string): boolean {
+  return /^[|>](?:[+-]?[1-9]?|[1-9]?[+-]?)$/.test(s);
+}
+
+interface YamlCursor {
+  lines: string[];
+  idx: number;
+}
+
+function lineIndent(line: string): number {
+  let i = 0;
+  while (i < line.length && line[i] === " ") i++;
+  return i;
+}
+
+function skipBlankAndComments(cur: YamlCursor): void {
+  while (cur.idx < cur.lines.length) {
+    const line = cur.lines[cur.idx]!;
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) {
+      cur.idx++;
+      continue;
+    }
+    break;
+  }
+}
+
+function consumeBlockScalar(cur: YamlCursor, parentIndent: number): string {
+  const chunks: string[] = [];
+  let blockIndent: number | null = null;
+  while (cur.idx < cur.lines.length) {
+    const line = cur.lines[cur.idx]!;
+    if (line.trim() === "") {
+      chunks.push("");
+      cur.idx++;
+      continue;
+    }
+    const ind = lineIndent(line);
+    if (ind <= parentIndent) break;
+    if (blockIndent === null) blockIndent = ind;
+    if (ind < blockIndent) break;
+    chunks.push(line.slice(blockIndent));
+    cur.idx++;
+  }
+  return chunks.join("\n");
+}
+
+function parseYamlBlock(
+  cur: YamlCursor,
+  minIndent: number,
+): { ok: true; value: unknown } | { ok: false } {
+  skipBlankAndComments(cur);
+  if (cur.idx >= cur.lines.length) return { ok: true, value: null };
+  const firstLine = cur.lines[cur.idx]!;
+  if (firstLine.includes("\t") && /^\s*\t/.test(firstLine)) return { ok: false };
+  const indent = lineIndent(firstLine);
+  if (indent < minIndent) return { ok: true, value: null };
+  const trimmed = firstLine.slice(indent);
+  if (trimmed === "-" || trimmed.startsWith("- ")) {
+    return parseYamlSequence(cur, indent);
+  }
+  return parseYamlMapping(cur, indent);
+}
+
+function parseYamlSequence(
+  cur: YamlCursor,
+  seqIndent: number,
+): { ok: true; value: unknown[] } | { ok: false } {
+  const items: unknown[] = [];
+  while (cur.idx < cur.lines.length) {
+    skipBlankAndComments(cur);
+    if (cur.idx >= cur.lines.length) break;
+    const line = cur.lines[cur.idx]!;
+    if (/^\s*\t/.test(line)) return { ok: false };
+    const ind = lineIndent(line);
+    if (ind < seqIndent) break;
+    if (ind > seqIndent) return { ok: false };
+    const rest = line.slice(ind);
+    if (rest !== "-" && !rest.startsWith("- ")) break;
+    const afterDash = rest.slice(1);
+    const trimmedAfterDash = stripYamlComment(afterDash.trim());
+    cur.idx++;
+
+    if (trimmedAfterDash === "") {
+      const child = parseYamlBlock(cur, seqIndent + 1);
+      if (!child.ok) return child;
+      items.push(child.value);
+      continue;
+    }
+
+    if (isBlockScalarHeader(trimmedAfterDash)) {
+      items.push(consumeBlockScalar(cur, seqIndent));
+      continue;
+    }
+
+    // Inline mapping inside a sequence item: `- recipient: age1...\n  enc: ...`
+    const inlineLeadSpaces = afterDash.length - afterDash.trimStart().length;
+    const itemIndent = seqIndent + 1 + inlineLeadSpaces;
+    const mapEntry = splitYamlMappingLine(afterDash.trimStart());
+    if (mapEntry) {
+      if (mapEntry.key === "<<") return { ok: false };
+      const obj: Record<string, unknown> = {};
+      if (mapEntry.rest === "") {
+        const child = parseYamlBlock(cur, itemIndent + 1);
+        if (!child.ok) return child;
+        obj[mapEntry.key] = child.value;
+      } else if (isBlockScalarHeader(mapEntry.rest)) {
+        obj[mapEntry.key] = consumeBlockScalar(cur, itemIndent);
+      } else {
+        const scalar = parseYamlScalar(mapEntry.rest);
+        if (!scalar.ok) return scalar;
+        obj[mapEntry.key] = scalar.value;
+      }
+      // Continue reading sibling keys indented at `itemIndent`.
+      skipBlankAndComments(cur);
+      if (cur.idx < cur.lines.length && lineIndent(cur.lines[cur.idx]!) === itemIndent) {
+        const siblings = parseYamlMapping(cur, itemIndent);
+        if (!siblings.ok) return siblings;
+        Object.assign(obj, siblings.value);
+      }
+      items.push(obj);
+      continue;
+    }
+
+    const scalar = parseYamlScalar(trimmedAfterDash);
+    if (!scalar.ok) return scalar;
+    items.push(scalar.value);
+  }
+  return { ok: true, value: items };
+}
+
+function parseYamlMapping(
+  cur: YamlCursor,
+  mapIndent: number,
+): { ok: true; value: Record<string, unknown> } | { ok: false } {
+  const obj: Record<string, unknown> = {};
+  while (cur.idx < cur.lines.length) {
+    skipBlankAndComments(cur);
+    if (cur.idx >= cur.lines.length) break;
+    const line = cur.lines[cur.idx]!;
+    if (/^\s*\t/.test(line)) return { ok: false };
+    const ind = lineIndent(line);
+    if (ind < mapIndent) break;
+    if (ind > mapIndent) return { ok: false };
+    const content = line.slice(ind);
+    if (content === "-" || content.startsWith("- ")) break;
+    const entry = splitYamlMappingLine(content);
+    if (!entry || entry.key === "<<") return { ok: false };
+    cur.idx++;
+
+    if (entry.rest === "") {
+      skipBlankAndComments(cur);
+      if (cur.idx < cur.lines.length) {
+        const nextLine = cur.lines[cur.idx]!;
+        const nextInd = lineIndent(nextLine);
+        const nextTrimmed = nextLine.slice(nextInd);
+        // YAML allows block sequences at the SAME indent as their mapping key (e.g. `age:\n- recipient: ...`).
+        if (nextInd === mapIndent && (nextTrimmed === "-" || nextTrimmed.startsWith("- "))) {
+          const seq = parseYamlSequence(cur, mapIndent);
+          if (!seq.ok) return seq;
+          obj[entry.key] = seq.value;
+          continue;
+        }
+        if (nextInd > mapIndent) {
+          const child = parseYamlBlock(cur, nextInd);
+          if (!child.ok) return child;
+          obj[entry.key] = child.value;
+          continue;
+        }
+      }
+      obj[entry.key] = null;
+    } else if (isBlockScalarHeader(entry.rest)) {
+      obj[entry.key] = consumeBlockScalar(cur, mapIndent);
+    } else {
+      const scalar = parseYamlScalar(entry.rest);
+      if (!scalar.ok) return scalar;
+      obj[entry.key] = scalar.value;
+    }
+  }
+  return { ok: true, value: obj };
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  if (isPlainRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      const v = value[key];
+      if (v !== undefined) sorted[key] = canonicalizeJsonValue(v);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function canonicalizeRecipientList(raw: unknown): { ok: true; entries: unknown[] } | { ok: false } {
+  if (raw === null || raw === undefined) return { ok: true, entries: [] };
+  if (!Array.isArray(raw)) return { ok: false };
+  const serialized = new Set<string>();
+  const canonicalEntries: Array<{ key: string; value: unknown }> = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) return { ok: false };
+    const identity: Record<string, unknown> = {};
+    for (const k of Object.keys(item).sort()) {
+      if (SOPS_VOLATILE_RECIPIENT_KEYS.has(k)) continue;
+      const v = item[k];
+      if (v !== undefined && v !== null) {
+        identity[k] = canonicalizeJsonValue(v);
+      }
+    }
+    // A recipient entry carrying only volatile fields (`enc`/`created_at`) cannot prove identity.
+    if (Object.keys(identity).length === 0) return { ok: false };
+    const serializedKey = JSON.stringify(identity);
+    if (!serialized.has(serializedKey)) {
+      serialized.add(serializedKey);
+      canonicalEntries.push({ key: serializedKey, value: identity });
+    }
+  }
+  canonicalEntries.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { ok: true, entries: canonicalEntries.map((e) => e.value) };
+}
+
+function canonicalizeKeyGroup(
+  group: unknown,
+): { ok: true; value: Record<string, unknown>; count: number } | { ok: false } {
+  if (!isPlainRecord(group)) return { ok: false };
+  const providers: Record<string, unknown> = {};
+  let count = 0;
+  for (const key of Object.keys(group).sort()) {
+    const val = group[key];
+    if (val === null || val === undefined) continue;
+    if (SOPS_KNOWN_PROVIDER_KEYS.has(key) || Array.isArray(val)) {
+      const list = canonicalizeRecipientList(val);
+      if (!list.ok) return { ok: false };
+      if (list.entries.length > 0) {
+        providers[key] = list.entries;
+        count += list.entries.length;
+      }
+    } else {
+      // Preserve any unknown non-null group policy property rather than ignoring it.
+      providers[key] = canonicalizeJsonValue(val);
+    }
+  }
+  if (count === 0) return { ok: false };
+  return { ok: true, value: providers, count };
+}
+
+function parseSopsMetadataBlock(document: string): Record<string, unknown> | null {
+  const trimmed = document.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { sops?: unknown };
+      return isPlainRecord(parsed?.sops) ? parsed.sops : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const lines = document.replace(/\r\n/g, "\n").split("\n");
+  let docSeparators = 0;
+  let sopsLineIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^---\s*(?:#.*)?$/.test(line)) {
+      docSeparators++;
+      // Fail closed on multi-document YAML streams.
+      if (docSeparators > 1) return null;
+      continue;
+    }
+    if (/^sops:\s*(?:#.*)?$/.test(line)) {
+      // Fail closed if multiple top-level `sops:` blocks appear.
+      if (sopsLineIdx !== -1) return null;
+      sopsLineIdx = i;
+    }
+  }
+  if (sopsLineIdx === -1) return null;
+
+  const blockLines: string[] = [];
+  for (let i = sopsLineIdx + 1; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (/^\.\.\.\s*(?:#.*)?$/.test(line)) break;
+    if (line.trim() !== "" && !line.startsWith(" ") && !line.startsWith("#")) {
+      // Another column-0 key (or second document separator) ends the `sops:` block.
+      if (/^---\s*(?:#.*)?$/.test(line)) return null;
+      break;
+    }
+    blockLines.push(line);
+  }
+
+  const cur: YamlCursor = { lines: blockLines, idx: 0 };
+  const parsed = parseYamlBlock(cur, 1);
+  if (!parsed.ok || !isPlainRecord(parsed.value)) return null;
+  skipBlankAndComments(cur);
+  if (cur.idx < cur.lines.length) return null;
+  return parsed.value;
+}
+
+/**
+ * Extract a canonical fingerprint of the effective SOPS recipient & encryption-scope policy
+ * from an encrypted YAML (or JSON) document's `sops:` metadata block.
+ *
+ * Volatile per-encryption fields (`enc`, `created_at`, `mac`, `lastmodified`, `version`) are
+ * excluded while all recipient identities (`kms`, `gcp_kms`, `azure_kv`, `hc_vault`, `age`,
+ * `pgp`, `key_groups`, and any unknown provider lists) and policy directives (`shamir_threshold`,
+ * `encrypted_regex`, `unencrypted_regex`, `encrypted_suffix`, `unencrypted_suffix`, etc.) are
+ * canonicalized so reordering recipients preserves equality while adding, revoking, or modifying
+ * any recipient or policy produces a distinct fingerprint.
+ *
+ * Fails closed (`null`) if the `sops:` block is missing, malformed, ambiguous, or has zero
+ * recipients — callers must re-encrypt rather than reuse ciphertext when `null` is returned.
+ */
+export function extractSopsRecipientPolicy(document: string): string | null {
+  const sops = parseSopsMetadataBlock(document);
+  if (!sops) return null;
+
+  const providers: Record<string, unknown> = {};
+  const policyDirectives: Record<string, unknown> = {};
+  const extraMetadata: Record<string, unknown> = {};
+  let totalRecipients = 0;
+
+  for (const key of Object.keys(sops).sort()) {
+    if (SOPS_VOLATILE_TOP_KEYS.has(key)) continue;
+    const val = sops[key];
+    if (val === null || val === undefined) continue;
+
+    if (key === "key_groups") {
+      if (!Array.isArray(val)) return null;
+      if (val.length === 0) continue;
+      const canonicalGroups: Array<{ key: string; value: Record<string, unknown> }> = [];
+      for (const group of val) {
+        const parsedGroup = canonicalizeKeyGroup(group);
+        if (!parsedGroup.ok) return null;
+        totalRecipients += parsedGroup.count;
+        canonicalGroups.push({
+          key: JSON.stringify(parsedGroup.value),
+          value: parsedGroup.value,
+        });
+      }
+      canonicalGroups.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      policyDirectives.key_groups = canonicalGroups.map((g) => g.value);
+      continue;
+    }
+
+    if (SOPS_KNOWN_PROVIDER_KEYS.has(key)) {
+      const list = canonicalizeRecipientList(val);
+      if (!list.ok) return null;
+      if (list.entries.length > 0) {
+        providers[key] = list.entries;
+        totalRecipients += list.entries.length;
+      }
+      continue;
+    }
+
+    if (SOPS_POLICY_SCALAR_KEYS.has(key)) {
+      if (val !== "" && val !== false && val !== 0) {
+        policyDirectives[key] = canonicalizeJsonValue(val);
+      }
+      continue;
+    }
+
+    // Unknown top-level sops key: if it looks like a new provider array of recipient objects,
+    // canonicalize it as a provider list; otherwise preserve it verbatim so we never ignore it.
+    if (Array.isArray(val)) {
+      if (val.length === 0) continue;
+      const list = canonicalizeRecipientList(val);
+      if (list.ok) {
+        providers[key] = list.entries;
+        totalRecipients += list.entries.length;
+      } else {
+        extraMetadata[key] = canonicalizeJsonValue(val);
+      }
+    } else {
+      extraMetadata[key] = canonicalizeJsonValue(val);
+    }
+  }
+
+  if (totalRecipients === 0) return null;
+  return JSON.stringify({
+    providers,
+    policy: policyDirectives,
+    ...(Object.keys(extraMetadata).length > 0 ? { extra: extraMetadata } : {}),
+  });
+}
+
 export async function emitBundleSopsSecrets(opts: {
   bundleDir: string;
   /**
@@ -492,41 +1031,50 @@ export async function emitBundleSopsSecrets(opts: {
     const filenameOverrideArgs = useFilenameOverride ? ["--filename-override", logicalRelPath] : [];
     const priorBody = prior.get(outName);
     if (priorBody !== undefined) {
-      // Re-emit path: keep the prior encrypted file when its plaintext is unchanged, so
-      // a changed secrets/ file in the diff means the plaintext or recipients changed —
-      // never noise. sops re-serializes YAML on decrypt (indent, quoting), so decrypted
-      // output can NEVER be compared to our template plaintext textually; both sides must
-      // pass through sops's own serializer. Encrypt the candidate plaintext to a temp
-      // file, decrypt both, compare decrypt-to-decrypt. Prior-decrypt failure is not an
-      // error — it is the recipients-changed signal, answered by re-encrypting below.
+      // Re-emit path: keep the prior encrypted file ONLY when BOTH its decrypted plaintext
+      // AND its effective SOPS recipient/encryption policy match a fresh encryption under the
+      // current `.sops.yaml` rules. Comparing decrypt-to-decrypt alone is unsafe across recipient
+      // rotations (`A -> A+B` would drop B, and `A+B -> A` would leave revoked B able to decrypt).
+      // sops re-serializes YAML on decrypt (indent, quoting), so both sides pass through sops's
+      // own serializer. Any parse, decrypt, or policy mismatch fails closed by re-encrypting below.
       writeFileSync(outPath, priorBody, { mode: 0o600 });
-      const decPrior = await execCapture("sops", [...configArgs, "--decrypt", relPath], {
-        cwd: configDir,
-        timeoutMs: EXEC_TIMEOUTS.kubectl,
-      }).catch(() => null);
-      if (decPrior && decPrior.exitCode === 0) {
-        // Pass `--filename-override` when staging into a temp dir so the repo's
-        // creation_rules path_regex evaluates against the final logical secrets/<name>.sops.yaml.
+      const priorPolicy = extractSopsRecipientPolicy(priorBody);
+      const decPrior =
+        priorPolicy !== null
+          ? await execCapture("sops", [...configArgs, "--decrypt", relPath], {
+              cwd: configDir,
+              timeoutMs: EXEC_TIMEOUTS.kubectl,
+            }).catch(() => null)
+          : null;
+      if (priorPolicy !== null && decPrior && decPrior.exitCode === 0) {
+        // Always pass `--filename-override <logicalRelPath>` for the temp probe file so the
+        // repo's creation_rules path_regex evaluates against the real `secrets/<name>.sops.yaml`
+        // target path even when `logicalBundleDir === bundleDir`.
         const tmpName = `${fileName}.reemit-check.sops.yaml`;
         const tmpPath = path.join(secretsDir, tmpName);
         const tmpRel = path.relative(configDir, tmpPath);
+        const probeOverrideArgs = ["--filename-override", logicalRelPath];
         try {
           writeFileSync(tmpPath, plaintext, { mode: 0o600 });
           const encTmp = await execCapture(
             "sops",
-            [...configArgs, "--encrypt", ...filenameOverrideArgs, tmpRel],
+            [...configArgs, "--encrypt", ...probeOverrideArgs, tmpRel],
             {
               cwd: configDir,
               timeoutMs: EXEC_TIMEOUTS.kubectl,
             },
-          );
-          if (encTmp.exitCode === 0 && encTmp.stdout.includes("sops:")) {
+          ).catch(() => null);
+          const candidatePolicy =
+            encTmp && encTmp.exitCode === 0 && /^sops:/m.test(encTmp.stdout)
+              ? extractSopsRecipientPolicy(encTmp.stdout)
+              : null;
+          if (encTmp && candidatePolicy !== null && candidatePolicy === priorPolicy) {
             writeFileSync(tmpPath, encTmp.stdout, { mode: 0o600 });
             const decTmp = await execCapture("sops", [...configArgs, "--decrypt", tmpRel], {
               cwd: configDir,
               timeoutMs: EXEC_TIMEOUTS.kubectl,
-            });
-            if (decTmp.exitCode === 0 && decTmp.stdout === decPrior.stdout) {
+            }).catch(() => null);
+            if (decTmp && decTmp.exitCode === 0 && decTmp.stdout === decPrior.stdout) {
               written.push(`secrets/${outName}`);
               continue;
             }

@@ -83,11 +83,21 @@ async function cleanupStillCurrent(
 }
 
 async function armStandbyCleanup(
-  { releaseName, namespace }: Pick<CutoverInputs, "releaseName" | "namespace">,
+  { releaseName, namespace, state }: Pick<CutoverInputs, "releaseName" | "namespace" | "state">,
   scaleTargets: string[],
 ) {
-  const status = await syncRetentionCleanupScaleTargets({ releaseName, namespace, scaleTargets });
-  if (status !== "patched") {
+  const generation = (state?.generation ?? 0) + 1;
+  const status = await syncRetentionCleanupScaleTargets({
+    releaseName,
+    namespace,
+    scaleTargets,
+    fence: { generation, phase: "arm" },
+  });
+  if (status === "stale") {
+    console.warn(
+      "  ! Standby cleanup Role was superseded by a newer generation or rollback. Leaving unchanged.",
+    );
+  } else if (status !== "patched") {
     console.warn(
       "  ! Could not schedule expired standby cleanup. Standby replicas may remain running until the next deployment.",
     );
@@ -490,6 +500,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
   // E5 (7f). Park the rollback target at zero, or one standby replica for retention.
   await scaleDownPreviousBuild({
     stillCurrent,
+    expectedGeneration: (state?.generation ?? 0) + 1,
     releaseName,
     namespace,
     buildId,
@@ -538,7 +549,13 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     registry,
   } = inputs;
 
-  await protectRetentionBuild(releaseName, namespace, previousBuildId, poolNames);
+  await protectRetentionBuild(
+    releaseName,
+    namespace,
+    previousBuildId,
+    poolNames,
+    state.generation ?? 0,
+  );
   // 1. Scale up every pool's previous deployment — to at least the capacity the CURRENT
   // build is running (N26), never the old hardcoded 2. Done BEFORE any selector flip so
   // the target is already at size when traffic arrives.
@@ -911,6 +928,7 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     }
     await scaleDownCurrentBuild({
       stillCurrent,
+      expectedGeneration: (state.generation ?? 0) + 1,
       namespace,
       currentDeploys,
       replicas: retainCurrent ? 1 : 0,

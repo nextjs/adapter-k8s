@@ -85,7 +85,18 @@ export async function prepareRetention(
   ) {
     throw new Error("Refusing to replace an unowned retention index");
   }
-  const previousRecords = JSON.parse(previousIndex?.data?.["index.json"] ?? "{}");
+  let previousRecords: Record<string, { payload?: unknown; signature?: unknown }> = {};
+  if (typeof previousIndex?.data?.["index.json"] === "string") {
+    try {
+      const parsed: unknown = JSON.parse(previousIndex.data["index.json"]);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        previousRecords = parsed as Record<string, { payload?: unknown; signature?: unknown }>;
+      }
+    } catch {
+      /* Replace corrupt prior state with the newly verified inventories in prepare mode;
+       * resume mode rejects missing/invalid records below. */
+    }
+  }
   const index: Record<string, ReturnType<typeof signRetention>> = Object.create(null);
   for (const build of builds) {
     const object = await read("secret", internalSecretName(releaseName, build.buildId));
@@ -102,26 +113,50 @@ export async function prepareRetention(
     // While the candidate warms, the serving build must still reach its PREVIOUS
     // build. Preserve that receiver's verified record. The candidate's record selects
     // only the outgoing build, so after cutover this does not extend public history.
-    const prior = previousRecords[build.buildId];
-    if (build.buildId === outgoing && typeof prior?.payload === "string") {
+    const prior = Object.hasOwn(previousRecords, build.buildId)
+      ? previousRecords[build.buildId]
+      : undefined;
+    if (
+      build.buildId === outgoing &&
+      typeof prior?.payload === "string" &&
+      typeof prior.signature === "string"
+    ) {
       try {
         const priorBuilds = JSON.parse(prior.payload);
-        if (signRetention(priorBuilds, secret).signature === prior.signature)
-          index[build.buildId] = prior;
+        const verified = signRetention(priorBuilds, secret);
+        if (verified.payload === prior.payload && verified.signature === prior.signature)
+          index[build.buildId] = { payload: prior.payload, signature: prior.signature };
       } catch {
         /* Replace corrupt prior state with the newly verified inventories. */
       }
     }
     // The outgoing record may still describe its own predecessor. Preserve it
     // only if the original verification above succeeded, never blindly on retry.
-    if (mode === "resume" && build.buildId === outgoing && index[outgoing] !== prior)
+    if (
+      mode === "resume" &&
+      build.buildId === outgoing &&
+      (typeof prior?.payload !== "string" ||
+        typeof prior.signature !== "string" ||
+        index[outgoing]?.payload !== prior.payload ||
+        index[outgoing]?.signature !== prior.signature)
+    )
       throw new Error("Cannot resume promotion: outgoing retention index is missing or invalid");
   }
   // After selectors switch the original index is the recovery record. Never
   // republish the provisional hour on a retry or replace a concurrent promotion.
+  let provisionalDeadline = expiresAt;
   if (mode === "resume") {
-    const existing = previousRecords[incoming];
-    const deadline = existing?.payload && JSON.parse(existing.payload)?.[0]?.expiresAt;
+    const existing = Object.hasOwn(previousRecords, incoming)
+      ? previousRecords[incoming]
+      : undefined;
+    let deadline: unknown;
+    if (typeof existing?.payload === "string") {
+      try {
+        deadline = JSON.parse(existing.payload)?.[0]?.expiresAt;
+      } catch {
+        /* Rejected below as a mismatched retention index. */
+      }
+    }
     if (
       !Number.isSafeInteger(deadline) ||
       Object.keys(previousRecords).length !== 2 ||
@@ -129,14 +164,16 @@ export async function prepareRetention(
     ) {
       throw new Error("Cannot resume promotion: retention index no longer matches the build pair");
     }
+    const resumeDeadline = deadline as number;
     const expected = signRetention(
-      builds.map((build) => ({ ...build, expiresAt: deadline })),
+      builds.map((build) => ({ ...build, expiresAt: resumeDeadline })),
       secrets.get(incoming)!,
     );
-    if (expected.payload !== existing.payload || expected.signature !== existing.signature) {
+    if (expected.payload !== existing?.payload || expected.signature !== existing?.signature) {
       throw new Error("Cannot resume promotion: retention index changed during cutover");
     }
-    if (deadline <= Date.now()) return null;
+    if (resumeDeadline <= Date.now()) return null;
+    provisionalDeadline = resumeDeadline;
   }
   const json = mode === "resume" ? previousIndex.data["index.json"] : JSON.stringify(index);
   if (Buffer.byteLength(json) > RETENTION_MAX_BYTES)
@@ -184,7 +221,7 @@ export async function prepareRetention(
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
       if (result.exitCode !== 0) throw new Error("Could not verify retention index propagation");
-      const pods = JSON.parse(result.stdout).items;
+      const pods = JSON.parse(result.stdout).items ?? [];
       let checked = 0;
       let ready = true;
       for (const pod of pods) {
@@ -253,22 +290,50 @@ export async function prepareRetention(
           builds.map((build) => ({ ...build, expiresAt: finalExpiresAt })),
           secrets.get(incoming)!,
         );
-        current.data["index.json"] = JSON.stringify(index);
-        const updated = await execCaptureStdin(
-          "kubectl",
-          ["replace", "-f", "-"],
-          JSON.stringify(current),
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
-        );
-        if (updated.exitCode !== 0) throw new Error("Could not finalize retention deadline");
-        await waitForIndex(current.data["index.json"]);
-        await setRetentionExpiry(
-          releaseName,
-          namespace,
-          outgoing,
-          builds[1]!.pools,
-          finalExpiresAt,
-        );
+        const nextJson = JSON.stringify(index);
+        if (Buffer.byteLength(nextJson) > RETENTION_MAX_BYTES)
+          throw new Error("Combined retention index exceeds 800KB");
+        current.data["index.json"] = nextJson;
+        if (finalExpiresAt > provisionalDeadline) {
+          // Extending the deadline: arm the standby's later cleanup fence BEFORE
+          // publishing the later reader deadline so retention-cleanup can never scale
+          // the standby to 0 while readers still consider it live (even across a crash).
+          await setRetentionExpiry(
+            releaseName,
+            namespace,
+            outgoing,
+            builds[1]!.pools,
+            finalExpiresAt,
+          );
+          const updated = await execCaptureStdin(
+            "kubectl",
+            ["replace", "-f", "-"],
+            JSON.stringify(current),
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          if (updated.exitCode !== 0) throw new Error("Could not finalize retention deadline");
+          await waitForIndex(current.data["index.json"]);
+        } else {
+          // Shortening (or keeping) the deadline: publish and wait for every ready pod
+          // (plus reader cache TTL) to observe the earlier index deadline BEFORE lowering
+          // the standby's cleanup fence, so a failure mid-flight can never leave readers
+          // honoring the longer provisional deadline after the standby is scaled to 0.
+          const updated = await execCaptureStdin(
+            "kubectl",
+            ["replace", "-f", "-"],
+            JSON.stringify(current),
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          if (updated.exitCode !== 0) throw new Error("Could not finalize retention deadline");
+          await waitForIndex(current.data["index.json"]);
+          await setRetentionExpiry(
+            releaseName,
+            namespace,
+            outgoing,
+            builds[1]!.pools,
+            finalExpiresAt,
+          );
+        }
         console.log(
           `  → Retained build serving deadline: ${new Date(finalExpiresAt).toISOString()}`,
         );

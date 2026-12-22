@@ -149,7 +149,7 @@ if previous then
     return -1
   end
 end
-${entryEpochScript(3, 8)}
+${entryEpochScript(3, 8, "storedTimestamp")}
 local stamped = '{"timestamp":' .. storedTimestamp .. epochField .. string.sub(payload, string.len(marker) + 1)
 redis.call('HSET', KEYS[2], ARGV[6], ARGV[7])
 redis.call('EXPIRE', KEYS[2], ${DURABLE_TTL_SECONDS})

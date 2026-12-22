@@ -33,6 +33,15 @@ export const TAG_MANIFEST_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
  */
 export const TAG_MANIFEST_EPOCH_FIELD = "\u001fadapter-k8s-epoch";
 
+/**
+ * Monotonic high-water server timestamp (ms) persisted on the tag manifest hash (caught by
+ * `tests/model-check/valkey-coherence.tla.ts`). Advanced on both entry writes (`entryEpochScript`)
+ * and tag invalidations (`UPDATE_TAGS_SCRIPT`) so a backward NTP/failover clock step on Valkey
+ * cannot stamp a hard invalidation on a previously-uninvalidated tag below an already-stored
+ * entry's timestamp and silently lose the invalidation.
+ */
+export const TAG_MANIFEST_CLOCK_FIELD = "\u001fadapter-k8s-clock";
+
 // Valkey serializes scripts, but two consecutive scripts regularly see the same millisecond.
 // A release-scoped writer snapshots the shared epoch inside the body write. Keep independent
 // epochs on the stale and expired watermarks so a later profile cannot revive an old hard event.
@@ -61,7 +70,7 @@ export function renderEpochArgs(tagsKey: string): string[] {
   return [snapshot.epoch ?? "unknown"];
 }
 
-export function entryEpochScript(key: number, expectedArg: number): string {
+export function entryEpochScript(key: number, expectedArg: number, tsVar = "now"): string {
   return `
 local epochField = ''
 if KEYS[${key}] then
@@ -70,6 +79,13 @@ if KEYS[${key}] then
   -- An event that landed after the request started may predate the SET by many
   -- milliseconds. Reject it atomically, before any writes, even for an unrelated tag.
   if ARGV[${expectedArg}] and ARGV[${expectedArg}] ~= epoch then return -1 end
+  local prevClock = tonumber(redis.call('HGET', KEYS[${key}], '${TAG_MANIFEST_CLOCK_FIELD}')) or 0
+  if ${tsVar} > prevClock then
+    redis.call('HSET', KEYS[${key}], '${TAG_MANIFEST_CLOCK_FIELD}', tostring(${tsVar}))
+    if redis.call('TTL', KEYS[${key}]) == -1 then
+      redis.call('EXPIRE', KEYS[${key}], ${TAG_MANIFEST_TTL_SECONDS})
+    end
+  end
   epochField = ',"tagEpoch":' .. epoch
 end
 `;
@@ -123,12 +139,13 @@ export function maxTagLength(tag: string): number {
  */
 const MAX_MANIFEST_TAGS_PER_CALL = 256;
 
-/** Only store tags that can also be invalidated. The epoch field belongs to the adapter. */
+/** Only store tags that can also be invalidated. The reserved control fields belong to the adapter. */
 export function isManifestTag(tag: unknown): tag is string {
   return (
     typeof tag === "string" &&
     tag.length > 0 &&
     tag !== TAG_MANIFEST_EPOCH_FIELD &&
+    tag !== TAG_MANIFEST_CLOCK_FIELD &&
     tag.length <= maxTagLength(tag)
   );
 }
@@ -222,6 +239,9 @@ local now = t[1] * 1000 + math.floor(t[2] / 1000)
 -- unbounded manifest inside the request path. It shares this script's atomic boundary: a reader
 -- can observe either the old fields+epoch or the new fields+epoch, never a torn update.
 local epoch = redis.call('HINCRBY', KEYS[1], '${TAG_MANIFEST_EPOCH_FIELD}', 1)
+local manifestClock = tonumber(redis.call('HGET', KEYS[1], '${TAG_MANIFEST_CLOCK_FIELD}')) or 0
+local maxEffNow = now
+if manifestClock > maxEffNow then maxEffNow = manifestClock end
 local clamped = 0
 local i = 1
 while i <= pairCount do
@@ -240,10 +260,11 @@ while i <= pairCount do
       end
     end
     -- Monotonic effective server clock: if Valkey's wall clock stepped backward (NTP step or
-    -- failover to a lagging replica), anchor the new event at max(now, curAt) rather than
-    -- silently dropping the invalidation.
-    local effNow = now
+    -- failover to a lagging replica), anchor the new event at max(now, manifestClock, curAt)
+    -- rather than silently dropping the invalidation against previously-stored entries.
+    local effNow = maxEffNow
     if curAt > effNow then effNow = curAt end
+    if effNow > maxEffNow then maxEffNow = effNow end
     -- N78: rebase EVERY client-computed watermark onto the Valkey server clock by shifting it by
     -- the client's offset from that clock. 'at' is the event's client timestamp, and both
     -- computeTagUpdate shapes are anchored to it (hard: expired == at; profiled: stale == at and
@@ -282,6 +303,9 @@ while i <= pairCount do
   end
   redis.call('HSET', KEYS[1], field, incoming)
   i = i + 2
+end
+if maxEffNow > manifestClock then
+  redis.call('HSET', KEYS[1], '${TAG_MANIFEST_CLOCK_FIELD}', tostring(maxEffNow))
 end
 -- M11: bound the manifest's own lifetime, refreshed on each write (entry keys are TTL-bounded;
 -- the manifest must be too, or every deploy leaks a build-namespaced hash forever).

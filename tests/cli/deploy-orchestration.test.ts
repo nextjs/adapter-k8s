@@ -2219,13 +2219,39 @@ describe("runDeploy — guards and teardown", () => {
     vi.mocked(execCapture).mockImplementation((async (cmd: string, args: string[]) => {
       if (
         cmd === "kubectl" &&
-        args[0] === "delete" &&
+        args[0] === "get" &&
         args[1] === "configmap" &&
         args[2] === "rel-cache-identity"
       ) {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            metadata: {
+              uid: "claim-uid-1",
+              resourceVersion: "42",
+              labels: {
+                "app.kubernetes.io/name": RELEASE,
+                "app.kubernetes.io/component": "managed-cache-identity",
+                "adapter-k8s.dev/release": RELEASE,
+              },
+            },
+            data: { projectId: "my-project", region: "europe-west1" },
+          }),
+          stderr: "",
+        };
       }
       return cluster(cmd, args);
+    }) as never);
+    vi.mocked(execCaptureStdin).mockImplementation((async (cmd: string, args: string[]) => {
+      if (
+        cmd === "kubectl" &&
+        args[0] === "delete" &&
+        args[1] === "--raw" &&
+        args[2] === "/api/v1/namespaces/default/configmaps/rel-cache-identity"
+      ) {
+        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
     }) as never);
 
     await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
@@ -3322,7 +3348,10 @@ describe("runDeploy — N66: the outgoing Deployment pod template is never re-re
       .mock.calls.filter(
         ([, args]) => args.includes("rel-ssr-buildm") && args.includes("deployment"),
       );
-    expect(deploymentCalls).toHaveLength(2);
+    // Pre-Helm read + keep metadata patch, plus post-cutover rollback-fence reads in E5.
+    expect(deploymentCalls.some(([, args]) => args[0] === "get")).toBe(true);
+    expect(deploymentCalls.some(([, args]) => args[0] === "patch")).toBe(true);
+    expect(deploymentCalls.length).toBeGreaterThanOrEqual(2);
     for (const [, args] of deploymentCalls) {
       expect(args.slice(args.indexOf("-n"), args.indexOf("-n") + 2)).toEqual(["-n", "tenant-apps"]);
     }

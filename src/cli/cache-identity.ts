@@ -1,3 +1,4 @@
+import { isAlreadyGoneError } from "./deletion-outcome.js";
 import { EXEC_TIMEOUTS, execCapture, execCaptureStdin } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import {
@@ -12,6 +13,10 @@ export const MANAGED_CACHE_IDENTITY_COMPONENT = "managed-cache-identity";
 export interface ManagedCacheIdentity {
   projectId: string;
   region: string;
+  /** Kubernetes object UID, populated when read from the API server. */
+  uid?: string;
+  /** Kubernetes resourceVersion, populated when read from the API server. */
+  resourceVersion?: string;
 }
 
 export function managedCacheIdentityName(releaseName: string): string {
@@ -49,7 +54,11 @@ export async function readManagedCacheIdentity(
   if (!result.stdout.trim()) return null;
 
   let object: {
-    metadata?: { labels?: Record<string, unknown> };
+    metadata?: {
+      labels?: Record<string, unknown>;
+      uid?: unknown;
+      resourceVersion?: unknown;
+    };
     data?: Record<string, unknown>;
   };
   try {
@@ -76,7 +85,21 @@ export async function readManagedCacheIdentity(
   if (typeof projectId !== "string" || typeof region !== "string") {
     throw new Error(`Managed-cache identity ConfigMap ${name} has incomplete coordinates.`);
   }
-  const identity = { projectId, region };
+  const uid =
+    typeof object.metadata?.uid === "string" && object.metadata.uid.length > 0
+      ? object.metadata.uid
+      : undefined;
+  const resourceVersion =
+    typeof object.metadata?.resourceVersion === "string" &&
+    object.metadata.resourceVersion.length > 0
+      ? object.metadata.resourceVersion
+      : undefined;
+  const identity: ManagedCacheIdentity = {
+    projectId,
+    region,
+    ...(uid ? { uid } : {}),
+    ...(resourceVersion ? { resourceVersion } : {}),
+  };
   validateIdentity(identity);
   return identity;
 }
@@ -174,15 +197,100 @@ export async function claimManagedCacheIdentity(
   assertSameIdentity(name, raced, expected);
 }
 
-export function deleteManagedCacheIdentityArgs(releaseName: string, namespace: string): string[] {
-  assertSafeReleaseName(releaseName);
+export function deleteManagedCacheIdentityRawArgs(
+  releaseName: string,
+  namespace: string,
+): string[] {
+  const name = managedCacheIdentityName(releaseName);
   assertSafeNamespace(namespace);
-  return [
-    "delete",
-    "configmap",
-    managedCacheIdentityName(releaseName),
-    "-n",
-    namespace,
-    "--ignore-not-found",
-  ];
+  return ["delete", "--raw", `/api/v1/namespaces/${namespace}/configmaps/${name}`, "-f", "-"];
+}
+
+export type DeleteManagedCacheIdentityResult =
+  | { ok: true; alreadyAbsent: boolean }
+  | { ok: false; detail: string };
+
+/**
+ * Delete the managed-cache coordination ConfigMap with Kubernetes UID/resourceVersion
+ * preconditions so a stale teardown can never delete a replacement claim created concurrently.
+ *
+ * When `snapshot` is provided (e.g., captured before a slow cloud deletion), deletion targets
+ * strictly that observed object; `snapshot: null` means no claim existed when teardown started,
+ * so a claim created concurrently afterward is left untouched.
+ */
+export async function deleteManagedCacheIdentity(options: {
+  releaseName: string;
+  namespace: string;
+  expected: { projectId: string; region: string };
+  snapshot?: ManagedCacheIdentity | null;
+}): Promise<DeleteManagedCacheIdentityResult> {
+  const name = managedCacheIdentityName(options.releaseName);
+  assertSafeNamespace(options.namespace);
+  validateIdentity(options.expected);
+
+  let target: ManagedCacheIdentity | null;
+  if (options.snapshot !== undefined) {
+    target = options.snapshot;
+  } else {
+    try {
+      target = await readManagedCacheIdentity(options.releaseName, options.namespace);
+    } catch (error) {
+      return {
+        ok: false,
+        detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
+      };
+    }
+  }
+
+  if (target === null) {
+    return { ok: true, alreadyAbsent: true };
+  }
+
+  if (
+    target.projectId !== options.expected.projectId ||
+    target.region !== options.expected.region
+  ) {
+    return {
+      ok: false,
+      detail:
+        `Managed-cache identity ConfigMap ${name} claims ${target.projectId}/${target.region}, ` +
+        `not ${options.expected.projectId}/${options.expected.region}; refusing to delete a ` +
+        `replacement claim.`,
+    };
+  }
+
+  if (!target.uid && !target.resourceVersion) {
+    return {
+      ok: false,
+      detail:
+        `Managed-cache identity ConfigMap ${name} returned no uid or resourceVersion; refusing ` +
+        `unguarded deletion without a Kubernetes precondition.`,
+    };
+  }
+
+  const preconditions: { uid?: string; resourceVersion?: string } = {};
+  if (target.uid) preconditions.uid = target.uid;
+  if (target.resourceVersion) preconditions.resourceVersion = target.resourceVersion;
+  const deleteOptions = JSON.stringify({
+    apiVersion: "v1",
+    kind: "DeleteOptions",
+    preconditions,
+  });
+
+  const result = await execCaptureStdin(
+    "kubectl",
+    deleteManagedCacheIdentityRawArgs(options.releaseName, options.namespace),
+    deleteOptions,
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  );
+  if (result.exitCode === 0) {
+    return { ok: true, alreadyAbsent: false };
+  }
+  if (isAlreadyGoneError(result.stderr)) {
+    return { ok: true, alreadyAbsent: true };
+  }
+  return {
+    ok: false,
+    detail: sanitizeForTerminal(result.stderr.trim()) || `kubectl exited ${result.exitCode}`,
+  };
 }

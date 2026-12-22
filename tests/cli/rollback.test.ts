@@ -2737,6 +2737,7 @@ describe("revertRoutingServiceToBuild — failed rollout restores the edge", () 
     priorNodeArchitecture?: "arm64" | null;
   }) {
     let patches = 0;
+    let rollouts = 0;
     vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
       const j = args.join(" ");
       if (j.includes("get deployment") && args.includes("json")) {
@@ -2772,7 +2773,8 @@ describe("revertRoutingServiceToBuild — failed rollout restores the edge", () 
         };
       }
       if (args[0] === "rollout") {
-        return opts.rolloutFails
+        rollouts++;
+        return opts.rolloutFails && rollouts === 1
           ? { exitCode: 1, stdout: "", stderr: "timed out waiting for the condition" }
           : { exitCode: 0, stdout: "successfully rolled out", stderr: "" };
       }

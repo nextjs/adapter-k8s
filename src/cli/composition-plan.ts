@@ -67,12 +67,12 @@ export interface CompositionPlanDescription {
 }
 
 interface KubernetesObject {
-  metadata?: { generation?: number };
+  metadata?: { generation?: number; namespace?: string };
   spec?: Record<string, unknown>;
   status?: Record<string, unknown>;
 }
 
-interface ReadinessEvaluation {
+export interface ReadinessEvaluation {
   ready: boolean;
   final: boolean;
   message: string;
@@ -312,9 +312,12 @@ async function establishClusterAccess(plan: CompositionPlan): Promise<void> {
   }
 }
 
-async function rawKubernetes(pathname: string): Promise<unknown> {
+async function rawKubernetes(
+  pathname: string,
+  timeoutMs: number = EXEC_TIMEOUTS.kubectl,
+): Promise<unknown> {
   const result = await execCapture("kubectl", ["get", "--raw", pathname], {
-    timeoutMs: EXEC_TIMEOUTS.kubectl,
+    timeoutMs,
   });
   if (result.exitCode !== 0) {
     throw new Error(
@@ -328,13 +331,20 @@ async function rawKubernetes(pathname: string): Promise<unknown> {
 function apiRoot(apiVersion: string): string {
   if (apiVersion === "v1") return "/api/v1";
   const slash = apiVersion.lastIndexOf("/");
+  if (slash <= 0 || slash === apiVersion.length - 1) {
+    throw new Error(`Invalid Kubernetes apiVersion ${JSON.stringify(apiVersion)}`);
+  }
   return `/apis/${apiVersion.slice(0, slash)}/${apiVersion.slice(slash + 1)}`;
 }
 
-function objectPath(ref: KubernetesObjectRef): string {
+export function kubernetesObjectPath(ref: KubernetesObjectRef): string {
   const root = apiRoot(ref.apiVersion);
   const namespace = ref.namespace ? `/namespaces/${encodeURIComponent(ref.namespace)}` : "";
-  return `${root}${namespace}/${ref.resource}/${encodeURIComponent(ref.name)}`;
+  return `${root}${namespace}/${encodeURIComponent(ref.resource)}/${encodeURIComponent(ref.name)}`;
+}
+
+function objectPath(ref: KubernetesObjectRef): string {
+  return kubernetesObjectPath(ref);
 }
 
 async function verifyClusterIdentity(
@@ -541,6 +551,27 @@ function records(value: unknown): Array<Record<string, unknown>> {
     : [];
 }
 
+function canonicalParentRefKey(entry: Record<string, unknown>, defaultNamespace: string): string {
+  const raw = entry.parentRef;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return "<missing-parentRef>";
+  }
+  const ref = raw as Record<string, unknown>;
+  // Gateway API defaults: omitted group -> gateway.networking.k8s.io, omitted kind -> Gateway,
+  // omitted namespace -> the Route's own namespace. Explicit empty string group ("") is preserved
+  // as the Kubernetes core API group so core Services remain distinct from Gateways.
+  const group = typeof ref.group === "string" ? ref.group : "gateway.networking.k8s.io";
+  const kind = typeof ref.kind === "string" && ref.kind.length > 0 ? ref.kind : "Gateway";
+  const namespace =
+    typeof ref.namespace === "string" && ref.namespace.length > 0
+      ? ref.namespace
+      : defaultNamespace;
+  const name = typeof ref.name === "string" ? ref.name : "";
+  const sectionName = typeof ref.sectionName === "string" ? ref.sectionName : "";
+  const port = typeof ref.port === "number" && Number.isFinite(ref.port) ? ref.port : null;
+  return JSON.stringify([group, kind, namespace, name, sectionName, port]);
+}
+
 function conditionStatus(
   object: KubernetesObject,
   readiness: Extract<RoutingReadiness, { kind: "kubernetes-condition" }>,
@@ -560,14 +591,25 @@ function conditionStatus(
         : parents;
       // A parentRef naming a nonexistent Gateway produces NO status.parents entry, so
       // without a floor the remaining parents would satisfy the check and readiness
-      // would pass wrongly. Fail non-final until every expected parent has reported.
+      // would pass wrongly. Deduplicate by canonical parentRef identity so multiple
+      // controllers reporting the SAME parent cannot satisfy minimumCount when another
+      // expected parent is missing.
       const minimumCount = readiness.conditionsAt.minimumCount;
-      if (minimumCount !== undefined && owners.length < minimumCount) {
-        return {
-          ready: false,
-          final: false,
-          message: `${owners.length}/${minimumCount} parents have reported status (a parentRef may name a nonexistent Gateway)`,
-        };
+      if (minimumCount !== undefined) {
+        const defaultNamespace =
+          (typeof object.metadata?.namespace === "string" && object.metadata.namespace) ||
+          readiness.object.namespace ||
+          "";
+        const distinctParents = new Set(
+          owners.map((entry) => canonicalParentRefKey(entry, defaultNamespace)),
+        );
+        if (distinctParents.size < minimumCount) {
+          return {
+            ready: false,
+            final: false,
+            message: `${distinctParents.size}/${minimumCount} parents have reported status (a parentRef may name a nonexistent Gateway)`,
+          };
+        }
       }
       break;
     }
@@ -622,14 +664,16 @@ function conditionStatus(
   };
 }
 
-async function evaluateKubernetesReadiness(
+export async function evaluateKubernetesReadiness(
   readiness: Exclude<RoutingReadiness, { kind: "gcp-traffic-extension" }>,
+  timeoutMs: number = EXEC_TIMEOUTS.kubectl,
 ): Promise<ReadinessEvaluation> {
   if (readiness.kind === "kubernetes-service-endpoints") {
     const root = apiRoot("discovery.k8s.io/v1");
     const selector = encodeURIComponent(`kubernetes.io/service-name=${readiness.service.name}`);
     const response = (await rawKubernetes(
       `${root}/namespaces/${encodeURIComponent(readiness.service.namespace)}/endpointslices?labelSelector=${selector}`,
+      timeoutMs,
     )) as {
       items?: Array<{
         endpoints?: Array<{ conditions?: { ready?: unknown; terminating?: unknown } }>;
@@ -650,7 +694,7 @@ async function evaluateKubernetesReadiness(
     };
   }
 
-  const object = (await rawKubernetes(objectPath(readiness.object))) as KubernetesObject;
+  const object = (await rawKubernetes(objectPath(readiness.object), timeoutMs)) as KubernetesObject;
   if (readiness.kind === "kubernetes-condition") {
     return conditionStatus(object, readiness);
   }
@@ -678,18 +722,50 @@ async function evaluateKubernetesReadiness(
   const desired = typeof object.spec?.replicas === "number" ? Math.max(1, object.spec.replicas) : 1;
   const available =
     typeof object.status?.availableReplicas === "number" ? object.status.availableReplicas : 0;
+  // During a rollout, old pods can satisfy `availableReplicas >= desired` before the new revision
+  // has rolled out. Mirror `kubectl rollout status`: require observedGeneration >= generation,
+  // updatedReplicas >= desired, no old replicas remaining (`status.replicas <= updatedReplicas`),
+  // availableReplicas >= updatedReplicas, and zero unavailableReplicas.
+  const updated =
+    typeof object.status?.updatedReplicas === "number" ? object.status.updatedReplicas : 0;
+  const totalReplicas =
+    typeof object.status?.replicas === "number" ? object.status.replicas : undefined;
+  const unavailable =
+    typeof object.status?.unavailableReplicas === "number" ? object.status.unavailableReplicas : 0;
   const current =
     typeof observed === "number" && generation !== undefined && observed >= generation;
+  const oldReplicasRemaining = totalReplicas !== undefined && totalReplicas > updated;
+  const ready =
+    current &&
+    updated >= desired &&
+    !oldReplicasRemaining &&
+    available >= updated &&
+    unavailable <= 0;
+  const reasons: string[] = [];
+  if (!current) reasons.push("controller status is stale");
+  if (updated < desired) reasons.push(`${updated}/${desired} updated replicas`);
+  if (oldReplicasRemaining) {
+    reasons.push(`${totalReplicas - updated} old replicas pending termination`);
+  }
+  if (unavailable > 0) reasons.push(`${unavailable} unavailable replicas`);
   return {
-    ready: current && available >= desired,
+    ready,
     final: false,
-    message: `${available}/${desired} available replicas${current ? "" : "; controller status is stale"}`,
+    message: `${available}/${desired} available replicas${reasons.length > 0 ? `; ${reasons.join("; ")}` : ""}`,
   };
 }
 
 async function evaluateGcpTrafficExtension(
   readiness: Extract<RoutingReadiness, { kind: "gcp-traffic-extension" }>,
+  timeoutMs: number = EXEC_TIMEOUTS.kubectl,
 ): Promise<ReadinessEvaluation> {
+  const callDeadline = Date.now() + timeoutMs;
+  const stepTimeout = (): number | null => {
+    const remaining = callDeadline - Date.now();
+    return remaining > 0 ? Math.min(EXEC_TIMEOUTS.kubectl, remaining) : null;
+  };
+  const t1 = stepTimeout();
+  if (t1 === null) return { ready: false, final: false, message: "readiness check timed out" };
   const extension = await execCapture(
     "gcloud",
     [
@@ -702,7 +778,7 @@ async function evaluateGcpTrafficExtension(
       readiness.projectId,
       "--format=json",
     ],
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    { timeoutMs: t1 },
   );
   if (extension.exitCode !== 0) {
     return {
@@ -719,6 +795,8 @@ async function evaluateGcpTrafficExtension(
       .filter((entry): entry is string => typeof entry === "string")
       .map((entry) => entry.split("/").pop()!),
   );
+  const t2 = stepTimeout();
+  if (t2 === null) return { ready: false, final: false, message: "readiness check timed out" };
   const address = await execCapture(
     "gcloud",
     [
@@ -731,10 +809,12 @@ async function evaluateGcpTrafficExtension(
       readiness.projectId,
       "--format=value(address)",
     ],
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    { timeoutMs: t2 },
   );
   const ip = address.exitCode === 0 ? address.stdout.trim() : "";
   if (!ip) return { ready: false, final: false, message: "release address is not ready" };
+  const t3 = stepTimeout();
+  if (t3 === null) return { ready: false, final: false, message: "readiness check timed out" };
   const rules = await execCapture(
     "gcloud",
     [
@@ -747,7 +827,7 @@ async function evaluateGcpTrafficExtension(
       `IPAddress=${ip}`,
       "--format=value(name)",
     ],
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    { timeoutMs: t3 },
   );
   if (rules.exitCode !== 0) {
     return {
@@ -1061,36 +1141,48 @@ export async function waitForCompositionPlanReadiness(
   plan: CompositionPlan,
   options: { pollIntervalMs?: number } = {},
 ): Promise<void> {
-  const pollIntervalMs = options.pollIntervalMs ?? 2_000;
+  const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 2_000);
   for (const readiness of compositionPlanReadiness(plan)) {
-    const deadline = Date.now() + timeoutSeconds(readiness) * 1_000;
+    const budgetSeconds = timeoutSeconds(readiness);
+    const deadline = Date.now() + budgetSeconds * 1_000;
     let last = "not reported";
     let ready = false;
-    while (!ready && Date.now() <= deadline) {
+    while (!ready && Date.now() < deadline) {
+      const remainingBeforePoll = deadline - Date.now();
+      if (remainingBeforePoll <= 0) break;
+      const pollTimeoutMs = Math.min(EXEC_TIMEOUTS.kubectl, remainingBeforePoll);
       let result: ReadinessEvaluation | null = null;
       try {
         result =
           readiness.kind === "gcp-traffic-extension"
-            ? await evaluateGcpTrafficExtension(readiness)
-            : await evaluateKubernetesReadiness(readiness);
+            ? await evaluateGcpTrafficExtension(readiness, pollTimeoutMs)
+            : await evaluateKubernetesReadiness(readiness, pollTimeoutMs);
         last = result.message;
       } catch (error) {
         last = sanitizeForTerminal(error instanceof Error ? error.message : String(error));
+      }
+      // Enforce deadline after the poll completes too: a slow call that returns ready
+      // past the deadline must not be accepted as within the readiness budget.
+      if (Date.now() > deadline) {
+        break;
       }
       if (result?.ready) {
         ready = true;
         break;
       }
       if (result?.final) throw new Error(`${readinessLabel(readiness)} failed: ${last}`);
-      if (Date.now() > deadline) {
+      const remainingAfterPoll = deadline - Date.now();
+      if (remainingAfterPoll <= 0) {
         break;
       }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(pollIntervalMs, remainingAfterPoll)),
+      );
     }
     if (!ready) {
       throw new Error(
         `${readinessLabel(readiness)} did not become ready within ` +
-          `${timeoutSeconds(readiness)}s (${last}).`,
+          `${budgetSeconds}s (${last}).`,
       );
     }
   }

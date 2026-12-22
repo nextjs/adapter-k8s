@@ -1,5 +1,6 @@
 import { it, expect, vi } from "vitest";
 import { snapshotRevertSelectors } from "../../src/cutover/traffic.js";
+import { unfinishedWarmup } from "../../src/cutover/service-selector.js";
 import { execCapture } from "../../src/cli/exec.js";
 
 vi.mock("../../src/cli/exec.js");
@@ -89,4 +90,12 @@ it.each([
   change(f);
   await expect(snapshotRevertSelectors(f.args)).rejects.toThrow(/Cannot resume warm-up/);
   expect(vi.mocked(execCapture).mock.calls.every(([, args]) => args[0] === "get")).toBe(true);
+});
+
+it("does not treat a completed staging-fence annotation as an unfinished warm-up", () => {
+  expect(
+    unfinishedWarmup("probe-web", original, {
+      "adapter-k8s.io/backend-warmup-fence": key,
+    }),
+  ).toBeUndefined();
 });

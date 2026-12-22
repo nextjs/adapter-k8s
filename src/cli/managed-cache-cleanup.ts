@@ -1,5 +1,9 @@
 import { writeFileSync } from "node:fs";
-import { deleteManagedCacheIdentityArgs } from "./cache-identity.js";
+import {
+  deleteManagedCacheIdentity,
+  readManagedCacheIdentity,
+  type ManagedCacheIdentity,
+} from "./cache-identity.js";
 import { isAlreadyGoneError } from "./deletion-outcome.js";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { verifyMemorystoreOwnershipForDelete } from "./provision-cache.js";
@@ -87,6 +91,25 @@ export async function cleanupManagedCache(options: {
     }
   }
 
+  // Snapshot the coordination ConfigMap BEFORE the slow cloud deletion so its UID and
+  // resourceVersion bind the subsequent preconditioned delete strictly to this claim generation.
+  // If a replacement claim is created while GCP is deleting the old instance, the stale
+  // precondition (409 Conflict) or null snapshot leaves the replacement claim intact.
+  let claimSnapshot:
+    | { ok: true; identity: ManagedCacheIdentity | null }
+    | { ok: false; detail: string };
+  try {
+    claimSnapshot = {
+      ok: true,
+      identity: await readManagedCacheIdentity(options.releaseName, options.namespace),
+    };
+  } catch (error) {
+    claimSnapshot = {
+      ok: false,
+      detail: sanitizeForTerminal(error instanceof Error ? error.message : String(error)),
+    };
+  }
+
   if (!cloudAlreadyAbsent) {
     const cloudDelete = await execCapture(activeDeletion.command, activeDeletion.args, {
       timeoutMs: EXEC_TIMEOUTS.cloudOperation,
@@ -100,16 +123,26 @@ export async function cleanupManagedCache(options: {
     }
   }
 
-  const identityDelete = await execCapture(
-    "kubectl",
-    deleteManagedCacheIdentityArgs(options.releaseName, options.namespace),
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  if (identityDelete.exitCode !== 0 && !isAlreadyGoneError(identityDelete.stderr)) {
+  if (!claimSnapshot.ok) {
     return {
       status: "identity-delete-failed",
-      detail:
-        sanitizeForTerminal(identityDelete.stderr.trim()) || `exit ${identityDelete.exitCode}`,
+      detail: claimSnapshot.detail,
+    };
+  }
+
+  const identityDelete = await deleteManagedCacheIdentity({
+    releaseName: options.releaseName,
+    namespace: options.namespace,
+    expected: {
+      projectId: options.ownership.projectId,
+      region: options.ownership.region,
+    },
+    snapshot: claimSnapshot.identity,
+  });
+  if (!identityDelete.ok) {
+    return {
+      status: "identity-delete-failed",
+      detail: identityDelete.detail,
     };
   }
 

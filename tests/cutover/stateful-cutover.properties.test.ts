@@ -1338,6 +1338,17 @@ class InMemoryK8sCluster {
       if (!existing) {
         return { exitCode: 1, stdout: "", stderr: `deployment "${name}" not found` };
       }
+      const rvArg = args.find((a) => a.startsWith("--resource-version="));
+      if (rvArg) {
+        const expectedRv = rvArg.slice("--resource-version=".length);
+        if (existing.metadata.resourceVersion !== expectedRv) {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: `Error from server (Conflict): resourceVersion mismatch (${expectedRv} vs ${existing.metadata.resourceVersion})`,
+          };
+        }
+      }
       existing.spec.replicas = replicas;
       existing.status.replicas = replicas;
       existing.status.updatedReplicas = replicas;

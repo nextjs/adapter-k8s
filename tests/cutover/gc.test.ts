@@ -7,7 +7,8 @@ vi.mock("../../src/cli/stable-pool-resources.js", () => ({
 }));
 
 import { execCapture } from "../../src/cli/exec.js";
-import { gcSupersededResources } from "../../src/cutover/gc.js";
+import { gcSupersededResources, scaleDownPreviousBuild } from "../../src/cutover/gc.js";
+import { ROLLBACK_TARGET_GEN_ANNOTATION } from "../../src/cutover/retention-expiry.js";
 import { CUTOVER_JOB_COMPONENT, cutoverJobName } from "../../src/emit/templates/cutover-job.js";
 import { retentionName } from "../../src/emit/templates/retention.js";
 import {
@@ -242,5 +243,90 @@ describe("gcSupersededResources", () => {
     });
 
     expect(deletedCms).toEqual([staleValidCm]);
+  });
+});
+
+describe("scaleDownPreviousBuild rollback-target fencing (cutover-lifecycle.tla.ts)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("aborts HPA deletion and scale-down when rollback already stamped rollback-target-gen", async () => {
+    const mutated: string[] = [];
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "deployment") {
+        return ok(
+          JSON.stringify({
+            metadata: {
+              name: "rel-ssr-build-a",
+              resourceVersion: "42",
+              annotations: { [ROLLBACK_TARGET_GEN_ANNOTATION]: "2" },
+            },
+          }),
+        );
+      }
+      if (args[0] === "delete" || args[0] === "scale") {
+        mutated.push(args.join(" "));
+      }
+      return ok("");
+    });
+
+    await scaleDownPreviousBuild({
+      stillCurrent: async () => true,
+      expectedGeneration: 2,
+      releaseName: "rel",
+      namespace: "default",
+      buildId: "build-b",
+      previousBuildId: "build-a",
+      previousPools: ["ssr"],
+      replicas: 0,
+    });
+
+    expect(mutated).toEqual([]);
+  });
+
+  it("passes --resource-version CAS to kubectl scale so concurrent rollback protection conflicts cleanly", async () => {
+    const scaleArgs: string[][] = [];
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[0] === "get" && args[1] === "deployment") {
+        return ok(
+          JSON.stringify({
+            metadata: {
+              name: "rel-ssr-build-a",
+              resourceVersion: "11",
+              annotations: {},
+            },
+          }),
+        );
+      }
+      if (args[0] === "get" && args[1] === "hpa") return ok("");
+      if (args[0] === "scale") {
+        scaleArgs.push([...args]);
+        return ok("scaled");
+      }
+      return ok("");
+    });
+
+    await scaleDownPreviousBuild({
+      stillCurrent: async () => true,
+      expectedGeneration: 2,
+      releaseName: "rel",
+      namespace: "default",
+      buildId: "build-b",
+      previousBuildId: "build-a",
+      previousPools: ["ssr"],
+      replicas: 0,
+    });
+
+    expect(scaleArgs).toEqual([
+      [
+        "scale",
+        "deployment/rel-ssr-build-a",
+        "-n",
+        "default",
+        "--replicas=0",
+        "--resource-version=11",
+      ],
+    ]);
   });
 });

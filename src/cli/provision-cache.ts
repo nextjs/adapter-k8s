@@ -114,13 +114,25 @@ interface InstanceConfiguration {
   labels: Record<string, string>;
 }
 
+type DescribeInstanceResult =
+  | { status: "found"; info: InstanceInfo }
+  | { status: "not-found" }
+  | { status: "error"; detail: string };
+
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+// Fail-closed absence classification: only a proven NOT_FOUND error (with no timeout/deadline or
+// transport/auth failure markers) may be treated as absence before creating paid infrastructure.
+function isConfirmedInstanceNotFound(stderr: string): boolean {
+  if (/timeout|timed out|deadline_exceeded|deadline exceeded/i.test(stderr)) return false;
+  return isAlreadyGoneError(stderr);
+}
 
 async function describeInstance(
   name: string,
   region: string,
   projectId: string,
-): Promise<InstanceInfo | null> {
+): Promise<DescribeInstanceResult> {
   const res = await execCapture(
     "gcloud",
     [
@@ -136,11 +148,25 @@ async function describeInstance(
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  if (res.exitCode !== 0) return null; // not found (or transient API error)
+  if (res.exitCode !== 0) {
+    if (isConfirmedInstanceNotFound(res.stderr)) return { status: "not-found" };
+    return {
+      status: "error",
+      detail: res.stderr.trim() || `gcloud exited ${res.exitCode}`,
+    };
+  }
   const out = res.stdout.trim();
-  if (!out) return null;
+  if (!out) {
+    return { status: "error", detail: "gcloud describe succeeded with empty output" };
+  }
   const [state, host, port] = out.split(/\s+/);
-  return { state: state ?? "", host: host ?? "", port: port ? parseInt(port, 10) : 6379 };
+  if (!state) {
+    return { status: "error", detail: "gcloud describe returned no instance state" };
+  }
+  return {
+    status: "found",
+    info: { state, host: host ?? "", port: port ? parseInt(port, 10) : 6379 },
+  };
 }
 
 async function waitForReady(
@@ -152,9 +178,17 @@ async function waitForReady(
   // Covers reuse of an instance still CREATING from a prior/interrupted run — `gcloud create`
   // already blocks until READY in the common path.
   for (let i = 0; i < 90; i++) {
-    const info = await describeInstance(name, region, projectId);
-    if (info && info.state === "READY" && info.host) return { host: info.host, port: info.port };
-    log(`    Memorystore ${name} state=${info?.state ?? "?"} — waiting for READY…`);
+    const res = await describeInstance(name, region, projectId);
+    if (res.status === "found" && res.info.state === "READY" && res.info.host) {
+      return { host: res.info.host, port: res.info.port };
+    }
+    const stateLabel =
+      res.status === "found"
+        ? res.info.state
+        : res.status === "not-found"
+          ? "not-found"
+          : `error(${res.detail})`;
+    log(`    Memorystore ${name} state=${stateLabel} — waiting for READY…`);
     await sleep(10_000);
   }
   throw new Error(`Memorystore ${name} did not reach READY in time`);
@@ -515,18 +549,26 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
   };
 
   const existing = await describeInstance(scopedName, region, projectId);
-  if (existing) {
+  if (existing.status === "error") {
+    throw new Error(
+      `Could not check existing Memorystore instance ${scopedName} in ${projectId}/${region}: ` +
+        `${existing.detail}. Refusing to create a potentially duplicate paid instance without ` +
+        `confirming absence.`,
+    );
+  }
+  if (existing.status === "found") {
     const secured = await verifyExistingConfiguration(scopedName);
-    if (existing.state === "READY" && existing.host) {
-      log(`    Reusing Memorystore ${scopedName} at ${existing.host}:${existing.port}`);
-      return withAuth({ host: existing.host, port: existing.port }, secured, scopedName);
+    if (existing.info.state === "READY" && existing.info.host) {
+      log(`    Reusing Memorystore ${scopedName} at ${existing.info.host}:${existing.info.port}`);
+      return withAuth({ host: existing.info.host, port: existing.info.port }, secured, scopedName);
     }
-    log(`    Memorystore ${scopedName} exists (state=${existing.state}); waiting for READY…`);
+    log(`    Memorystore ${scopedName} exists (state=${existing.info.state}); waiting for READY…`);
     return withAuth(await waitForReady(scopedName, region, projectId, log), secured, scopedName);
   }
 
-  // Upgrade compatibility (M3): when the tenant-scoped instance does not exist yet, check
+  // Upgrade compatibility (M3): when the tenant-scoped instance is proven absent, check
   // whether a pre-tenant-binding legacy `<release>-cache` instance exists in this project/region.
+  // - Describe error/timeout -> fail closed so a transient API error never creates a duplicate.
   // - Already adopted by THIS tenant -> reuse it cleanly without creating a second paid instance.
   // - Owned by ANOTHER tenant -> ignore it and proceed to create our own tenant-scoped instance.
   // - Unowned legacy instance -> require explicit ADAPTER_K8S_ADOPT_LEGACY_CACHE=<legacyName>
@@ -534,24 +576,38 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
   //   never silently orphan a paid legacy instance or leak cross-tenant credentials.
   if (!instanceName && legacyName !== scopedName) {
     const legacyExisting = await describeInstance(legacyName, region, projectId);
-    if (legacyExisting) {
+    if (legacyExisting.status === "error") {
+      throw new Error(
+        `Could not check legacy Memorystore instance ${legacyName} in ${projectId}/${region}: ` +
+          `${legacyExisting.detail}. Refusing to create ${scopedName} without confirming ` +
+          `whether a legacy paid instance already exists.`,
+      );
+    }
+    if (legacyExisting.status === "found") {
       const legacyDetails = await describeInstanceConfiguration(legacyName, region, projectId);
-      const legacyOwner = legacyDetails?.labels[CACHE_OWNER_LABEL_KEY];
+      if (!legacyDetails) {
+        throw new Error(
+          `Could not verify the full configuration of the existing Memorystore instance ${legacyName} ` +
+            `(gcloud describe failed or returned incomplete data). Refusing to reuse paid state ` +
+            `without proving it matches the authenticated cache plan.`,
+        );
+      }
+      const legacyOwner = legacyDetails.labels[CACHE_OWNER_LABEL_KEY];
       if (legacyOwner === undefined || legacyOwner === expectedOwner) {
         name = legacyName;
-        const secured = await verifyExistingConfiguration(legacyName, legacyDetails ?? undefined);
-        if (legacyExisting.state === "READY" && legacyExisting.host) {
+        const secured = await verifyExistingConfiguration(legacyName, legacyDetails);
+        if (legacyExisting.info.state === "READY" && legacyExisting.info.host) {
           log(
-            `    Reusing Memorystore ${legacyName} at ${legacyExisting.host}:${legacyExisting.port}`,
+            `    Reusing Memorystore ${legacyName} at ${legacyExisting.info.host}:${legacyExisting.info.port}`,
           );
           return withAuth(
-            { host: legacyExisting.host, port: legacyExisting.port },
+            { host: legacyExisting.info.host, port: legacyExisting.info.port },
             secured,
             legacyName,
           );
         }
         log(
-          `    Memorystore ${legacyName} exists (state=${legacyExisting.state}); waiting for READY…`,
+          `    Memorystore ${legacyName} exists (state=${legacyExisting.info.state}); waiting for READY…`,
         );
         return withAuth(
           await waitForReady(legacyName, region, projectId, log),

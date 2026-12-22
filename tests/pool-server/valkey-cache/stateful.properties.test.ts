@@ -8,6 +8,7 @@ import {
 import { bufferToStream } from "../../../src/pool-server/valkey-cache/stream-codec.js";
 import {
   MAX_CLOCK_SKEW_MS,
+  TAG_MANIFEST_CLOCK_FIELD,
   TAG_MANIFEST_EPOCH_FIELD,
   UPDATE_TAGS_SCRIPT,
 } from "../../../src/pool-server/valkey-cache/tag-manifest.js";
@@ -133,6 +134,10 @@ class FakeValkey {
         const ttlSeconds = Number(argv[argv.length - 1]);
         const pairCount = argv.length - 1;
         const hash = this.ensureHash(tagsKey);
+        const manifestClock = Number(
+          hash.fields.get(TAG_MANIFEST_CLOCK_FIELD)?.toString("utf8") ?? "0",
+        );
+        let maxEffNow = Math.max(this.serverNow, manifestClock);
         let clamped = 0;
         for (let i = 0; i < pairCount; i += 2) {
           const field = String(argv[i]);
@@ -152,7 +157,8 @@ class FakeValkey {
               // ignore corrupt
             }
           }
-          const effNow = Math.max(this.serverNow, curAt);
+          const effNow = Math.max(maxEffNow, curAt);
+          if (effNow > maxEffNow) maxEffNow = effNow;
           const clientAt = typeof nw.at === "number" ? nw.at : undefined;
           const shift = clientAt !== undefined ? effNow - clientAt : 0;
           if (shift > MAX_CLOCK_SKEW_MS || shift < -MAX_CLOCK_SKEW_MS) clamped++;
@@ -167,6 +173,9 @@ class FakeValkey {
               nw.expired = cur.expired;
           }
           hash.fields.set(field, Buffer.from(JSON.stringify(nw), "utf8"));
+        }
+        if (maxEffNow > manifestClock) {
+          hash.fields.set(TAG_MANIFEST_CLOCK_FIELD, Buffer.from(String(maxEffNow), "utf8"));
         }
         const curEpoch = Number(hash.fields.get(TAG_MANIFEST_EPOCH_FIELD)?.toString("utf8") ?? "0");
         hash.fields.set(TAG_MANIFEST_EPOCH_FIELD, Buffer.from(String(curEpoch + 1), "utf8"));

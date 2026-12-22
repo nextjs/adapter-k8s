@@ -285,4 +285,18 @@ describe("routing recovery workload provenance", () => {
     await expect(recover()).rejects.toThrow(/recorded dispatch Secret is unavailable/);
     expect(patches()).toEqual([]);
   });
+
+  it("fails closed when reading the retained manifest snapshot returns an API error", async () => {
+    cluster();
+    const capture = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation((command, args, options) =>
+      args[1] === "configmap"
+        ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "apiserver timeout" })
+        : capture(command, args, options),
+    );
+    await expect(recover()).rejects.toThrow(
+      /Refusing an image-only revert on an unreadable snapshot/,
+    );
+    expect(patches()).toEqual([]);
+  });
 });

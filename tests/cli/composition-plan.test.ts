@@ -15,6 +15,7 @@ import {
   loadDeployedCompositionPlan,
   loadLocalCompositionPlan,
   preflightCompositionPlan,
+  waitForCompositionPlanReadiness,
 } from "../../src/cli/composition-plan.js";
 import {
   canonicalCompositionPlanJson,
@@ -630,6 +631,178 @@ describe("composition-plan readiness and descriptions", () => {
     await expect(
       evaluateCompositionPlanReadiness(plan({ readiness: [routeReadiness(1)] })),
     ).resolves.toMatchObject([{ status: "pass" }]);
+
+    // Two controllers reporting the SAME parentRef must NOT satisfy minimumCount: 2 when the
+    // second parent Gateway is missing (even when one omits Gateway API defaults).
+    const duplicateParentSameGateway = JSON.stringify({
+      metadata: { generation: 3, namespace: NAMESPACE },
+      status: {
+        parents: [
+          {
+            controllerName: "controller-a",
+            parentRef: { name: "gw-1" },
+            conditions: [{ type: "Accepted", status: "True", observedGeneration: 3 }],
+          },
+          {
+            controllerName: "controller-b",
+            parentRef: {
+              group: "gateway.networking.k8s.io",
+              kind: "Gateway",
+              namespace: NAMESPACE,
+              name: "gw-1",
+            },
+            conditions: [{ type: "Accepted", status: "True", observedGeneration: 3 }],
+          },
+        ],
+      },
+    });
+    vi.mocked(execCapture).mockResolvedValue(ok(duplicateParentSameGateway));
+    await expect(evaluateCompositionPlanReadiness(parsed)).resolves.toMatchObject([
+      { status: "fail", message: expect.stringContaining("1/2 parents have reported status") },
+    ]);
+
+    // Two DISTINCT parentRefs (even on the same Gateway name with different sectionName) pass.
+    const twoDistinctParents = JSON.stringify({
+      metadata: { generation: 3, namespace: NAMESPACE },
+      status: {
+        parents: [
+          {
+            controllerName: "controller-a",
+            parentRef: { name: "gw-1", sectionName: "http" },
+            conditions: [{ type: "Accepted", status: "True", observedGeneration: 3 }],
+          },
+          {
+            controllerName: "controller-a",
+            parentRef: { name: "gw-1", sectionName: "https" },
+            conditions: [{ type: "Accepted", status: "True", observedGeneration: 3 }],
+          },
+        ],
+      },
+    });
+    vi.mocked(execCapture).mockResolvedValue(ok(twoDistinctParents));
+    await expect(evaluateCompositionPlanReadiness(parsed)).resolves.toMatchObject([
+      { status: "pass" },
+    ]);
+  });
+
+  it("rejects Deployment readiness while old replicas remain or updatedReplicas is short", async () => {
+    const value = plan({
+      readiness: [
+        {
+          kind: "kubernetes-deployment-available",
+          object: {
+            apiVersion: "apps/v1",
+            resource: "deployments",
+            name: "test-app-proxy",
+            namespace: NAMESPACE,
+          },
+          timeoutSeconds: 30,
+        },
+      ],
+    });
+
+    // Old pods satisfy availableReplicas before new pods are updated.
+    vi.mocked(execCapture).mockResolvedValue(
+      ok(
+        JSON.stringify({
+          metadata: { generation: 2 },
+          spec: { replicas: 2 },
+          status: {
+            observedGeneration: 2,
+            replicas: 3,
+            updatedReplicas: 1,
+            availableReplicas: 2,
+          },
+        }),
+      ),
+    );
+    await expect(evaluateCompositionPlanReadiness(value)).resolves.toMatchObject([
+      { status: "fail", message: expect.stringContaining("1/2 updated replicas") },
+    ]);
+
+    // Surge in progress: updatedReplicas === desired and availableReplicas === desired,
+    // but old pods are still running (replicas > updatedReplicas).
+    vi.mocked(execCapture).mockResolvedValue(
+      ok(
+        JSON.stringify({
+          metadata: { generation: 2 },
+          spec: { replicas: 2 },
+          status: {
+            observedGeneration: 2,
+            replicas: 4,
+            updatedReplicas: 2,
+            availableReplicas: 2,
+          },
+        }),
+      ),
+    );
+    await expect(evaluateCompositionPlanReadiness(value)).resolves.toMatchObject([
+      { status: "fail", message: expect.stringContaining("2 old replicas pending termination") },
+    ]);
+
+    // Rollout complete: generation current, all updated, no old replicas, all available.
+    vi.mocked(execCapture).mockResolvedValue(
+      ok(
+        JSON.stringify({
+          metadata: { generation: 2 },
+          spec: { replicas: 2 },
+          status: {
+            observedGeneration: 2,
+            replicas: 2,
+            updatedReplicas: 2,
+            availableReplicas: 2,
+          },
+        }),
+      ),
+    );
+    await expect(evaluateCompositionPlanReadiness(value)).resolves.toMatchObject([
+      { status: "pass" },
+    ]);
+  });
+
+  it("rejects late readiness that finishes after the readiness deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      const value = plan({
+        readiness: [
+          {
+            kind: "kubernetes-condition",
+            object: {
+              apiVersion: "gateway.networking.k8s.io/v1",
+              resource: "gateways",
+              name: "test-app-gateway",
+              namespace: NAMESPACE,
+            },
+            conditionsAt: { kind: "object" },
+            condition: {
+              type: "Programmed",
+              status: "True",
+              observedGeneration: "must-equal-metadata-generation",
+            },
+            timeoutSeconds: 1,
+          },
+        ],
+      });
+      vi.mocked(execCapture).mockImplementation((async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1_500));
+        return ok(
+          JSON.stringify({
+            metadata: { generation: 1 },
+            status: {
+              conditions: [{ type: "Programmed", status: "True", observedGeneration: 1 }],
+            },
+          }),
+        );
+      }) as never);
+
+      const waiter = waitForCompositionPlanReadiness(value, { pollIntervalMs: 250 });
+      const rejection = expect(waiter).rejects.toThrow(/did not become ready within 1s/);
+      await vi.advanceTimersByTimeAsync(1_500);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not accept a stale observedGeneration", async () => {
