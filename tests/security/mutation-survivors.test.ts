@@ -660,7 +660,16 @@ describe("Track D: websocket-upgrade.ts AST mutation survivor kills", () => {
     const socket = new PassThrough();
     const chunks: Buffer[] = [];
     socket.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
-    return { socket, text: () => Buffer.concat(chunks).toString("latin1") };
+    return {
+      socket,
+      text: () => Buffer.concat(chunks).toString("latin1"),
+      bodyBytes() {
+        const response = Buffer.concat(chunks);
+        const boundary = response.indexOf("\r\n\r\n");
+        expect(boundary).toBeGreaterThan(0);
+        return response.length - boundary - 4;
+      },
+    };
   }
 
   function makeReq(
@@ -1202,14 +1211,16 @@ describe("Track D: websocket-upgrade.ts AST mutation survivor kills", () => {
       const sExact = captureSocket();
       await handleWebSocketUpgrade(makeProxyDeps(), makeReq(), sExact.socket, Buffer.alloc(0));
       expect(sExact.socket.writableEnded).toBe(true);
-      expect(sExact.text().length).toBeGreaterThanOrEqual(1024 * 1024);
+      expect(sExact.bodyBytes()).toBe(1024 * 1024);
 
       mode = "reject-over";
       const sOver = captureSocket();
       await handleWebSocketUpgrade(makeProxyDeps(), makeReq(), sOver.socket, Buffer.alloc(0));
       expect(sOver.socket.writableEnded).toBe(false);
       expect(sOver.socket.destroyed).toBe(true);
-      expect(sOver.text().length).toBeLessThan(1024 * 1024);
+      // The relay drops the whole chunk that crosses the body cap. TCP can
+      // deliver the excess byte alone, after exactly 1 MiB plus the HTTP head.
+      expect(sOver.bodyBytes()).toBeLessThanOrEqual(1024 * 1024);
     } finally {
       siblingSocket?.destroy();
       sibling.closeAllConnections?.();
