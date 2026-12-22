@@ -189,6 +189,9 @@ export function createRetentionReader(options: {
     }
     await refreshing;
     const checkNow = Date.now();
+    // A read can hold old projection bytes beyond the cache-drain allowance.
+    // Its caller must obey the same start-anchored TTL as later cache users.
+    if (checkNow >= refreshAt || checkNow < lastRefreshStart) return;
     const own = cached.find(
       (entry) => entry.build.buildId === options.buildId && entry.build.expiresAt > checkNow,
     );
